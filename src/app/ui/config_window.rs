@@ -1,0 +1,1707 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT,
+    SetBkColor, SetTextColor,
+};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetWindowRect, HICON, IDC_ARROW,
+    IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow, RegisterClassExW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    WS_VISIBLE,
+};
+
+use crate::app::hotkey::{
+    MouseButtonKind, ParsedHotkey, ParsedMouseTrigger, format_trigger_for_display, is_modifier_vk,
+    vk_to_name,
+};
+use crate::app::module::{SelectOption, SettingKind, SettingSpec, SettingValue};
+use crate::app::theme::{
+    ACCENT, ACCENT_HOVER, ACCENT_TEXT, BG_DANGER, BG_HOVER, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
+    BORDER_LIGHT, BORDER_STRONG, DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_DANGER, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, draw_line, draw_text, draw_toggle, fill_rect, fill_round_rect,
+    pt_in_rect, scale,
+};
+use crate::app::ui::{
+    apply_dwm_rounded_corners, get_window_text, module_handle, open_directory_in_explorer,
+    position_on_cursor_monitor, set_edit_placeholder, set_window_text, to_wide, window_dpi,
+};
+use crate::app::{AppAction, post_action};
+
+const CLASS_NAME: &str = "MyToolsUnifiedConfigWindow";
+const TIMER_RECORD_RHOLD: usize = 7101;
+const RECORD_RHOLD_MS: u32 = 280;
+
+// 统一极简配置窗口固定尺寸（App 本体与所有工具模块严格共享此窗口规格）
+const CLIENT_W: i32 = 450;
+const CLIENT_H: i32 = 520;
+const HEADER_H: i32 = 64;
+const FOOTER_H: i32 = 64;
+
+/// 统一配置窗口当前正在编辑的目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigTarget {
+    AppCore,
+    Tool(String),
+}
+
+struct RowLayout {
+    spec_idx: usize,
+    row_rect: RECT,
+    primary_ctrl: RECT,
+    secondary_ctrl: Option<RECT>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    RowPrimary(usize),
+    RowSecondary(usize),
+    ResetBtn,
+    CancelBtn,
+    SaveBtn,
+}
+
+struct ConfigWindowState {
+    hwnd: HWND,
+    dpi: u32,
+    fonts: FontSet,
+    edit_bg_brush: HBRUSH,
+    target: Option<ConfigTarget>,
+    title: String,
+    subtitle: String,
+    specs: Vec<SettingSpec>,
+    values: BTreeMap<String, SettingValue>,
+    text_edits: BTreeMap<String, HWND>,
+    recording_key: Option<String>,
+    recording_allow_mouse: bool,
+    recording_rdown_mods: Option<u32>,
+    suppress_next_syschar: bool,
+    suppress_next_rbutton_up: bool,
+    status_message: Option<(String, bool)>,
+    scroll_y: i32,
+    hover: HoverTarget,
+    tracking_mouse: bool,
+}
+
+impl ConfigWindowState {
+    fn new(hwnd: HWND, dpi: u32) -> Self {
+        // SAFETY: 创建文本框背景画刷，在 Drop 中释放。
+        let edit_bg_brush = unsafe { CreateSolidBrush(BG_WINDOW) };
+        Self {
+            hwnd,
+            dpi,
+            fonts: FontSet::new(dpi),
+            edit_bg_brush,
+            target: None,
+            title: String::new(),
+            subtitle: String::new(),
+            specs: Vec::new(),
+            values: BTreeMap::new(),
+            text_edits: BTreeMap::new(),
+            recording_key: None,
+            recording_allow_mouse: false,
+            recording_rdown_mods: None,
+            suppress_next_syschar: false,
+            suppress_next_rbutton_up: false,
+            status_message: None,
+            scroll_y: 0,
+            hover: HoverTarget::None,
+            tracking_mouse: false,
+        }
+    }
+
+    fn clear_text_edits(&mut self) {
+        for edit_hwnd in self.text_edits.values().copied() {
+            if !edit_hwnd.is_null() {
+                // SAFETY: 销毁当前配置窗创建的子 EDIT 控件。
+                unsafe {
+                    DestroyWindow(edit_hwnd);
+                }
+            }
+        }
+        self.text_edits.clear();
+    }
+
+    fn load(
+        &mut self,
+        target: ConfigTarget,
+        title: String,
+        subtitle: String,
+        specs: Vec<SettingSpec>,
+        values: BTreeMap<String, SettingValue>,
+    ) {
+        self.clear_text_edits();
+        self.target = Some(target);
+        self.title = title;
+        self.subtitle = subtitle;
+        self.specs = specs;
+        self.values = values;
+        self.recording_key = None;
+        self.recording_allow_mouse = false;
+        self.recording_rdown_mods = None;
+        self.suppress_next_syschar = false;
+        self.suppress_next_rbutton_up = false;
+        self.status_message = None;
+        self.scroll_y = 0;
+        self.hover = HoverTarget::None;
+
+        let edit_class = to_wide("EDIT");
+        let hinstance = module_handle();
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if let SettingKind::Text { placeholder } = spec.kind {
+                // SAFETY: 为 Text 类型设置项创建嵌入原生单行输入框，获得完整中文输入法体验。
+                unsafe {
+                    let edit = CreateWindowExW(
+                        0,
+                        edit_class.as_ptr(),
+                        ptr::null(),
+                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                        0,
+                        0,
+                        100,
+                        24,
+                        self.hwnd,
+                        (400 + idx) as isize as _,
+                        hinstance,
+                        ptr::null(),
+                    );
+                    if !edit.is_null() {
+                        SendMessageW(edit, WM_SETFONT, self.fonts.body as WPARAM, 1);
+                        set_edit_placeholder(edit, placeholder);
+                        if let Some(SettingValue::Text(v)) = self.values.get(spec.key) {
+                            set_window_text(edit, v);
+                        }
+                        self.text_edits.insert(spec.key.to_string(), edit);
+                    }
+                }
+            }
+        }
+
+        self.sync_text_edit_positions();
+    }
+
+    fn collect_values_with_edits(&self) -> BTreeMap<String, SettingValue> {
+        let mut out = self.values.clone();
+        for (key, &edit_hwnd) in &self.text_edits {
+            out.insert(key.clone(), SettingValue::Text(get_window_text(edit_hwnd)));
+        }
+        out
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: scale(CLIENT_W, self.dpi),
+            bottom: scale(CLIENT_H, self.dpi),
+        };
+        // SAFETY: 读取客户区尺寸。
+        unsafe {
+            GetClientRect(self.hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+    }
+
+    fn body_viewport(&self) -> RECT {
+        let (w, h) = self.client_size();
+        let top = scale(HEADER_H, self.dpi);
+        let bottom = (h - scale(FOOTER_H, self.dpi)).max(top);
+        RECT {
+            left: 0,
+            top,
+            right: w,
+            bottom,
+        }
+    }
+
+    fn row_height_for(&self, kind: &SettingKind) -> i32 {
+        match kind {
+            SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
+                scale(72, self.dpi)
+            }
+            SettingKind::Text { .. } | SettingKind::ReadOnlyPath => scale(92, self.dpi),
+        }
+    }
+
+    fn compute_rows(&self) -> (Vec<RowLayout>, i32) {
+        let vp = self.body_viewport();
+        let pad_x = scale(16, self.dpi);
+        let gap = scale(8, self.dpi);
+        let mut y = vp.top + scale(12, self.dpi) - self.scroll_y;
+        let mut content_h = scale(12, self.dpi);
+        let mut rows = Vec::with_capacity(self.specs.len());
+
+        for (idx, spec) in self.specs.iter().enumerate() {
+            let h = self.row_height_for(&spec.kind);
+            let row_rect = RECT {
+                left: pad_x,
+                top: y,
+                right: vp.right - pad_x,
+                bottom: y + h,
+            };
+
+            let (primary_ctrl, secondary_ctrl) = match spec.kind {
+                SettingKind::Toggle => {
+                    let tw = scale(42, self.dpi);
+                    let th = scale(24, self.dpi);
+                    let top = row_rect.top + (h - th) / 2;
+                    (
+                        RECT {
+                            left: row_rect.right - scale(14, self.dpi) - tw,
+                            top,
+                            right: row_rect.right - scale(14, self.dpi),
+                            bottom: top + th,
+                        },
+                        None,
+                    )
+                }
+                SettingKind::Hotkey { .. } => {
+                    let ctrl_h = scale(30, self.dpi);
+                    let top = row_rect.top + (h - ctrl_h) / 2;
+                    let clear_w = scale(26, self.dpi);
+                    let clear_rc = RECT {
+                        left: row_rect.right - scale(12, self.dpi) - clear_w,
+                        top,
+                        right: row_rect.right - scale(12, self.dpi),
+                        bottom: top + ctrl_h,
+                    };
+                    let pill_w = scale(142, self.dpi);
+                    let pill_rc = RECT {
+                        left: clear_rc.left - scale(6, self.dpi) - pill_w,
+                        top,
+                        right: clear_rc.left - scale(6, self.dpi),
+                        bottom: top + ctrl_h,
+                    };
+                    (pill_rc, Some(clear_rc))
+                }
+                SettingKind::Select { .. } => {
+                    let ctrl_h = scale(30, self.dpi);
+                    let ctrl_w = scale(150, self.dpi);
+                    let top = row_rect.top + (h - ctrl_h) / 2;
+                    (
+                        RECT {
+                            left: row_rect.right - scale(14, self.dpi) - ctrl_w,
+                            top,
+                            right: row_rect.right - scale(14, self.dpi),
+                            bottom: top + ctrl_h,
+                        },
+                        None,
+                    )
+                }
+                SettingKind::Text { .. } => {
+                    let box_h = scale(30, self.dpi);
+                    let box_rc = RECT {
+                        left: row_rect.left + scale(12, self.dpi),
+                        top: row_rect.bottom - scale(10, self.dpi) - box_h,
+                        right: row_rect.right - scale(12, self.dpi),
+                        bottom: row_rect.bottom - scale(10, self.dpi),
+                    };
+                    (box_rc, None)
+                }
+                SettingKind::ReadOnlyPath => {
+                    let btn_w = scale(74, self.dpi);
+                    let ctrl_h = scale(28, self.dpi);
+                    let bottom = row_rect.bottom - scale(10, self.dpi);
+                    let btn_rc = RECT {
+                        left: row_rect.right - scale(12, self.dpi) - btn_w,
+                        top: bottom - ctrl_h,
+                        right: row_rect.right - scale(12, self.dpi),
+                        bottom,
+                    };
+                    let path_rc = RECT {
+                        left: row_rect.left + scale(12, self.dpi),
+                        top: bottom - ctrl_h,
+                        right: btn_rc.left - scale(8, self.dpi),
+                        bottom,
+                    };
+                    (btn_rc, Some(path_rc))
+                }
+            };
+
+            rows.push(RowLayout {
+                spec_idx: idx,
+                row_rect,
+                primary_ctrl,
+                secondary_ctrl,
+            });
+            y += h + gap;
+            content_h += h + gap;
+        }
+
+        content_h += scale(12, self.dpi);
+        (rows, content_h)
+    }
+
+    fn max_scroll(&self) -> i32 {
+        let vp = self.body_viewport();
+        let (_, content_h) = self.compute_rows();
+        (content_h - (vp.bottom - vp.top)).max(0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
+    }
+
+    fn sync_text_edit_positions(&self) {
+        if self.text_edits.is_empty() {
+            return;
+        }
+        let vp = self.body_viewport();
+        let (rows, _) = self.compute_rows();
+        for row in rows {
+            let spec = &self.specs[row.spec_idx];
+            if let Some(&edit_hwnd) = self.text_edits.get(spec.key) {
+                let box_rc = row.primary_ctrl;
+                let visible = box_rc.top >= vp.top && box_rc.bottom <= vp.bottom;
+                // SAFETY: 按滚动位置同步嵌入文本框的位置与可见性。
+                unsafe {
+                    if visible {
+                        let pad_x = scale(8, self.dpi);
+                        let edit_h = scale(20, self.dpi);
+                        let top = box_rc.top + ((box_rc.bottom - box_rc.top) - edit_h) / 2;
+                        MoveWindow(
+                            edit_hwnd,
+                            box_rc.left + pad_x,
+                            top,
+                            (box_rc.right - box_rc.left - pad_x * 2).max(40),
+                            edit_h,
+                            1,
+                        );
+                        ShowWindow(edit_hwnd, SW_SHOW);
+                    } else {
+                        ShowWindow(edit_hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn footer_buttons(&self) -> (RECT, RECT, RECT) {
+        let (w, h) = self.client_size();
+        let footer_top = h - scale(FOOTER_H, self.dpi);
+        let btn_h = scale(34, self.dpi);
+        let top = footer_top + (scale(FOOTER_H, self.dpi) - btn_h) / 2;
+
+        let save_w = scale(76, self.dpi);
+        let cancel_w = scale(68, self.dpi);
+        let reset_w = scale(78, self.dpi);
+
+        let save_rc = RECT {
+            left: w - scale(16, self.dpi) - save_w,
+            top,
+            right: w - scale(16, self.dpi),
+            bottom: top + btn_h,
+        };
+        let cancel_rc = RECT {
+            left: save_rc.left - scale(8, self.dpi) - cancel_w,
+            top,
+            right: save_rc.left - scale(8, self.dpi),
+            bottom: top + btn_h,
+        };
+        let reset_rc = RECT {
+            left: scale(16, self.dpi),
+            top,
+            right: scale(16, self.dpi) + reset_w,
+            bottom: top + btn_h,
+        };
+        (reset_rc, cancel_rc, save_rc)
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> HoverTarget {
+        let (reset_rc, cancel_rc, save_rc) = self.footer_buttons();
+        if pt_in_rect(save_rc, x, y) {
+            return HoverTarget::SaveBtn;
+        }
+        if pt_in_rect(cancel_rc, x, y) {
+            return HoverTarget::CancelBtn;
+        }
+        if pt_in_rect(reset_rc, x, y) {
+            return HoverTarget::ResetBtn;
+        }
+
+        let vp = self.body_viewport();
+        if !pt_in_rect(vp, x, y) {
+            return HoverTarget::None;
+        }
+
+        let (rows, _) = self.compute_rows();
+        for row in rows {
+            if row.row_rect.bottom < vp.top || row.row_rect.top > vp.bottom {
+                continue;
+            }
+            if pt_in_rect(row.primary_ctrl, x, y) {
+                return HoverTarget::RowPrimary(row.spec_idx);
+            }
+            if let Some(sec) = row.secondary_ctrl
+                && pt_in_rect(sec, x, y)
+            {
+                return HoverTarget::RowSecondary(row.spec_idx);
+            }
+        }
+        HoverTarget::None
+    }
+
+    fn paint(&self, hdc: HDC) {
+        let (w, h) = self.client_size();
+        let Some(buf) = DoubleBuffer::new(hdc, w, h) else {
+            return;
+        };
+        let dc = buf.hdc;
+
+        // 背景
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            BG_WINDOW,
+        );
+
+        // 中部滚动设置项
+        let vp = self.body_viewport();
+        let (rows, content_h) = self.compute_rows();
+        for row in &rows {
+            if row.row_rect.bottom < vp.top || row.row_rect.top > vp.bottom {
+                continue;
+            }
+            let spec = &self.specs[row.spec_idx];
+            fill_round_rect(
+                dc,
+                row.row_rect,
+                scale(8, self.dpi),
+                BG_SURFACE,
+                Some(BORDER_LIGHT),
+            );
+
+            let text_right = match spec.kind {
+                SettingKind::Toggle
+                | SettingKind::Hotkey { .. }
+                | SettingKind::Select { .. } => row.primary_ctrl.left - scale(10, self.dpi),
+                SettingKind::Text { .. } | SettingKind::ReadOnlyPath => {
+                    row.row_rect.right - scale(12, self.dpi)
+                }
+            };
+            let text_left = row.row_rect.left + scale(14, self.dpi);
+
+            draw_text(
+                dc,
+                spec.label,
+                RECT {
+                    left: text_left,
+                    top: row.row_rect.top + scale(12, self.dpi),
+                    right: text_right.max(text_left + scale(60, self.dpi)),
+                    bottom: row.row_rect.top + scale(34, self.dpi),
+                },
+                self.fonts.body_bold,
+                TEXT_PRIMARY,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                dc,
+                spec.description,
+                RECT {
+                    left: text_left,
+                    top: row.row_rect.top + scale(34, self.dpi),
+                    right: text_right.max(text_left + scale(60, self.dpi)),
+                    bottom: row.row_rect.top + scale(54, self.dpi),
+                },
+                self.fonts.caption,
+                TEXT_SECONDARY,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+
+            // 按控件类型渲染
+            let val = self.values.get(spec.key).unwrap_or(&spec.default);
+            match &spec.kind {
+                SettingKind::Toggle => {
+                    let on = matches!(val, SettingValue::Bool(true));
+                    draw_toggle(dc, row.primary_ctrl, on, self.dpi);
+                }
+                SettingKind::Hotkey { allow_mouse } => {
+                    let is_recording = self.recording_key.as_deref() == Some(spec.key);
+                    let hk_raw = match val {
+                        SettingValue::Hotkey(s) => s.as_str(),
+                        _ => "",
+                    };
+                    let hk_display = format_trigger_for_display(hk_raw);
+                    let display = if is_recording {
+                        if *allow_mouse {
+                            "请按按键/侧键..."
+                        } else {
+                            "请按组合键..."
+                        }
+                    } else if hk_display.is_empty() {
+                        "未设置"
+                    } else {
+                        hk_display.as_str()
+                    };
+                    let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
+                    fill_round_rect(
+                        dc,
+                        row.primary_ctrl,
+                        scale(6, self.dpi),
+                        if hovered { BG_HOVER } else { BG_WINDOW },
+                        Some(if is_recording {
+                            BORDER_FOCUS
+                        } else {
+                            BORDER_STRONG
+                        }),
+                    );
+                    draw_text(
+                        dc,
+                        display,
+                        row.primary_ctrl,
+                        self.fonts.caption,
+                        if is_recording {
+                            ACCENT
+                        } else if hk_display.is_empty() {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                    );
+
+                    if let Some(clear_rc) = row.secondary_ctrl {
+                        let clr_hover = self.hover == HoverTarget::RowSecondary(row.spec_idx);
+                        fill_round_rect(
+                            dc,
+                            clear_rc,
+                            scale(6, self.dpi),
+                            if clr_hover { BG_HOVER } else { BG_WINDOW },
+                            Some(BORDER_LIGHT),
+                        );
+                        draw_text(
+                            dc,
+                            "×",
+                            clear_rc,
+                            self.fonts.body,
+                            if hk_display.is_empty() {
+                                TEXT_MUTED
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                        );
+                    }
+                }
+                SettingKind::Select { options } => {
+                    let cur_val = match val {
+                        SettingValue::Select(s) => s.as_str(),
+                        _ => "",
+                    };
+                    let label = options
+                        .iter()
+                        .find(|o| o.value == cur_val)
+                        .map(|o| o.label)
+                        .unwrap_or(cur_val);
+                    let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
+                    fill_round_rect(
+                        dc,
+                        row.primary_ctrl,
+                        scale(6, self.dpi),
+                        if hovered { BG_HOVER } else { BG_WINDOW },
+                        Some(BORDER_STRONG),
+                    );
+                    draw_text(
+                        dc,
+                        label,
+                        RECT {
+                            left: row.primary_ctrl.left + scale(10, self.dpi),
+                            top: row.primary_ctrl.top,
+                            right: row.primary_ctrl.right - scale(22, self.dpi),
+                            bottom: row.primary_ctrl.bottom,
+                        },
+                        self.fonts.caption,
+                        TEXT_PRIMARY,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                    );
+                    draw_text(
+                        dc,
+                        "▾",
+                        RECT {
+                            left: row.primary_ctrl.right - scale(20, self.dpi),
+                            top: row.primary_ctrl.top,
+                            right: row.primary_ctrl.right - scale(6, self.dpi),
+                            bottom: row.primary_ctrl.bottom,
+                        },
+                        self.fonts.caption,
+                        TEXT_SECONDARY,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    );
+                }
+                SettingKind::Text { .. } => {
+                    fill_round_rect(
+                        dc,
+                        row.primary_ctrl,
+                        scale(6, self.dpi),
+                        BG_WINDOW,
+                        Some(BORDER_STRONG),
+                    );
+                }
+                SettingKind::ReadOnlyPath => {
+                    let path_text = match val {
+                        SettingValue::ReadOnlyPath(s) => s.as_str(),
+                        _ => "",
+                    };
+                    if let Some(path_rc) = row.secondary_ctrl {
+                        fill_round_rect(
+                            dc,
+                            path_rc,
+                            scale(6, self.dpi),
+                            BG_WINDOW,
+                            Some(BORDER_LIGHT),
+                        );
+                        draw_text(
+                            dc,
+                            path_text,
+                            RECT {
+                                left: path_rc.left + scale(8, self.dpi),
+                                top: path_rc.top,
+                                right: path_rc.right - scale(8, self.dpi),
+                                bottom: path_rc.bottom,
+                            },
+                            self.fonts.caption,
+                            TEXT_SECONDARY,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+                    let btn_hover = self.hover == HoverTarget::RowPrimary(row.spec_idx);
+                    fill_round_rect(
+                        dc,
+                        row.primary_ctrl,
+                        scale(6, self.dpi),
+                        if btn_hover { BG_HOVER } else { BG_SURFACE },
+                        Some(BORDER_STRONG),
+                    );
+                    draw_text(
+                        dc,
+                        "打开目录",
+                        row.primary_ctrl,
+                        self.fonts.caption,
+                        TEXT_PRIMARY,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    );
+                }
+            }
+        }
+
+        // 极简滚动条
+        let vp_h = (vp.bottom - vp.top).max(1);
+        let max_scroll = (content_h - vp_h).max(0);
+        if max_scroll > 0 {
+            let thumb_h = ((vp_h * vp_h) / content_h.max(vp_h)).max(scale(28, self.dpi));
+            let track_range = (vp_h - thumb_h).max(1);
+            let thumb_y = vp.top + (self.scroll_y * track_range) / max_scroll;
+            let bar_w = scale(4, self.dpi).max(3);
+            fill_round_rect(
+                dc,
+                RECT {
+                    left: w - scale(7, self.dpi),
+                    top: thumb_y,
+                    right: w - scale(7, self.dpi) + bar_w,
+                    bottom: thumb_y + thumb_h,
+                },
+                bar_w / 2,
+                SCROLLBAR_THUMB,
+                None,
+            );
+        }
+
+        // 固定顶部标题栏
+        let header_h = scale(HEADER_H, self.dpi);
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: header_h,
+            },
+            BG_SURFACE,
+        );
+        draw_line(dc, 0, header_h - 1, w, header_h - 1, BORDER_LIGHT);
+        draw_text(
+            dc,
+            &self.title,
+            RECT {
+                left: scale(18, self.dpi),
+                top: scale(10, self.dpi),
+                right: w - scale(18, self.dpi),
+                bottom: scale(34, self.dpi),
+            },
+            self.fonts.title,
+            TEXT_PRIMARY,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        draw_text(
+            dc,
+            &self.subtitle,
+            RECT {
+                left: scale(18, self.dpi),
+                top: scale(35, self.dpi),
+                right: w - scale(18, self.dpi),
+                bottom: scale(55, self.dpi),
+            },
+            self.fonts.caption,
+            TEXT_SECONDARY,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+
+        // 状态/告警条（如有）
+        let footer_top = h - scale(FOOTER_H, self.dpi);
+        if let Some((msg, is_error)) = &self.status_message {
+            let banner_h = scale(26, self.dpi);
+            let banner_rc = RECT {
+                left: 0,
+                top: footer_top - banner_h,
+                right: w,
+                bottom: footer_top,
+            };
+            fill_rect(dc, banner_rc, if *is_error { BG_DANGER } else { BG_HOVER });
+            draw_line(dc, 0, banner_rc.top, w, banner_rc.top, BORDER_LIGHT);
+            draw_text(
+                dc,
+                msg,
+                RECT {
+                    left: scale(16, self.dpi),
+                    top: banner_rc.top,
+                    right: w - scale(16, self.dpi),
+                    bottom: banner_rc.bottom,
+                },
+                self.fonts.caption,
+                if *is_error { TEXT_DANGER } else { TEXT_PRIMARY },
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 固定底部操作栏
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: footer_top,
+                right: w,
+                bottom: h,
+            },
+            BG_SURFACE,
+        );
+        draw_line(dc, 0, footer_top, w, footer_top, BORDER_LIGHT);
+
+        let (reset_rc, cancel_rc, save_rc) = self.footer_buttons();
+        // 恢复默认
+        if self.hover == HoverTarget::ResetBtn {
+            fill_round_rect(dc, reset_rc, scale(6, self.dpi), BG_HOVER, None);
+        }
+        draw_text(
+            dc,
+            "恢复默认",
+            reset_rc,
+            self.fonts.caption,
+            TEXT_SECONDARY,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        // 取消
+        fill_round_rect(
+            dc,
+            cancel_rc,
+            scale(7, self.dpi),
+            if self.hover == HoverTarget::CancelBtn {
+                BG_HOVER
+            } else {
+                BG_SURFACE
+            },
+            Some(BORDER_STRONG),
+        );
+        draw_text(
+            dc,
+            "取消",
+            cancel_rc,
+            self.fonts.body,
+            TEXT_PRIMARY,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        // 保存
+        fill_round_rect(
+            dc,
+            save_rc,
+            scale(7, self.dpi),
+            if self.hover == HoverTarget::SaveBtn {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            },
+            None,
+        );
+        draw_text(
+            dc,
+            "保存",
+            save_rc,
+            self.fonts.body_bold,
+            ACCENT_TEXT,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+
+        buf.present(hdc);
+    }
+}
+
+impl Drop for ConfigWindowState {
+    fn drop(&mut self) {
+        if !self.edit_bg_brush.is_null() {
+            // SAFETY: 释放由本窗口创建的文本框背景画刷。
+            unsafe {
+                DeleteObject(self.edit_bg_brush as _);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CONFIG_STATE: RefCell<Option<ConfigWindowState>> = const { RefCell::new(None) };
+}
+
+pub fn create(icon: HICON) -> Result<HWND, String> {
+    let class_w = to_wide(CLASS_NAME);
+    let title_w = to_wide("设置");
+    let hinstance = module_handle();
+
+    // SAFETY: 注册统一极简配置窗口类并创建初始隐藏窗口。
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon,
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_w.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&wc);
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let hwnd = CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            style,
+            0,
+            0,
+            CLIENT_W,
+            CLIENT_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("创建统一配置窗口失败".to_string());
+        }
+
+        apply_dwm_rounded_corners(hwnd);
+
+        let dpi = window_dpi(hwnd);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale(CLIENT_W, dpi),
+            bottom: scale(CLIENT_H, dpi),
+        };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
+        MoveWindow(hwnd, 0, 0, rect.right - rect.left, rect.bottom - rect.top, 0);
+
+        CONFIG_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(ConfigWindowState::new(hwnd, dpi));
+        });
+
+        Ok(hwnd)
+    }
+}
+
+/// 以统一配置窗口样式打开 App 本体设置或指定工具模块配置。
+pub fn open(
+    target: ConfigTarget,
+    window_title: &str,
+    header_title: &str,
+    header_subtitle: &str,
+    specs: Vec<SettingSpec>,
+    values: BTreeMap<String, SettingValue>,
+) {
+    let hwnd_opt = CONFIG_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.load(
+            target,
+            header_title.to_string(),
+            header_subtitle.to_string(),
+            specs,
+            values,
+        );
+        Some(state.hwnd)
+    });
+
+    if let Some(hwnd) = hwnd_opt {
+        set_window_text(hwnd, window_title);
+        // SAFETY: 居中显示并聚焦统一配置窗口。
+        unsafe {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetWindowRect(hwnd, &mut rc);
+            if IsWindowVisible(hwnd) == 0 {
+                position_on_cursor_monitor(hwnd, rc.right - rc.left, rc.bottom - rc.top, 0.22);
+            }
+            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+pub fn set_status(message: Option<(String, bool)>) {
+    let hwnd = CONFIG_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.status_message = message;
+        Some(state.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+pub fn hide() {
+    let info = CONFIG_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        let was_recording = state.recording_key.take().is_some();
+        state.recording_allow_mouse = false;
+        state.recording_rdown_mods = None;
+        state.suppress_next_syschar = false;
+        state.suppress_next_rbutton_up = false;
+        Some((state.hwnd, was_recording))
+    });
+    if let Some((hwnd, was_recording)) = info {
+        unsafe {
+            KillTimer(hwnd, TIMER_RECORD_RHOLD);
+        }
+        if was_recording {
+            post_action(AppAction::SetHotkeyCapture(false));
+        }
+        // SAFETY: 隐藏统一配置窗口。
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn destroy_state() {
+    CONFIG_STATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn show_select_popup(hwnd: HWND, anchor_rc: RECT, options: &[SelectOption], current: &str) -> Option<String> {
+    // SAFETY: 在下拉框正下方弹出原生极简选择菜单并返回选中项。
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for (idx, opt) in options.iter().enumerate() {
+            let label_w = to_wide(opt.label);
+            let mut flags = MF_STRING;
+            if opt.value == current {
+                flags |= MF_CHECKED;
+            }
+            AppendMenuW(menu, flags, idx + 1, label_w.as_ptr());
+        }
+        let mut pt = POINT {
+            x: anchor_rc.left,
+            y: anchor_rc.bottom,
+        };
+        ClientToScreen(hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        if cmd >= 1 && cmd <= options.len() {
+            Some(options[cmd - 1].value.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn current_modifiers() -> u32 {
+    // SAFETY: 查询当前键盘修饰键按下状态。
+    unsafe {
+        let mut mods = 0u32;
+        if (GetKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0 {
+            mods |= MOD_CONTROL;
+        }
+        if (GetKeyState(VK_MENU as i32) as u16) & 0x8000 != 0 {
+            mods |= MOD_ALT;
+        }
+        if (GetKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0 {
+            mods |= MOD_SHIFT;
+        }
+        if ((GetKeyState(VK_LWIN as i32) as u16) & 0x8000 != 0)
+            || ((GetKeyState(VK_RWIN as i32) as u16) & 0x8000 != 0)
+        {
+            mods |= MOD_WIN;
+        }
+        mods
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            // SAFETY: 双缓冲绘制统一配置窗口。
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                CONFIG_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow().as_ref() {
+                        state.paint(hdc);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let edit_hdc = wparam as HDC;
+            let brush = CONFIG_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.edit_bg_brush));
+            if let Some(brush) = brush {
+                // SAFETY: 设置内嵌单行文本框配色。
+                unsafe {
+                    SetTextColor(edit_hdc, TEXT_PRIMARY);
+                    SetBkColor(edit_hdc, BG_WINDOW);
+                }
+                return brush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCHAR => {
+            // 吞掉刚录制完 Alt+Space 等系统组合键后的 WM_SYSCHAR，避免弹出窗口系统菜单与提示音。
+            let swallow = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                if state.recording_key.is_some() || state.suppress_next_syschar {
+                    state.suppress_next_syschar = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if swallow {
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam as u32;
+            let recording = CONFIG_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|s| s.recording_key.clone())
+            });
+
+            if let Some(rec_key) = recording {
+                if vk == VK_ESCAPE as u32 {
+                    CONFIG_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state.recording_key = None;
+                            state.recording_allow_mouse = false;
+                            state.recording_rdown_mods = None;
+                            state.suppress_next_syschar = false;
+                        }
+                    });
+                    unsafe {
+                        KillTimer(hwnd, TIMER_RECORD_RHOLD);
+                    }
+                    post_action(AppAction::SetHotkeyCapture(false));
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
+                    CONFIG_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state
+                                .values
+                                .insert(rec_key, SettingValue::Hotkey(String::new()));
+                            state.recording_key = None;
+                            state.recording_allow_mouse = false;
+                            state.recording_rdown_mods = None;
+                            state.suppress_next_syschar = false;
+                            state.status_message = None;
+                        }
+                    });
+                    unsafe {
+                        KillTimer(hwnd, TIMER_RECORD_RHOLD);
+                    }
+                    post_action(AppAction::SetHotkeyCapture(false));
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                if is_modifier_vk(vk) {
+                    return 0;
+                }
+
+                let mods = current_modifiers();
+                let is_fn_key = (0x70..=0x7B).contains(&vk); // F1-F12
+                if vk_to_name(vk).is_some() && (mods != 0 || is_fn_key) {
+                    let formatted = ParsedHotkey { modifiers: mods, vk }.format_canonical();
+                    CONFIG_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state.values.insert(rec_key, SettingValue::Hotkey(formatted));
+                            state.recording_key = None;
+                            state.recording_allow_mouse = false;
+                            state.recording_rdown_mods = None;
+                            state.suppress_next_syschar = (mods & MOD_ALT) != 0;
+                            state.status_message = None;
+                        }
+                    });
+                    unsafe {
+                        KillTimer(hwnd, TIMER_RECORD_RHOLD);
+                    }
+                    post_action(AppAction::SetHotkeyCapture(false));
+                } else {
+                    CONFIG_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state.status_message = Some((
+                                "快捷键需要搭配 Ctrl / Alt / Shift / Win（或 F1-F12）".to_string(),
+                                true,
+                            ));
+                        }
+                    });
+                }
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
+
+            // 非录制状态快捷键：Ctrl+S 保存，Esc 取消隐藏
+            if vk == VK_ESCAPE as u32 {
+                hide();
+                return 0;
+            }
+            if vk == b'S' as u32 && (current_modifiers() & MOD_CONTROL) != 0 {
+                trigger_save();
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (redraw, need_track) = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return (false, false);
+                };
+                let new_hover = state.hit_test(x, y);
+                let redraw = new_hover != state.hover;
+                state.hover = new_hover;
+                let track = !state.tracking_mouse;
+                if track {
+                    state.tracking_mouse = true;
+                }
+                (redraw, track)
+            });
+            if need_track {
+                unsafe {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+            }
+            if redraw {
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            CONFIG_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.tracking_mouse = false;
+                    state.hover = HoverTarget::None;
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            let changed = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                let step = scale(42, state.dpi);
+                let old = state.scroll_y;
+                state.scroll_y -= (delta * step) / 120;
+                state.clamp_scroll();
+                if state.scroll_y != old {
+                    state.sync_text_edit_positions();
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MBUTTONDOWN => {
+            let captured = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                if !state.recording_allow_mouse {
+                    return false;
+                }
+                let Some(rec_key) = state.recording_key.take() else {
+                    return false;
+                };
+                let trigger = ParsedMouseTrigger {
+                    modifiers: current_modifiers(),
+                    button: MouseButtonKind::Middle,
+                };
+                state
+                    .values
+                    .insert(rec_key, SettingValue::Hotkey(trigger.format_canonical()));
+                state.recording_allow_mouse = false;
+                state.recording_rdown_mods = None;
+                state.status_message = None;
+                true
+            });
+            if captured {
+                post_action(AppAction::SetHotkeyCapture(false));
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_XBUTTONDOWN => {
+            let xbtn = ((wparam >> 16) & 0xFFFF) as u16;
+            let btn_kind = match xbtn {
+                1 => Some(MouseButtonKind::X1),
+                2 => Some(MouseButtonKind::X2),
+                _ => None,
+            };
+            let captured = if let Some(button) = btn_kind {
+                CONFIG_STATE.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let Some(state) = guard.as_mut() else {
+                        return false;
+                    };
+                    if !state.recording_allow_mouse {
+                        return false;
+                    }
+                    let Some(rec_key) = state.recording_key.take() else {
+                        return false;
+                    };
+                    let trigger = ParsedMouseTrigger {
+                        modifiers: current_modifiers(),
+                        button,
+                    };
+                    state
+                        .values
+                        .insert(rec_key, SettingValue::Hotkey(trigger.format_canonical()));
+                    state.recording_allow_mouse = false;
+                    state.recording_rdown_mods = None;
+                    state.status_message = None;
+                    true
+                })
+            } else {
+                false
+            };
+            if captured {
+                post_action(AppAction::SetHotkeyCapture(false));
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                // Win32 规范：处理 WM_XBUTTONDOWN 后返回 TRUE(1) 避免穿透触发后退/前进。
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_RBUTTONDOWN => {
+            let start_timer = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                if state.recording_key.is_some() && state.recording_allow_mouse {
+                    state.recording_rdown_mods = Some(current_modifiers());
+                    true
+                } else {
+                    false
+                }
+            });
+            if start_timer {
+                unsafe {
+                    SetTimer(hwnd, TIMER_RECORD_RHOLD, RECORD_RHOLD_MS, None);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER => {
+            if wparam == TIMER_RECORD_RHOLD {
+                unsafe {
+                    KillTimer(hwnd, TIMER_RECORD_RHOLD);
+                }
+                let captured = CONFIG_STATE.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let Some(state) = guard.as_mut() else {
+                        return false;
+                    };
+                    let Some(mods) = state.recording_rdown_mods.take() else {
+                        return false;
+                    };
+                    if !state.recording_allow_mouse {
+                        return false;
+                    }
+                    let Some(rec_key) = state.recording_key.take() else {
+                        return false;
+                    };
+                    let trigger = ParsedMouseTrigger {
+                        modifiers: mods,
+                        button: MouseButtonKind::RightLongPress,
+                    };
+                    state
+                        .values
+                        .insert(rec_key, SettingValue::Hotkey(trigger.format_canonical()));
+                    state.recording_allow_mouse = false;
+                    state.suppress_next_rbutton_up = true;
+                    state.status_message = None;
+                    true
+                });
+                if captured {
+                    post_action(AppAction::SetHotkeyCapture(false));
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_RBUTTONUP => {
+            let (swallow, short_click_hint) = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return (false, false);
+                };
+                if state.suppress_next_rbutton_up {
+                    state.suppress_next_rbutton_up = false;
+                    return (true, false);
+                }
+                if state.recording_rdown_mods.take().is_some() {
+                    state.status_message = Some((
+                        "请长按鼠标右键约 0.3 秒以录制“长按鼠标右键”，或直接按侧键/中键/组合键"
+                            .to_string(),
+                        false,
+                    ));
+                    return (true, true);
+                }
+                (false, false)
+            });
+            if swallow {
+                unsafe {
+                    KillTimer(hwnd, TIMER_RECORD_RHOLD);
+                    if short_click_hint {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+
+            enum ClickOutcome {
+                None,
+                Redraw,
+                RedrawWithCapture(bool),
+                Save,
+                Cancel,
+                OpenDir(PathBuf),
+                SelectPopup {
+                    key: String,
+                    anchor: RECT,
+                    options: &'static [SelectOption],
+                    current: String,
+                    stop_capture: bool,
+                },
+            }
+
+            let outcome = CONFIG_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return ClickOutcome::None;
+                };
+
+                let was_recording = state.recording_key.is_some();
+                let hit = state.hit_test(x, y);
+                match hit {
+                    HoverTarget::SaveBtn => {
+                        state.recording_key = None;
+                        state.recording_allow_mouse = false;
+                        state.recording_rdown_mods = None;
+                        ClickOutcome::Save
+                    }
+                    HoverTarget::CancelBtn => ClickOutcome::Cancel,
+                    HoverTarget::ResetBtn => {
+                        for spec in &state.specs {
+                            state.values.insert(spec.key.to_string(), spec.default.clone());
+                            if let (SettingValue::Text(v), Some(&edit_hwnd)) =
+                                (&spec.default, state.text_edits.get(spec.key))
+                            {
+                                set_window_text(edit_hwnd, v);
+                            }
+                        }
+                        state.recording_key = None;
+                        state.recording_allow_mouse = false;
+                        state.recording_rdown_mods = None;
+                        state.status_message = Some(("已还原默认值，点击“保存”生效".to_string(), false));
+                        if was_recording {
+                            ClickOutcome::RedrawWithCapture(false)
+                        } else {
+                            ClickOutcome::Redraw
+                        }
+                    }
+                    HoverTarget::RowPrimary(idx) => {
+                        let (rows, _) = state.compute_rows();
+                        let row_rc = rows[idx].primary_ctrl;
+                        let key = state.specs[idx].key.to_string();
+                        match &state.specs[idx].kind {
+                            SettingKind::Toggle => {
+                                let cur = matches!(state.values.get(&key), Some(SettingValue::Bool(true)));
+                                state.values.insert(key, SettingValue::Bool(!cur));
+                                state.recording_key = None;
+                                state.status_message = None;
+                                if was_recording {
+                                    ClickOutcome::RedrawWithCapture(false)
+                                } else {
+                                    ClickOutcome::Redraw
+                                }
+                            }
+                            SettingKind::Hotkey { allow_mouse } => {
+                                if state.recording_key.as_deref() == Some(key.as_str()) {
+                                    state.recording_key = None;
+                                    state.recording_allow_mouse = false;
+                                    state.recording_rdown_mods = None;
+                                    ClickOutcome::RedrawWithCapture(false)
+                                } else {
+                                    state.recording_key = Some(key);
+                                    state.recording_allow_mouse = *allow_mouse;
+                                    state.recording_rdown_mods = None;
+                                    state.status_message = Some((
+                                        if *allow_mouse {
+                                            "请按组合键、鼠标侧键/中键，或长按鼠标右键（Esc 取消）"
+                                        } else {
+                                            "请直接按下目标组合键（Esc 取消，Backspace 清除）"
+                                        }
+                                        .to_string(),
+                                        false,
+                                    ));
+                                    ClickOutcome::RedrawWithCapture(true)
+                                }
+                            }
+                            SettingKind::Select { options } => {
+                                state.recording_key = None;
+                                let current = match state.values.get(&key) {
+                                    Some(SettingValue::Select(s)) => s.clone(),
+                                    _ => String::new(),
+                                };
+                                ClickOutcome::SelectPopup {
+                                    key,
+                                    anchor: row_rc,
+                                    options,
+                                    current,
+                                    stop_capture: was_recording,
+                                }
+                            }
+                            SettingKind::ReadOnlyPath => {
+                                let dir = match state.values.get(&key) {
+                                    Some(SettingValue::ReadOnlyPath(p)) => {
+                                        let pb = PathBuf::from(p);
+                                        pb.parent().map(PathBuf::from).unwrap_or(pb)
+                                    }
+                                    _ => return ClickOutcome::None,
+                                };
+                                ClickOutcome::OpenDir(dir)
+                            }
+                            SettingKind::Text { .. } => ClickOutcome::None,
+                        }
+                    }
+                    HoverTarget::RowSecondary(idx) => {
+                        let key = state.specs[idx].key.to_string();
+                        if matches!(state.specs[idx].kind, SettingKind::Hotkey { .. }) {
+                            state
+                                .values
+                                .insert(key, SettingValue::Hotkey(String::new()));
+                            state.recording_key = None;
+                            state.recording_allow_mouse = false;
+                            state.recording_rdown_mods = None;
+                            state.status_message = None;
+                            if was_recording {
+                                ClickOutcome::RedrawWithCapture(false)
+                            } else {
+                                ClickOutcome::Redraw
+                            }
+                        } else {
+                            ClickOutcome::None
+                        }
+                    }
+                    HoverTarget::None => {
+                        if was_recording {
+                            state.recording_key = None;
+                            state.recording_allow_mouse = false;
+                            state.recording_rdown_mods = None;
+                            ClickOutcome::RedrawWithCapture(false)
+                        } else {
+                            ClickOutcome::None
+                        }
+                    }
+                }
+            });
+
+            match outcome {
+                ClickOutcome::None => {}
+                ClickOutcome::Redraw => {
+                    unsafe {
+                        SetFocus(hwnd);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                ClickOutcome::RedrawWithCapture(active) => {
+                    post_action(AppAction::SetHotkeyCapture(active));
+                    unsafe {
+                        SetFocus(hwnd);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                ClickOutcome::Save => {
+                    post_action(AppAction::SetHotkeyCapture(false));
+                    trigger_save();
+                }
+                ClickOutcome::Cancel => hide(),
+                ClickOutcome::OpenDir(dir) => open_directory_in_explorer(&dir),
+                ClickOutcome::SelectPopup {
+                    key,
+                    anchor,
+                    options,
+                    current,
+                    stop_capture,
+                } => {
+                    if stop_capture {
+                        post_action(AppAction::SetHotkeyCapture(false));
+                    }
+                    if let Some(chosen) = show_select_popup(hwnd, anchor, options, &current) {
+                        CONFIG_STATE.with(|slot| {
+                            if let Some(state) = slot.borrow_mut().as_mut() {
+                                state.values.insert(key, SettingValue::Select(chosen));
+                                state.status_message = None;
+                            }
+                        });
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            hide();
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn trigger_save() {
+    let payload = CONFIG_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        let target = state.target.clone()?;
+        Some((target, state.collect_values_with_edits()))
+    });
+    if let Some((target, values)) = payload {
+        post_action(AppAction::ConfigSaved { target, values });
+    }
+}

@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-gnu]
+# 使用 Rust 工具链内置 MinGW 链接器与运行库，避免与系统 PATH 中的外部 GCC（如 w64devkit）产生库冲突
+rustflags = ["-C", "link-self-contained=yes"]

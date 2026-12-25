@@ -1,0 +1,847 @@
+use std::cell::RefCell;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor,
+    SetTextColor,
+};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
+    ES_AUTOHSCROLL, GetClientRect, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+
+use crate::app::theme::{
+    ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
+    DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
+    draw_text, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
+};
+use crate::app::ui::{
+    WM_SEARCH_KEY, apply_dwm_rounded_corners, get_window_text, install_search_edit_subclass,
+    module_handle, position_on_cursor_monitor, set_edit_placeholder, set_window_text, to_wide,
+    window_dpi,
+};
+use crate::app::{AppAction, post_action};
+
+const CLASS_NAME: &str = "MyToolsQuickLaunchWindow";
+const ID_FILTER_EDIT: isize = 301;
+
+const LAUNCHER_W: i32 = 440;
+const INPUT_H: i32 = 52;
+const ITEM_H: i32 = 56;
+const FOOTER_HINT_H: i32 = 28;
+const EMPTY_BODY_H: i32 = 76;
+const MAX_VISIBLE_ITEMS: i32 = 6;
+
+/// 快捷启动浮窗中的单个内置工具条目。
+#[derive(Debug, Clone)]
+pub struct QuickLaunchItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub hotkey: String,
+}
+
+struct QuickLaunchState {
+    hwnd: HWND,
+    filter_edit: HWND,
+    dpi: u32,
+    fonts: FontSet,
+    edit_bg_brush: HBRUSH,
+    items: Vec<QuickLaunchItem>,
+    query: String,
+    selected: usize,
+    hovered: Option<usize>,
+    scroll_y: i32,
+    tracking_mouse: bool,
+    suppress_change: bool,
+}
+
+impl QuickLaunchState {
+    fn new(hwnd: HWND, filter_edit: HWND, dpi: u32) -> Self {
+        // SAFETY: 创建与浮窗主底色一致的画刷供顶部过滤输入框使用。
+        let edit_bg_brush = unsafe { CreateSolidBrush(BG_SURFACE) };
+        Self {
+            hwnd,
+            filter_edit,
+            dpi,
+            fonts: FontSet::new(dpi),
+            edit_bg_brush,
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            hovered: None,
+            scroll_y: 0,
+            tracking_mouse: false,
+            suppress_change: false,
+        }
+    }
+
+    fn desired_pixel_size(&self) -> (i32, i32) {
+        let w = scale(LAUNCHER_W, self.dpi);
+        let body_h = if self.items.is_empty() {
+            scale(EMPTY_BODY_H, self.dpi)
+        } else {
+            let visible_count = (self.items.len() as i32).min(MAX_VISIBLE_ITEMS);
+            visible_count * scale(ITEM_H, self.dpi) + scale(12, self.dpi)
+        };
+        let h = scale(INPUT_H, self.dpi) + body_h + scale(FOOTER_HINT_H, self.dpi);
+        (w, h)
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: scale(LAUNCHER_W, self.dpi),
+            bottom: scale(INPUT_H + EMPTY_BODY_H + FOOTER_HINT_H, self.dpi),
+        };
+        // SAFETY: 读取客户区尺寸。
+        unsafe {
+            GetClientRect(self.hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+    }
+
+    fn list_viewport(&self) -> RECT {
+        let (w, h) = self.client_size();
+        RECT {
+            left: 1,
+            top: scale(INPUT_H, self.dpi),
+            right: w - 1,
+            bottom: (h - scale(FOOTER_HINT_H, self.dpi)).max(scale(INPUT_H, self.dpi)),
+        }
+    }
+
+    fn content_height(&self) -> i32 {
+        if self.items.is_empty() {
+            0
+        } else {
+            self.items.len() as i32 * scale(ITEM_H, self.dpi) + scale(12, self.dpi)
+        }
+    }
+
+    fn max_scroll(&self) -> i32 {
+        let vp = self.list_viewport();
+        (self.content_height() - (vp.bottom - vp.top)).max(0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
+    }
+
+    fn row_rect(&self, idx: usize) -> RECT {
+        let vp = self.list_viewport();
+        let pad_x = scale(8, self.dpi);
+        let pad_top = scale(6, self.dpi);
+        let item_h = scale(ITEM_H, self.dpi);
+        let top = vp.top + pad_top + idx as i32 * item_h - self.scroll_y;
+        RECT {
+            left: vp.left + pad_x,
+            top,
+            right: vp.right - pad_x,
+            bottom: top + item_h - scale(2, self.dpi),
+        }
+    }
+
+    fn hit_test_row(&self, x: i32, y: i32) -> Option<usize> {
+        let vp = self.list_viewport();
+        if !pt_in_rect(vp, x, y) {
+            return None;
+        }
+        for idx in 0..self.items.len() {
+            let rc = self.row_rect(idx);
+            if rc.bottom < vp.top || rc.top > vp.bottom {
+                continue;
+            }
+            if pt_in_rect(rc, x, y) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let vp = self.list_viewport();
+        let vp_h = (vp.bottom - vp.top).max(1);
+        let item_h = scale(ITEM_H, self.dpi);
+        let pad_top = scale(6, self.dpi);
+        let top = pad_top + self.selected as i32 * item_h;
+        let bottom = top + item_h;
+        if top < self.scroll_y {
+            self.scroll_y = top;
+        } else if bottom > self.scroll_y + vp_h {
+            self.scroll_y = bottom - vp_h;
+        }
+        self.clamp_scroll();
+    }
+
+    fn layout_filter_edit(&self) {
+        let (w, _) = self.client_size();
+        let edit_h = scale(22, self.dpi);
+        let top = (scale(INPUT_H, self.dpi) - edit_h) / 2;
+        let pad_x = scale(16, self.dpi);
+        // SAFETY: 放置快捷启动顶部过滤框。
+        unsafe {
+            MoveWindow(
+                self.filter_edit,
+                pad_x,
+                top,
+                (w - pad_x * 2).max(60),
+                edit_h,
+                1,
+            );
+        }
+    }
+
+    fn paint(&self, hdc: HDC) {
+        let (w, h) = self.client_size();
+        let Some(buf) = DoubleBuffer::new(hdc, w, h) else {
+            return;
+        };
+        let dc = buf.hdc;
+
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            BG_SURFACE,
+        );
+
+        let vp = self.list_viewport();
+        if self.items.is_empty() {
+            let title = if self.query.trim().is_empty() {
+                "暂无已加入快捷启动的内部工具"
+            } else {
+                "没有匹配的快捷启动工具"
+            };
+            draw_text(
+                dc,
+                title,
+                RECT {
+                    left: scale(16, self.dpi),
+                    top: vp.top + scale(14, self.dpi),
+                    right: w - scale(16, self.dpi),
+                    bottom: vp.top + scale(38, self.dpi),
+                },
+                self.fonts.body,
+                TEXT_SECONDARY,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
+            if self.query.trim().is_empty() {
+                draw_text(
+                    dc,
+                    "双击托盘图标在工具配置中开启“加入快捷启动菜单”",
+                    RECT {
+                        left: scale(16, self.dpi),
+                        top: vp.top + scale(40, self.dpi),
+                        right: w - scale(16, self.dpi),
+                        bottom: vp.top + scale(62, self.dpi),
+                    },
+                    self.fonts.caption,
+                    TEXT_MUTED,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
+        } else {
+            for (idx, item) in self.items.iter().enumerate() {
+                let rc = self.row_rect(idx);
+                if rc.bottom < vp.top || rc.top > vp.bottom {
+                    continue;
+                }
+                let is_selected = idx == self.selected;
+                let is_hovered = self.hovered == Some(idx);
+                if is_selected || is_hovered {
+                    fill_round_rect(
+                        dc,
+                        rc,
+                        scale(7, self.dpi),
+                        if is_selected { BG_SELECTED } else { BG_HOVER },
+                        None,
+                    );
+                }
+
+                // 左侧极简选中竖条
+                if is_selected {
+                    let bar_w = scale(3, self.dpi).max(2);
+                    fill_round_rect(
+                        dc,
+                        RECT {
+                            left: rc.left + scale(4, self.dpi),
+                            top: rc.top + scale(12, self.dpi),
+                            right: rc.left + scale(4, self.dpi) + bar_w,
+                            bottom: rc.bottom - scale(12, self.dpi),
+                        },
+                        bar_w / 2,
+                        ACCENT,
+                        None,
+                    );
+                }
+
+                // 右侧直达快捷键标签（如有）
+                let mut text_right = rc.right - scale(12, self.dpi);
+                if !item.hotkey.trim().is_empty() {
+                    let pad_x = scale(7, self.dpi);
+                    let tw = measure_text_width(dc, &item.hotkey, self.fonts.badge);
+                    let pill_w = tw + pad_x * 2;
+                    let pill_h = scale(20, self.dpi);
+                    let pill_top = rc.top + ((rc.bottom - rc.top) - pill_h) / 2;
+                    let pill_rc = RECT {
+                        left: text_right - pill_w,
+                        top: pill_top,
+                        right: text_right,
+                        bottom: pill_top + pill_h,
+                    };
+                    fill_round_rect(dc, pill_rc, scale(5, self.dpi), BG_BADGE, None);
+                    draw_text(
+                        dc,
+                        &item.hotkey,
+                        pill_rc,
+                        self.fonts.badge,
+                        TEXT_SECONDARY,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    text_right = pill_rc.left - scale(10, self.dpi);
+                }
+
+                let text_left = rc.left + scale(16, self.dpi);
+                draw_text(
+                    dc,
+                    &item.name,
+                    RECT {
+                        left: text_left,
+                        top: rc.top + scale(7, self.dpi),
+                        right: text_right.max(text_left + scale(60, self.dpi)),
+                        bottom: rc.top + scale(29, self.dpi),
+                    },
+                    self.fonts.body_bold,
+                    TEXT_PRIMARY,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+                draw_text(
+                    dc,
+                    &item.description,
+                    RECT {
+                        left: text_left,
+                        top: rc.top + scale(29, self.dpi),
+                        right: text_right.max(text_left + scale(60, self.dpi)),
+                        bottom: rc.bottom - scale(6, self.dpi),
+                    },
+                    self.fonts.caption,
+                    TEXT_SECONDARY,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
+
+            let max_scroll = self.max_scroll();
+            if max_scroll > 0 {
+                let vp_h = (vp.bottom - vp.top).max(1);
+                let total_h = self.content_height().max(vp_h);
+                let thumb_h = ((vp_h * vp_h) / total_h).max(scale(24, self.dpi));
+                let track = (vp_h - thumb_h).max(1);
+                let thumb_y = vp.top + (self.scroll_y * track) / max_scroll;
+                let bar_w = scale(3, self.dpi).max(2);
+                fill_round_rect(
+                    dc,
+                    RECT {
+                        left: w - scale(6, self.dpi),
+                        top: thumb_y,
+                        right: w - scale(6, self.dpi) + bar_w,
+                        bottom: thumb_y + thumb_h,
+                    },
+                    bar_w / 2,
+                    SCROLLBAR_THUMB,
+                    None,
+                );
+            }
+        }
+
+        // 顶部输入区覆盖层与分割线
+        let input_h = scale(INPUT_H, self.dpi);
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: input_h,
+            },
+            BG_SURFACE,
+        );
+        draw_line(dc, 1, input_h - 1, w - 1, input_h - 1, BORDER_LIGHT);
+
+        // 底部操作提示条
+        let footer_top = h - scale(FOOTER_HINT_H, self.dpi);
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: footer_top,
+                right: w,
+                bottom: h,
+            },
+            BG_WINDOW,
+        );
+        draw_line(dc, 1, footer_top, w - 1, footer_top, BORDER_LIGHT);
+        draw_text(
+            dc,
+            "内部模块快捷启动",
+            RECT {
+                left: scale(14, self.dpi),
+                top: footer_top,
+                right: w / 2,
+                bottom: h,
+            },
+            self.fonts.badge,
+            TEXT_MUTED,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            "↑↓ 选择 · Enter 启动 · Esc 关闭",
+            RECT {
+                left: w / 2 - scale(20, self.dpi),
+                top: footer_top,
+                right: w - scale(14, self.dpi),
+                bottom: h,
+            },
+            self.fonts.badge,
+            TEXT_MUTED,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
+
+        // 极简 1px 边框（兼顾 Win10 与 Win11 浮窗边缘清晰度）
+        draw_line(dc, 0, 0, w - 1, 0, BORDER_STRONG);
+        draw_line(dc, w - 1, 0, w - 1, h - 1, BORDER_STRONG);
+        draw_line(dc, w - 1, h - 1, 0, h - 1, BORDER_STRONG);
+        draw_line(dc, 0, h - 1, 0, 0, BORDER_STRONG);
+
+        buf.present(hdc);
+    }
+}
+
+impl Drop for QuickLaunchState {
+    fn drop(&mut self) {
+        if !self.edit_bg_brush.is_null() {
+            // SAFETY: 释放由本结构体创建的背景画刷。
+            unsafe {
+                DeleteObject(self.edit_bg_brush as _);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static QUICK_STATE: RefCell<Option<QuickLaunchState>> = const { RefCell::new(None) };
+}
+
+pub fn create() -> Result<HWND, String> {
+    let class_w = to_wide(CLASS_NAME);
+    let hinstance = module_handle();
+
+    // SAFETY: 注册无边框顶层快捷启动浮窗类并创建初始隐藏窗口。
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_w.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_w.as_ptr(),
+            ptr::null(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            LAUNCHER_W,
+            INPUT_H + EMPTY_BODY_H + FOOTER_HINT_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("创建快捷启动浮窗失败".to_string());
+        }
+
+        apply_dwm_rounded_corners(hwnd);
+
+        let dpi = window_dpi(hwnd);
+        let edit_class = to_wide("EDIT");
+        let filter_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            ptr::null(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            100,
+            24,
+            hwnd,
+            ID_FILTER_EDIT as _,
+            hinstance,
+            ptr::null(),
+        );
+
+        let state = QuickLaunchState::new(hwnd, filter_edit, dpi);
+        SendMessageW(filter_edit, WM_SETFONT, state.fonts.title as WPARAM, 1);
+        set_edit_placeholder(filter_edit, "快捷启动内部工具...");
+        install_search_edit_subclass(filter_edit);
+        state.layout_filter_edit();
+
+        QUICK_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(state);
+        });
+
+        Ok(hwnd)
+    }
+}
+
+pub fn is_visible() -> bool {
+    QUICK_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|s| unsafe { IsWindowVisible(s.hwnd) != 0 })
+            .unwrap_or(false)
+    })
+}
+
+pub fn current_query() -> String {
+    QUICK_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|s| s.query.clone())
+            .unwrap_or_default()
+    })
+}
+
+pub fn open_with_items(items: Vec<QuickLaunchItem>) {
+    let prepared = QUICK_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.items = items;
+        state.query.clear();
+        state.selected = 0;
+        state.hovered = None;
+        state.scroll_y = 0;
+        state.suppress_change = true;
+        let (w, h) = state.desired_pixel_size();
+        Some((state.hwnd, state.filter_edit, w, h))
+    });
+
+    if let Some((hwnd, edit, w, h)) = prepared {
+        set_window_text(edit, "");
+        QUICK_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.suppress_change = false;
+            }
+        });
+        // SAFETY: 按当前条目数自适应浮窗高度，定位到当前光标所在屏幕并聚焦输入框。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            QUICK_STATE.with(|slot| {
+                if let Some(state) = slot.borrow().as_ref() {
+                    state.layout_filter_edit();
+                }
+            });
+            position_on_cursor_monitor(hwnd, w, h, 0.22);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(edit);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+pub fn update_filtered_items(items: Vec<QuickLaunchItem>) {
+    let resized = QUICK_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.items = items;
+        state.selected = 0;
+        state.hovered = None;
+        state.scroll_y = 0;
+        let (w, h) = state.desired_pixel_size();
+        Some((state.hwnd, w, h))
+    });
+
+    if let Some((hwnd, w, h)) = resized {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+pub fn hide() {
+    let hwnd = QUICK_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
+    if let Some(hwnd) = hwnd {
+        // SAFETY: 隐藏快捷启动浮窗，做到“呼之即来、用完即走”。
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn destroy_state() {
+    QUICK_STATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn trigger_launch_at(idx: usize) {
+    let tool_id = QUICK_STATE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|s| s.items.get(idx))
+            .map(|item| item.id.clone())
+    });
+    if let Some(id) = tool_id {
+        // 先隐藏浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
+        hide();
+        post_action(AppAction::LaunchTool(id));
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                QUICK_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow().as_ref() {
+                        state.paint(hdc);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let edit_hdc = wparam as HDC;
+            let brush = QUICK_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.edit_bg_brush));
+            if let Some(brush) = brush {
+                unsafe {
+                    SetTextColor(edit_hdc, TEXT_PRIMARY);
+                    SetBkColor(edit_hdc, BG_SURFACE);
+                }
+                return brush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE {
+                hide();
+            }
+            0
+        }
+        WM_COMMAND => {
+            let ctrl_id = (wparam & 0xFFFF) as isize;
+            let notify = ((wparam >> 16) & 0xFFFF) as u32;
+            if ctrl_id == ID_FILTER_EDIT && notify == EN_CHANGE {
+                let edit_opt = QUICK_STATE.with(|slot| {
+                    let guard = slot.borrow();
+                    let state = guard.as_ref()?;
+                    if state.suppress_change {
+                        None
+                    } else {
+                        Some(state.filter_edit)
+                    }
+                });
+                if let Some(edit) = edit_opt {
+                    let new_query = get_window_text(edit);
+                    QUICK_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            state.query = new_query;
+                        }
+                    });
+                    post_action(AppAction::QuickLaunchQueryChanged);
+                }
+            }
+            0
+        }
+        WM_SEARCH_KEY | WM_KEYDOWN => {
+            let vk = wparam as u16;
+            match vk {
+                VK_UP | VK_DOWN => {
+                    let changed = QUICK_STATE.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        let Some(state) = guard.as_mut() else {
+                            return false;
+                        };
+                        let len = state.items.len();
+                        if len == 0 {
+                            return false;
+                        }
+                        state.selected = if vk == VK_DOWN {
+                            (state.selected + 1) % len
+                        } else {
+                            (state.selected + len - 1) % len
+                        };
+                        state.ensure_selected_visible();
+                        true
+                    });
+                    if changed {
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                    0
+                }
+                VK_RETURN => {
+                    let sel = QUICK_STATE.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .filter(|s| !s.items.is_empty())
+                            .map(|s| s.selected)
+                    });
+                    if let Some(idx) = sel {
+                        trigger_launch_at(idx);
+                    }
+                    0
+                }
+                VK_ESCAPE => {
+                    hide();
+                    0
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (redraw, need_track) = QUICK_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return (false, false);
+                };
+                let new_hover = state.hit_test_row(x, y);
+                let redraw = new_hover != state.hovered;
+                state.hovered = new_hover;
+                if let Some(idx) = new_hover {
+                    state.selected = idx;
+                }
+                let track = !state.tracking_mouse;
+                if track {
+                    state.tracking_mouse = true;
+                }
+                (redraw, track)
+            });
+            if need_track {
+                unsafe {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+            }
+            if redraw {
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            QUICK_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.tracking_mouse = false;
+                    state.hovered = None;
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            let changed = QUICK_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                let step = scale(42, state.dpi);
+                let old = state.scroll_y;
+                state.scroll_y -= (delta * step) / 120;
+                state.clamp_scroll();
+                state.scroll_y != old
+            });
+            if changed {
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let hit = QUICK_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|s| s.hit_test_row(x, y))
+            });
+            if let Some(idx) = hit {
+                trigger_launch_at(idx);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
