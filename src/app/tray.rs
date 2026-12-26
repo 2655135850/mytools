@@ -6,15 +6,17 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, MF_SEPARATOR, MF_STRING,
-    PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenu, WM_APP, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, KillTimer, MF_SEPARATOR,
+    MF_STRING, PostMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_NULL,
 };
 
 use crate::app::ui::to_wide;
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
+pub const TRAY_RETRY_TIMER: usize = 9002;
 
+const RETRY_DELAYS_MS: [u32; 6] = [500, 1_000, 2_000, 4_000, 8_000, 16_000];
 const TRAY_UID: u32 = 1;
 const CMD_OPEN_SETTINGS: u32 = 1001;
 const CMD_OPEN_QUICK_LAUNCH: u32 = 1002;
@@ -72,6 +74,26 @@ pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     added: bool,
+    // 0 表示没有挂起的计时器，非零值为下一次重试的序号。
+    retry_step: usize,
+}
+
+fn register_icon(
+    verify_first: bool,
+    step: usize,
+    mut send: impl FnMut(u32) -> bool,
+    arm_timer: impl FnOnce(u32) -> bool,
+) -> (bool, usize) {
+    // Explorer 可能已处理上一次超时的 ADD。同一 HWND 和 uID 可以用 MODIFY 确认。
+    if (verify_first && send(NIM_MODIFY)) || send(NIM_ADD) || send(NIM_MODIFY) {
+        return (true, 0);
+    }
+    if let Some(&delay) = RETRY_DELAYS_MS.get(step)
+        && arm_timer(delay)
+    {
+        return (false, step + 1);
+    }
+    (false, 0)
 }
 
 impl TrayIcon {
@@ -80,28 +102,53 @@ impl TrayIcon {
             hwnd,
             icon,
             added: false,
+            retry_step: 0,
         };
         tray.add();
         tray
     }
 
     pub fn add(&mut self) {
-        let mut data = self.build_nid();
-        // SAFETY: NOTIFYICONDATAW 结构体大小与字段完整初始化。
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &mut data) };
-        self.added = ok != 0;
+        // 首次启动或收到 TaskbarCreated 时重新建立图标。
+        self.refresh(false, 0);
+    }
+
+    pub fn ensure(&mut self) {
+        // 唤醒已有实例时优先复用图标。正在重试时保留当前退避间隔。
+        self.refresh(true, self.retry_step.saturating_sub(1));
+    }
+
+    pub fn retry(&mut self) {
+        // KillTimer 不会移除已入队的 WM_TIMER。
+        if self.retry_step != 0 {
+            self.refresh(false, self.retry_step);
+        }
+    }
+
+    fn refresh(&mut self, verify_first: bool, step: usize) {
+        self.cancel_retry();
+        let data = self.build_nid();
+        let hwnd = self.hwnd;
+        (self.added, self.retry_step) = register_icon(
+            verify_first,
+            step,
+            |command| unsafe { Shell_NotifyIconW(command, &data) != 0 },
+            |delay| unsafe { SetTimer(hwnd, TRAY_RETRY_TIMER, delay, None) != 0 },
+        );
+    }
+
+    fn cancel_retry(&mut self) {
+        if std::mem::take(&mut self.retry_step) != 0 {
+            unsafe { KillTimer(self.hwnd, TRAY_RETRY_TIMER) };
+        }
     }
 
     pub fn remove(&mut self) {
-        if !self.added {
-            return;
+        self.cancel_retry();
+        if std::mem::take(&mut self.added) {
+            let data = self.build_nid();
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
         }
-        let mut data = self.build_nid();
-        // SAFETY: 退出或清理时卸载托盘图标。
-        unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &mut data);
-        }
-        self.added = false;
     }
 
     /// 在当前鼠标位置弹出极简托盘右键菜单（不持有应用状态借用，防止模态菜单重入）。
@@ -129,7 +176,12 @@ impl TrayIcon {
             if menu.is_null() {
                 return None;
             }
-            AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS as usize, open_label.as_ptr());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_SETTINGS as usize,
+                open_label.as_ptr(),
+            );
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -137,7 +189,12 @@ impl TrayIcon {
                 quick_label.as_ptr(),
             );
             if todo_enabled {
-                AppendMenuW(menu, MF_STRING, CMD_TODO as usize, to_wide("待办管理").as_ptr());
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_TODO as usize,
+                    to_wide("待办管理").as_ptr(),
+                );
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, exit_label.as_ptr());
@@ -188,5 +245,62 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         self.remove();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_and_recovery_reuse_existing_icons() {
+        for (verify, expected) in [
+            (false, &[NIM_ADD][..]),
+            (false, &[NIM_ADD, NIM_MODIFY][..]),
+            (true, &[NIM_MODIFY][..]),
+            (true, &[NIM_MODIFY, NIM_ADD][..]),
+            (true, &[NIM_MODIFY, NIM_ADD, NIM_MODIFY][..]),
+        ] {
+            let mut calls = Vec::new();
+            let result = register_icon(
+                verify,
+                0,
+                |cmd| {
+                    calls.push(cmd);
+                    calls.len() == expected.len()
+                },
+                |_| panic!("成功后不应安排重试"),
+            );
+            assert_eq!(calls, expected);
+            assert_eq!(result, (true, 0));
+        }
+    }
+
+    #[test]
+    fn unavailable_explorer_uses_a_finite_backoff() {
+        let mut delays = Vec::new();
+        let mut step = 0;
+        for _ in 0..=RETRY_DELAYS_MS.len() {
+            let (added, next) = register_icon(
+                false,
+                step,
+                |_| false,
+                |delay| {
+                    delays.push(delay);
+                    true
+                },
+            );
+            assert!(!added);
+            step = next;
+        }
+        assert_eq!(delays, RETRY_DELAYS_MS);
+        assert_eq!(step, 0);
+        assert_eq!(register_icon(true, step, |_| false, |_| true), (false, 1));
+    }
+
+    #[test]
+    fn recovery_or_timer_failure_leaves_no_retry_pending() {
+        assert_eq!(register_icon(false, 2, |_| true, |_| true), (true, 0));
+        assert_eq!(register_icon(false, 2, |_| false, |_| false), (false, 0));
     }
 }

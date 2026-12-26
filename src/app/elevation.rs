@@ -9,10 +9,9 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, GetLastError, LocalFree, RPC_E_CHANGED_MODE},
+    Foundation::{ERROR_CANCELLED, GetLastError, RPC_E_CHANGED_MODE},
     Security::{
-        Authorization::ConvertSidToStringSidW, GetTokenInformation, SECURITY_MAX_SID_SIZE,
-        TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited, TokenUser,
+        GetTokenInformation, TOKEN_QUERY, TokenElevationType, TokenElevationTypeLimited,
     },
     System::{
         Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
@@ -44,39 +43,6 @@ fn token() -> Result<OwnedHandle, String> {
         return Err("无法读取 Windows 账户信息".into());
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
-}
-
-pub(super) fn user_sid() -> Result<String, String> {
-    #[repr(C)]
-    struct UserBuffer {
-        user: TOKEN_USER,
-        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
-    }
-    let token = token()?;
-    // TOKEN_USER 中的指针指向同一块缓冲区，转换完成前保持它的地址不变。
-    unsafe {
-        let mut buf: UserBuffer = mem::zeroed();
-        let mut size = 0;
-        let mut raw = ptr::null_mut();
-        if GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            ptr::from_mut(&mut buf).cast(),
-            size_of::<UserBuffer>() as u32,
-            &mut size,
-        ) == 0
-            || ConvertSidToStringSidW(buf.user.User.Sid, &mut raw) == 0
-        {
-            return Err("无法获取当前用户 SID".into());
-        }
-        let mut len = 0;
-        while *raw.add(len) != 0 {
-            len += 1;
-        }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
-        LocalFree(raw.cast());
-        Ok(sid)
-    }
 }
 
 fn has_split_token() -> Result<bool, String> {
@@ -164,10 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_comes_from_current_process_without_requesting_elevation() {
-        let sid = user_sid().unwrap();
-        assert!(sid.starts_with("S-1-"));
-        assert!(sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-'));
+    fn check_current_token_without_requesting_elevation() {
         assert!(!has_split_token().unwrap() || !is_admin());
     }
 }

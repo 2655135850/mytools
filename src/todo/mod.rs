@@ -87,7 +87,7 @@ impl ToolModule for Todo {
 
     fn launch(&self, _: &LaunchContext<'_>) -> Result<(), String> {
         with_store(|_| Ok(()))?;
-        window::show()
+        window::show().inspect_err(|_| release_idle_store())
     }
 }
 
@@ -96,13 +96,22 @@ struct Pending {
     started: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Ready,
+    Checking,
+    ReadFailed,
+    WriteFailed,
+}
+
 struct Runtime {
     host: HWND,
     path: PathBuf,
     store: Option<Store>,
     reminders: bool,
     show_title: bool,
-    last_check: String,
+    next_due: Option<String>,
+    delivery: Delivery,
     pending: Option<Pending>,
 }
 
@@ -110,14 +119,66 @@ thread_local! {
     static STATE: RefCell<Option<Runtime>> = const { RefCell::new(None) };
 }
 
+impl Runtime {
+    fn arm(&self, delay: Option<u32>) {
+        if self.delivery == Delivery::Checking {
+            return;
+        }
+        let wait = match self.next_due.as_deref() {
+            _ if !self.reminders => None,
+            _ if self.delivery == Delivery::ReadFailed => Some(delay.unwrap_or(60_000)),
+            Some(due) => Some(delay.unwrap_or_else(|| store::reminder_delay_ms(due))),
+            None => None,
+        };
+        unsafe {
+            if let Some(ms) = wait {
+                SetTimer(self.host, REMINDER_TIMER, ms, None);
+            } else {
+                KillTimer(self.host, REMINDER_TIMER);
+            }
+        }
+    }
+
+    fn reschedule(&mut self, delay: Option<u32>) {
+        self.next_due = self
+            .store
+            .as_ref()
+            .filter(|_| self.reminders)
+            .and_then(Store::next_reminder)
+            .map(str::to_owned);
+        self.arm(delay);
+    }
+}
+
+// 窗口已关闭或列表最小化后只保留下次提醒时间。通知被系统接受前保留读取时的原数据。
+fn release_idle_store() {
+    if !window::needs_store() && !editor::active() {
+        STATE.with_borrow_mut(|slot| {
+            if let Some(rt) = slot
+                && rt.delivery != Delivery::Checking
+            {
+                rt.store = None;
+            }
+        });
+    }
+}
+
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
     STATE.with_borrow_mut(|slot| {
         let rt = slot.as_mut().ok_or("待办管理已停用")?;
         if rt.store.is_none() {
             rt.store = Some(Store::open(rt.path.clone())?);
+            if matches!(rt.delivery, Delivery::Ready | Delivery::ReadFailed) {
+                rt.delivery = Delivery::Ready;
+                rt.reschedule(None);
+            }
         }
         f(rt.store.as_mut().unwrap())
     })
+}
+
+pub(crate) fn data_path(dir: &Path) -> PathBuf {
+    dir.join("tasks.json")
 }
 
 pub(crate) fn configure(host: HWND, dir: &Path, config: &ToolConfig) {
@@ -136,36 +197,57 @@ pub(crate) fn configure(host: HWND, dir: &Path, config: &ToolConfig) {
     STATE.with_borrow_mut(|slot| {
         let rt = slot.get_or_insert_with(|| Runtime {
             host,
-            path: dir.join("tasks.json"),
+            path: data_path(dir),
             store: None,
             reminders,
             show_title: true,
-            last_check: String::new(),
+            next_due: None,
+            delivery: Delivery::Ready,
             pending: None,
         });
         rt.reminders = reminders;
         rt.show_title = flag("show_title");
-    });
-    if reminders && let Err(err) = with_store(|_| Ok(())) {
-        tray::notify(host, "无法加载待办提醒", &err);
-        return;
-    }
-    schedule();
-}
-
-// 无待提醒事项时不保留宿主计时器。首次启动也检查停机期间错过的到期时间。
-fn schedule() {
-    STATE.with_borrow_mut(|slot| {
-        let Some(rt) = slot else { return };
-        rt.last_check.clear();
-        unsafe {
-            if rt.reminders && rt.store.as_ref().is_some_and(Store::has_pending) {
-                SetTimer(rt.host, REMINDER_TIMER, 15_000, None);
-            } else {
-                KillTimer(rt.host, REMINDER_TIMER);
-            }
+        if rt.delivery != Delivery::Checking {
+            rt.delivery = Delivery::Ready;
+        }
+        if !reminders || rt.store.is_some() {
+            rt.reschedule(None);
         }
     });
+    if reminders && let Err(err) = with_store(|_| Ok(())) {
+        STATE.with_borrow_mut(|slot| {
+            if let Some(rt) = slot {
+                rt.delivery = Delivery::ReadFailed;
+                rt.arm(None);
+            }
+        });
+        tray::notify(host, "无法加载待办提醒", &err);
+    }
+    release_idle_store();
+}
+
+fn schedule() {
+    STATE.with_borrow_mut(|slot| {
+        if let Some(rt) = slot {
+            if rt.delivery != Delivery::Checking {
+                rt.delivery = Delivery::Ready;
+            }
+            rt.reschedule(None);
+        }
+    });
+    release_idle_store();
+}
+
+pub(crate) fn clock_changed() {
+    // 系统调时和恢复广播可能重入，留到计时消息再读取任务和投递提醒。
+    STATE.with(|slot| {
+        if let Ok(rt) = slot.try_borrow()
+            && let Some(rt) = rt.as_ref()
+        {
+            rt.arm(Some(100));
+        }
+    });
+    window::clock_changed();
 }
 
 fn notice(tasks: &[&Task], show_title: bool) -> (String, String) {
@@ -184,31 +266,64 @@ fn notice(tasks: &[&Task], show_title: bool) -> (String, String) {
 }
 
 fn check_due(now: &str, send: impl Fn(HWND, &str, &str) -> bool) {
-    let message = STATE.with_borrow_mut(|slot| {
+    let ready = STATE.with_borrow_mut(|slot| {
         let rt = slot.as_mut()?;
-        if !rt.reminders || rt.last_check == now {
+        if !rt.reminders || matches!(rt.delivery, Delivery::Checking | Delivery::WriteFailed) {
             return None;
         }
-        rt.last_check = now.to_owned();
-        let tasks = rt.store.as_ref()?.due(now);
-        (!tasks.is_empty()).then(|| (rt.host, notice(&tasks, rt.show_title)))
+        let read_failed = rt.delivery == Delivery::ReadFailed;
+        if !read_failed && rt.next_due.as_deref()? > now {
+            // 整点校时、时钟回拨或过期的计时消息，不访问磁盘。
+            rt.arm(None);
+            return None;
+        }
+        rt.delivery = Delivery::Checking;
+        unsafe { KillTimer(rt.host, REMINDER_TIMER) };
+        Some((rt.host, rt.show_title, read_failed))
     });
-    let Some((host, (title, body))) = message else {
+    let Some((host, show_title, read_failed)) = ready else {
         return;
     };
-    // 发送时不持有运行时借用。失败后重新读取当前任务与隐私设置，避免推送已删除的内容。
-    if !send(host, &title, &body) {
-        schedule();
-        return;
-    }
-    if let Err(err) = with_store(|store| store.mark_due(now)) {
-        // 不反复弹同一写入错误。再次保存或启用提醒时重新调度。
-        unsafe { KillTimer(host, REMINDER_TIMER) };
+    let message = with_store(|store| {
+        let tasks = store.due(now);
+        Ok((!tasks.is_empty()).then(|| notice(&tasks, show_title)))
+    });
+    // 系统通知可能重入宿主。投递失败不记已提醒，重试时重新读取任务和隐私设置。
+    let mut write_error = None;
+    let (delivery, retry) = match message {
+        Err(err) => {
+            if !read_failed {
+                send(host, "无法加载待办提醒", &err);
+            }
+            (Delivery::ReadFailed, None)
+        }
+        Ok(Some((title, body))) if !send(host, &title, &body) => (Delivery::Ready, Some(15_000)),
+        Ok(Some(_)) => {
+            if let Err(err) = with_store(|store| store.mark_due(now)) {
+                write_error = Some(err);
+                (Delivery::WriteFailed, None)
+            } else {
+                (Delivery::Ready, None)
+            }
+        }
+        Ok(None) => (Delivery::Ready, None),
+    };
+    STATE.with_borrow_mut(|slot| {
+        let Some(rt) = slot.as_mut().filter(|rt| rt.delivery == Delivery::Checking) else {
+            return;
+        };
+        rt.delivery = delivery;
+        if delivery == Delivery::WriteFailed {
+            // 已显示通知但回写失败，等用户再次保存或启用提醒，避免同一提示反复弹出。
+            rt.next_due = None;
+        } else {
+            rt.reschedule(retry);
+        }
+    });
+    release_idle_store();
+    if let Some(err) = write_error {
         send(host, "待办提醒未能保存", &err);
-        return;
     }
-    schedule();
-    window::refresh(None);
 }
 
 fn save(task: Task) -> Result<u64, String> {
@@ -226,7 +341,7 @@ fn save(task: Task) -> Result<u64, String> {
 pub(crate) fn open_reminders() -> Result<(), String> {
     with_store(|_| Ok(()))?;
     window::show_all(None);
-    window::show()
+    window::show().inspect_err(|_| release_idle_store())
 }
 
 fn draft(input: Option<Input>) -> Result<(), String> {
@@ -234,7 +349,7 @@ fn draft(input: Option<Input>) -> Result<(), String> {
         intake::validate(item)?;
     }
     with_store(|_| Ok(()))?;
-    editor::show(Task::default(), input)
+    editor::show(Task::default(), input).inspect_err(|_| release_idle_store())
 }
 
 pub(crate) fn from_text(text: String) -> Result<(), String> {

@@ -1,16 +1,14 @@
-//! 只管理当前 Windows 用户的 mytools 登录启动项。
-mod location;
-mod task;
-
-use super::elevation;
+//! 仅在用户保存开关变更时管理当前账户的 mytools 登录启动项。
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -21,16 +19,14 @@ const MAX_COMMAND: usize = 260;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Registration {
-    Missing,
+    Off,
     Current,
-    Administrator,
     Other,
 }
 
-impl Registration {
-    pub(super) fn enabled(self) -> bool {
-        matches!(self, Self::Current | Self::Administrator)
-    }
+thread_local! {
+    // 同一 UI 线程只有一个设置窗口。保留完整原值才能识别两条不同的 Other。
+    static OPENED: RefCell<Option<OsString>> = const { RefCell::new(None) };
 }
 
 pub(super) fn is_login_launch() -> bool {
@@ -51,77 +47,131 @@ fn current_command() -> Result<OsString, String> {
         .map_err(|err| format!("无法获取当前程序路径：{err}"))
 }
 
-fn classify(value: &OsStr, expected: &OsStr) -> Registration {
-    if value.eq_ignore_ascii_case(expected) {
-        Registration::Current
-    } else {
-        Registration::Other
+fn classify(value: Option<&OsStr>, current: &OsStr) -> Result<Registration, String> {
+    let Some(value) = value else {
+        return Ok(Registration::Off);
+    };
+    if value == current {
+        return Ok(Registration::Current);
     }
+
+    // 只接管本工具生成的命令格式。不能因值名相同就覆盖别的程序或附加参数。
+    let invalid = "已有同名启动项，格式不匹配，无法安全修改";
+    let (exe, _) = value
+        .to_str()
+        .and_then(|s| s.strip_prefix('"'))
+        .and_then(|s| s.split_once("\" "))
+        .filter(|(_, arg)| *arg == LOGIN_ARG)
+        .ok_or(invalid)?;
+    let path = Path::new(exe);
+    if !path.is_absolute()
+        || exe.contains(['"', '<', '>', '|', '*', '?'])
+        || exe.chars().any(char::is_control)
+        || !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)))
+        || exe.chars().skip(2).any(|c| c == ':')
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(invalid.into());
+    }
+    if value.eq_ignore_ascii_case(current) {
+        return Ok(Registration::Current);
+    }
+    if !exe.ends_with(['\\', '/'])
+        && path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("mytools.exe"))
+    {
+        return Ok(Registration::Other);
+    }
+    Err(invalid.into())
 }
 
-fn run_key() -> Result<Registration, String> {
+fn read_command() -> Result<Option<OsString>, String> {
     let mut data = [0u16; MAX_COMMAND + 1];
     let mut bytes = size_of_val(&data) as u32;
-    // SAFETY: 只读取指定的字符串值，缓冲区大小以字节计，包含终止符。
+    // 不展开环境变量，也不接受其他类型的同名值。
     let code = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN,
             NAME,
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_NOEXPAND,
             ptr::null_mut(),
             data.as_mut_ptr().cast(),
             &mut bytes,
         )
     };
     match code {
-        ERROR_FILE_NOT_FOUND => Ok(Registration::Missing),
+        ERROR_FILE_NOT_FOUND => Ok(None),
         ERROR_SUCCESS => {
+            if !bytes.is_multiple_of(2) {
+                return Err("启动项格式异常".into());
+            }
             let units = &data[..bytes as usize / size_of::<u16>()];
-            let value = OsString::from_wide(units.strip_suffix(&[0]).unwrap_or(units));
-            Ok(classify(&value, &current_command()?))
+            let value = units.strip_suffix(&[0]).ok_or("启动项格式异常")?;
+            Ok(Some(OsString::from_wide(value)))
         }
         _ => Err(format!("无法读取开机自启动项（错误码 {code}）")),
     }
 }
 
-fn encode_command(cmd: &OsStr) -> Result<Vec<u16>, String> {
-    let data: Vec<_> = cmd.encode_wide().chain(Some(0)).collect();
+pub(super) fn registration() -> Result<Registration, String> {
+    let value = read_command()?;
+    let state = classify(value.as_deref(), &current_command()?)?;
+    OPENED.set(value);
+    Ok(state)
+}
+
+#[derive(Debug, PartialEq)]
+enum Change {
+    Keep,
+    Remove,
+    Set(Vec<u16>),
+}
+
+fn change(
+    expected: Registration,
+    enabled: bool,
+    opened: Option<&OsStr>,
+    actual: Option<&OsStr>,
+    current: &OsStr,
+) -> Result<Change, String> {
+    if enabled == (expected == Registration::Current) {
+        return Ok(Change::Keep);
+    }
+    if opened != actual || classify(actual, current)? != expected {
+        return Err("开机自启动项已变更，请重新打开本体设置".into());
+    }
+    if !enabled {
+        return Ok(Change::Remove);
+    }
+    let data: Vec<_> = current.encode_wide().chain(Some(0)).collect();
     if data.len() > MAX_COMMAND + 1 {
         return Err("自启动命令超过 260 个字符，请缩短程序所在路径".into());
     }
-    Ok(data)
+    Ok(Change::Set(data))
 }
 
-pub(super) fn registration() -> Result<Registration, String> {
-    let ordinary = run_key()?;
-    if cfg!(any(debug_assertions, test)) {
-        return Ok(ordinary);
-    }
-    let path = location::expected_exe()?;
-    let sid = elevation::user_sid()?;
-    if !task::registered(&path, &sid)? {
-        return Ok(ordinary);
-    }
-    if !std::env::current_exe()
-        .is_ok_and(|exe| exe.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-    {
-        return Err("请在 Program Files 中的 mytools 管理已启用的管理员登录任务".into());
-    }
-    if ordinary != Registration::Missing {
-        return Err("普通启动项与管理员登录任务同时存在，请先核对 Windows 启动项".into());
-    }
-    Ok(Registration::Administrator)
-}
-
-fn set_run_key(previous: Registration, enabled: bool) -> Result<(), String> {
-    if run_key()? != previous {
-        return Err("开机自启动项已变更，请重新打开本体设置".into());
-    }
-    let code = if enabled {
-        let data = encode_command(&current_command()?)?;
-        // SAFETY: REG_SZ 包含结尾 NUL，路径由当前进程提供，按 UTF-16 原样写入。
-        unsafe {
+pub(super) fn sync(expected: Registration, enabled: bool) -> Result<(), String> {
+    let current = current_command()?;
+    let actual = read_command()?;
+    let change = OPENED.with_borrow(|opened| {
+        change(
+            expected,
+            enabled,
+            opened.as_deref(),
+            actual.as_deref(),
+            &current,
+        )
+    })?;
+    let code = match change {
+        Change::Keep => return Ok(()),
+        // 只删除本程序的命名值，不删除 Run 键。
+        Change::Remove => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) },
+        Change::Set(data) => unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 RUN,
@@ -130,187 +180,83 @@ fn set_run_key(previous: Registration, enabled: bool) -> Result<(), String> {
                 data.as_ptr().cast(),
                 size_of_val(data.as_slice()) as u32,
             )
-        }
-    } else {
-        // SAFETY: 只移除与本程序匹配的命名值，不删除 Run 键。
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) }
+        },
     };
-    if code == ERROR_SUCCESS || (!enabled && code == ERROR_FILE_NOT_FOUND) {
-        Ok(())
-    } else {
-        Err(format!(
-            "无法{}开机自启动（错误码 {code}）",
-            if enabled { "开启" } else { "关闭" }
-        ))
+    if code != ERROR_SUCCESS && (enabled || code != ERROR_FILE_NOT_FOUND) {
+        return Err(format!("无法修改开机自启动（错误码 {code}）"));
     }
-}
-
-/// 两种入口互斥。先建新入口，移除旧入口失败时撤销本次新建。
-fn switch(
-    previous: Registration,
-    desired: Registration,
-    mut ordinary: impl FnMut(Registration, bool) -> Result<(), String>,
-    mut admin: impl FnMut(bool) -> Result<(), String>,
-) -> Result<(), String> {
-    use Registration::*;
-    match (previous, desired) {
-        (Current, Administrator) => {
-            admin(true)?;
-            if let Err(error) = ordinary(Current, false) {
-                admin(false).map_err(|err| format!("{error}。撤销管理员登录任务失败：{err}"))?;
-                return Err(error);
-            }
-            Ok(())
-        }
-        (Administrator, Current) => {
-            ordinary(Missing, true)?;
-            if let Err(error) = admin(false) {
-                ordinary(Current, false)
-                    .map_err(|err| format!("{error}。撤销普通启动项失败：{err}"))?;
-                return Err(error);
-            }
-            Ok(())
-        }
-        (Missing, Administrator) => admin(true),
-        (Administrator, Missing) => admin(false),
-        (Other, Administrator) => Err("存在其他路径的启动项，请先在原版本关闭自启动".into()),
-        (Other | Missing, Current) => ordinary(previous, true),
-        (Current, Missing) => ordinary(Current, false),
-        (_, Other) => Err("无效的登录启动选项".into()),
-        _ => Ok(()),
-    }
-}
-
-pub(super) fn sync(previous: Registration, desired: Registration) -> Result<(), String> {
-    if cfg!(any(debug_assertions, test)) {
-        return sync_inner(previous, desired);
-    }
-    // 设置保存时持有主线程运行态。将任务计划程序的 COM 调用与窗口消息泵隔离。
-    std::thread::Builder::new()
-        .name("login-settings".into())
-        .spawn(move || sync_inner(previous, desired))
-        .map_err(|_| "无法启动登录设置线程")?
-        .join()
-        .map_err(|_| "登录设置线程意外中断")?
-}
-
-fn sync_inner(previous: Registration, desired: Registration) -> Result<(), String> {
-    if registration()? != previous {
-        return Err("登录启动项已变更，请重新打开本体设置".into());
-    }
-    if previous == Registration::Administrator || desired == Registration::Administrator {
-        if cfg!(any(debug_assertions, test)) {
-            return Err("仅正式版支持管理员登录启动".into());
-        }
-        if !elevation::is_admin() {
-            return Err("请先在「内存清理」点「以管理员身份重启」，再更改此项".into());
-        }
-    }
-    switch(previous, desired, set_run_key, |enabled| {
-        if enabled {
-            let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
-            location::check(&exe)?;
-        }
-        task::set_enabled(&location::expected_exe()?, &elevation::user_sid()?, enabled)
-    })
+    OPENED.set(enabled.then_some(current));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Registration::*;
     use super::*;
 
     #[test]
-    fn login_command_quotes_the_running_executable_and_preserves_unicode() {
-        let exe = Path::new(r"D:\办公 软件\工具 🧰\mytools.exe");
-        let cmd = command(exe);
-        let data = encode_command(&cmd).unwrap();
+    fn quotes_the_executable_and_limits_the_command_in_utf16_units() {
+        let current = command(Path::new(r"D:\办公 软件\工具 🧰\mytools.exe"));
+        assert_eq!(classify(None, &current), Ok(Off));
+        assert_eq!(classify(Some(&current), &current), Ok(Current));
+        let Change::Set(data) = change(Off, true, None, None, &current).unwrap() else {
+            panic!("首次开启应生成启动命令");
+        };
         assert_eq!(
             String::from_utf16(&data).unwrap(),
             "\"D:\\办公 软件\\工具 🧰\\mytools.exe\" --autostart\0"
         );
-        assert_eq!(classify(&cmd, &cmd), Registration::Current);
-        assert_eq!(
-            classify(&cmd, &command(Path::new(r"C:\Tools\mytools.exe"))),
-            Registration::Other
-        );
-        assert_eq!(
-            classify(
-                OsStr::new("\"D:\\办公 软件\\工具 🧰\\mytools.exe\" --other"),
-                &cmd
-            ),
-            Registration::Other
-        );
+        let mut limit = OsString::from("🧰".repeat(130));
+        assert!(change(Off, true, None, None, &limit).is_ok());
+        limit.push("x");
+        assert!(change(Off, true, None, None, &limit).is_err());
     }
 
     #[test]
-    fn run_limit_is_checked_in_utf16_units_before_writing() {
-        assert!(encode_command(OsStr::new(&"文".repeat(260))).is_ok());
-        assert!(encode_command(OsStr::new(&"🧰".repeat(131))).is_err());
+    fn only_an_explicit_switch_can_replace_a_previous_copy() {
+        let current = command(Path::new(r"D:\工具\mytools.exe"));
+        let other = command(Path::new(r"C:\App\MyTools.exe"));
+        let old = Some(other.as_os_str());
+        let now = Some(current.as_os_str());
+        assert_eq!(classify(old, &current), Ok(Other));
+        assert_eq!(change(Other, false, old, old, &current), Ok(Change::Keep));
+        assert!(matches!(
+            change(Other, true, old, old, &current),
+            Ok(Change::Set(_))
+        ));
+        assert_eq!(change(Current, true, now, now, &current), Ok(Change::Keep));
+        assert_eq!(
+            change(Current, false, now, now, &current),
+            Ok(Change::Remove)
+        );
+        assert_eq!(change(Off, false, None, None, &current), Ok(Change::Keep));
     }
 
     #[test]
-    fn switches_are_exclusive_and_never_replace_an_unrelated_entry_with_an_admin_task() {
-        use Registration::*;
-        for previous in [Missing, Current, Administrator] {
-            for desired in [Missing, Current, Administrator] {
-                let mut ordinary = previous == Current;
-                let mut admin = previous == Administrator;
-                switch(
-                    previous,
-                    desired,
-                    |_, set| {
-                        ordinary = set;
-                        Ok(())
-                    },
-                    |set| {
-                        admin = set;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert_eq!(
-                    (ordinary, admin),
-                    (desired == Current, desired == Administrator)
-                );
-            }
+    fn rejects_unrelated_and_malformed_values() {
+        let current = command(Path::new(r"D:\tools\mytools.exe"));
+        for raw in [
+            r#""D:\tools\other.exe" --autostart"#,
+            r#""D:\tools\mytools.exe" --other"#,
+            r#""D:\tools\mytools.exe" --autostart --more"#,
+            r#""mytools.exe" --autostart"#,
+            r#""C:\bad\..\mytools.exe" --autostart"#,
+            r#""C:\bad.exe" "D:\mytools.exe" --autostart"#,
+            "\"D:\\tools\\mytools.exe\" --autostart\0more",
+        ] {
+            let value = Some(OsStr::new(raw));
+            assert!(classify(value, &current).is_err());
+            assert!(change(Other, true, value, value, &current).is_err());
         }
-        assert!(
-            switch(
-                Other,
-                Administrator,
-                |_, _| unreachable!(),
-                |_| unreachable!()
-            )
-            .is_err()
-        );
     }
 
     #[test]
-    fn failed_switch_rolls_back_only_the_new_entry() {
-        use Registration::*;
-        let mut writes = Vec::new();
-        let fail = switch(
-            Current,
-            Administrator,
-            |_, _| Err("启动项已变化".into()),
-            |set| {
-                writes.push(set);
-                Ok(())
-            },
-        );
-        assert!(fail.is_err());
-        assert_eq!(writes, [true, false]);
-        let mut writes = Vec::new();
-        let fail = switch(
-            Administrator,
-            Current,
-            |old, set| {
-                writes.push((old, set));
-                Ok(())
-            },
-            |_| Err("任务已更改".into()),
-        );
-        assert!(fail.is_err());
-        assert_eq!(writes, [(Missing, true), (Current, false)]);
+    fn rechecks_the_exact_command_even_when_both_paths_are_other() {
+        let current = command(Path::new(r"D:\tools\mytools.exe"));
+        let a = command(Path::new(r"E:\mytools.exe"));
+        let b = command(Path::new(r"F:\mytools.exe"));
+        assert!(change(Other, true, Some(&a), Some(&b), &current).is_err());
+        assert!(change(Off, true, None, Some(&a), &current).is_err());
+        assert!(change(Current, false, Some(&current), Some(&b), &current).is_err());
     }
 }

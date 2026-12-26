@@ -55,6 +55,7 @@
 ## 实现与扩展
 
 - [window_pin.rs](../../src/mouse_actions/window_pin.rs) 在打开菜单前根据触发点找到顶层窗口。键盘触发时使用当时的指针位置。菜单保留窗口标识、标题及置顶状态，执行前复核窗口、进程和线程，再用 `SetWindowPos` 请求置顶或解除。无需常驻轮询或另存窗口列表。
+- 菜单最多等待选区和剪贴板等上下文约 450 毫秒，同时最多允许两个后台读取任务。超时或达到并发上限时只展示本次已确认可用的窗口操作。没有可用操作或前台已切换时收起菜单，迟到的结果会被丢弃。
 - [selection.rs](../../src/mouse_actions/selection.rs) 通过 Shell COM 接口读取桌面和资源管理器选中项。在其他应用中读取标准 EDIT 选区或 UI Automation TextPattern，跳过密码控件。读取上限为 32768 个 UTF-16 代码单元，不模拟复制。
 - [clipboard.rs](../../src/app/clipboard.rs) 在触发快捷操作时按需读取文本、图片或资源管理器中单个复制项的路径，遵守剪贴板排除标记。释放剪贴板后在工作线程[解码图片](../../src/screenshot/input.rs)。[target.rs](../../src/mouse_actions/target.rs) 识别路径或网页地址，菜单沿用触发时的快照。识别过程不改写剪贴板，不请求网页。[剪贴板历史](../06-clipboard-history/01-history.md)由独立模块管理。
 - [actions.rs](../../src/mouse_actions/actions.rs) 的 `ACTIONS` 数组按显示顺序注册操作。添加操作时声明唯一键、名称、说明、分组、图标、适用条件和执行函数。设置列表与菜单复用同一份声明，新增操作按组排放即可。所有函数在进程内直接调用。

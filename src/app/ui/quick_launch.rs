@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
-    ES_AUTOHSCROLL, GetClientRect, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
-    RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    ES_AUTOHSCROLL, GetClientRect, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MoveWindow,
+    RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
@@ -532,7 +532,7 @@ pub fn is_visible() -> bool {
     QUICK_STATE.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|s| unsafe { IsWindowVisible(s.hwnd) != 0 })
+            .map(|s| unsafe { IsWindowVisible(s.hwnd) != 0 && IsIconic(s.hwnd) == 0 })
             .unwrap_or(false)
     })
 }
@@ -586,6 +586,9 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>) {
             position_on_cursor_monitor(hwnd, w, h, 0.22);
             super::popup::watch(hwnd);
             ShowWindow(hwnd, SW_SHOW);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(hwnd);
             SetFocus(edit);
             InvalidateRect(hwnd, ptr::null(), 0);

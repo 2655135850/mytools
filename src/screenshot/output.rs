@@ -1,7 +1,6 @@
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::{mem, ptr, slice};
 
@@ -14,9 +13,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToFile, GdiplusShutdown,
     GdiplusStartup, GdiplusStartupInput,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::FOLDERID_Pictures;
 use windows_sys::core::GUID;
 
 use crate::app::clipboard::write_clipboard;
@@ -155,26 +153,7 @@ pub fn from_dc(dc: HDC, x: i32, y: i32, width: i32, height: i32) -> Result<Image
 }
 
 pub fn default_folder() -> Result<PathBuf, String> {
-    unsafe {
-        let mut value = ptr::null_mut();
-        let hr = SHGetKnownFolderPath(
-            &FOLDERID_Pictures,
-            KF_FLAG_DONT_VERIFY as u32,
-            ptr::null_mut(),
-            &mut value,
-        );
-        if hr < 0 || value.is_null() {
-            CoTaskMemFree(value.cast());
-            return Err(format!("读取系统图片目录失败（0x{hr:08X}）"));
-        }
-        let mut len = 0;
-        while *value.add(len) != 0 {
-            len += 1;
-        }
-        let path = PathBuf::from(OsString::from_wide(slice::from_raw_parts(value, len)));
-        CoTaskMemFree(value.cast());
-        Ok(path.join("mytools"))
-    }
+    crate::app::config::app_folder(&FOLDERID_Pictures, "图片")
 }
 
 pub fn save_to_folder(image: &Image, configured: Option<&Path>) -> Result<PathBuf, String> {

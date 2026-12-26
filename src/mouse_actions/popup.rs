@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver},
 };
 use std::{mem, ptr, thread};
@@ -16,12 +16,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SIZE_MINIMIZED,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -35,14 +36,18 @@ use crate::app::theme::{
     pt_in_rect, rgb, scale,
 };
 use crate::app::ui::{
-    apply_dwm_rounded_corners, module_handle, popup, show_info_message, window_dpi,
+    apply_dwm_rounded_corners, module_handle, popup, show_info_message, to_wide, window_dpi,
 };
 use crate::file_search::SearchIcon;
 use crate::screenshot::recognition::Image;
 
+const CLASS_NAME: &str = "MyToolsMouseActions";
 const WM_READY: u32 = WM_APP + 31;
+const WM_CHECK_MINIMIZED: u32 = WM_APP + 32;
 const NAV_KEYS: [u16; 4] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN];
 const CHECK_FOREGROUND: usize = 1;
+const WAIT_CONTEXT: usize = 2;
+const CONTEXT_TIMEOUT_MS: u32 = 450;
 const BG: u32 = rgb(44, 45, 48);
 const LINE: u32 = rgb(71, 73, 78);
 const TEXT: u32 = rgb(245, 246, 248);
@@ -59,8 +64,45 @@ struct Pending {
     source: Source,
     point: POINT,
     actions: Vec<&'static Action>,
+    pin: Option<WindowPin>,
     result: Receiver<Context>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl Pending {
+    fn resolve(&mut self, timeout: bool) -> Option<Context> {
+        // 超时只保留按下时命中的窗口，不猜测选区，也不沿用上一次的剪贴板。
+        let mut context = self
+            .result
+            .try_recv()
+            .ok()
+            .or_else(|| timeout.then(Context::default))?;
+        self.cancelled.store(true, Ordering::Relaxed);
+        context.window = self.pin.take();
+        self.actions.retain(|a| (a.available)(&context));
+        Some(context)
+    }
+}
+
+// 外部剪贴板提供方和 UI Automation 调用可能无法取消，允许一次并行重试。
+static READERS: AtomicUsize = AtomicUsize::new(0);
+struct Reader;
+
+impl Reader {
+    fn acquire() -> Option<Self> {
+        READERS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Row {
@@ -84,8 +126,21 @@ struct Menu {
 }
 
 pub fn is_foreground() -> bool {
-    let hwnd = WINDOW.get();
-    !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
+    // 低级鼠标钩子可以在独立线程上调用，不能读取 UI 线程的 WINDOW。
+    is_menu_window(unsafe { GetForegroundWindow() })
+}
+
+fn is_menu_window(hwnd: HWND) -> bool {
+    let mut pid = 0;
+    if hwnd.is_null()
+        || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0
+        || pid != std::process::id()
+    {
+        return false;
+    }
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) } as usize;
+    name[..n].iter().copied().eq(CLASS_NAME.encode_utf16())
 }
 
 pub fn toggle(
@@ -130,18 +185,28 @@ pub fn toggle(
     let read_items = actions
         .iter()
         .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
+    PENDING.replace(Some(Pending {
+        source,
+        point,
+        actions,
+        pin,
+        result,
+        cancelled,
+    }));
+    let Some(reader) = Reader::acquire() else {
+        ready(hwnd, true);
+        return Ok(());
+    };
     // 后台读取一次，菜单执行时复用同一快照，不跟随之后的剪贴板变化。
     let worker = thread::Builder::new()
         .name("mouse-context".into())
         .spawn(move || {
+            let _reader = reader;
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             let snapshot = clipboard::snapshot(read_clipboard, read_image, search_clipboard);
-            let mut ctx = Context {
-                window: pin,
-                ..Default::default()
-            };
+            let mut ctx = Context::default();
             let mut file = None;
             if read_text && !stop.load(Ordering::Relaxed) {
                 ctx.selected = source.selected_text();
@@ -189,18 +254,16 @@ pub fn toggle(
         destroy();
         return Err("无法读取快捷操作上下文".into());
     }
-    PENDING.replace(Some(Pending {
-        source,
-        point,
-        actions,
-        result,
-        cancelled,
-    }));
-    popup::watch_pending(hwnd);
+    if unsafe { SetTimer(hwnd, WAIT_CONTEXT, CONTEXT_TIMEOUT_MS, None) } == 0 {
+        ready(hwnd, true);
+    } else {
+        popup::watch_pending(hwnd);
+    }
     Ok(())
 }
 
 fn window(point: POINT) -> Result<HWND, String> {
+    let name = to_wide(CLASS_NAME);
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -208,7 +271,7 @@ fn window(point: POINT) -> Result<HWND, String> {
             lpfnWndProc: Some(wnd_proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: w!("MyToolsMouseActions"),
+            lpszClassName: name.as_ptr(),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);
@@ -235,14 +298,14 @@ fn window(point: POINT) -> Result<HWND, String> {
     }
 }
 
-fn ready(hwnd: HWND) {
-    let Some(context) = PENDING.with_borrow(|p| p.as_ref()?.result.try_recv().ok()) else {
+fn ready(hwnd: HWND, timeout: bool) {
+    let Some(context) = PENDING.with_borrow_mut(|p| p.as_mut()?.resolve(timeout)) else {
         return;
     };
-    let Some(mut request) = PENDING.take() else {
+    let Some(request) = PENDING.take() else {
         return;
     };
-    request.actions.retain(|a| (a.available)(&context));
+    unsafe { KillTimer(hwnd, WAIT_CONTEXT) };
     if request.actions.is_empty() || Source::foreground() != Some(request.source) {
         destroy();
         return;
@@ -267,7 +330,11 @@ fn ready(hwnd: HWND) {
         MENU.replace(Some(menu));
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         popup::watch(hwnd);
+        // 系统可能用隐藏或最小化的启动参数覆盖进程首次 ShowWindow。
         ShowWindow(hwnd, SW_SHOW);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
         SetForegroundWindow(hwnd);
         // 从鼠标钩子唤起时，系统可能仍将键盘焦点留给原窗口。
         // 只在原视图仍位于前台时临时接收菜单导航键，不强制切换输入线程。
@@ -311,6 +378,7 @@ fn detach() -> HWND {
     release_navigation(hwnd);
     popup::unwatch(hwnd);
     if let Some(pending) = PENDING.take() {
+        unsafe { KillTimer(hwnd, WAIT_CONTEXT) };
         pending.cancelled.store(true, Ordering::Relaxed);
     }
     MENU.take();
@@ -699,10 +767,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     match msg {
-        WM_READY => ready(hwnd),
+        WM_READY => ready(hwnd, false),
+        WM_TIMER if wp == WAIT_CONTEXT => ready(hwnd, true),
         WM_SIZE if wp as u32 == SIZE_MINIMIZED => unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            PostMessageW(hwnd, WM_CHECK_MINIMIZED, 0, 0);
         },
+        WM_CHECK_MINIMIZED if unsafe { IsIconic(hwnd) != 0 } => destroy(),
         WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => popup::deactivated(hwnd, lp),
         WM_ACTIVATE => {
             release_navigation(hwnd);
@@ -783,6 +853,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_timeout_keeps_only_current_available_actions() {
+        use super::super::actions;
+        use crate::app::config::ToolConfig;
+        let pending = |pin| {
+            let (tx, result) = mpsc::channel();
+            let request = Pending {
+                source: Source::Desktop,
+                point: POINT { x: 0, y: 0 },
+                actions: actions::enabled(&ToolConfig::default()),
+                pin,
+                result,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (request, tx)
+        };
+        let (mut request, tx) = pending(Some(WindowPin::sample(false)));
+        assert!(request.resolve(false).is_none());
+        assert!(!request.cancelled.load(Ordering::Relaxed));
+        let context = request.resolve(true).unwrap();
+        assert!(request.cancelled.load(Ordering::Relaxed));
+        assert_eq!(request.actions.len(), 1);
+        assert!(request.actions[0].group == Group::Window);
+        assert!(context.window.is_some());
+        drop(request);
+        assert!(tx.send(Context::default()).is_err());
+
+        let (mut empty, _tx) = pending(None);
+        empty.resolve(true).unwrap();
+        assert!(empty.actions.is_empty());
+
+        // 即使定时器先于 WM_READY 被处理，也优先使用已经返回的完整结果。
+        let (mut completed, tx) = pending(Some(WindowPin::sample(true)));
+        assert!(
+            tx.send(Context {
+                selected: Some("已选文字".into()),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        let context = completed.resolve(true).unwrap();
+        assert_eq!(context.selected.as_deref(), Some("已选文字"));
+        assert!(context.window.unwrap().is_topmost());
+        assert!(completed.actions.iter().any(|a| a.group == Group::Text));
+    }
+
+    #[test]
+    fn blocked_readers_are_bounded_and_release_their_slots() {
+        let first = Reader::acquire().unwrap();
+        let _retry = Reader::acquire().unwrap();
+        assert!(Reader::acquire().is_none());
+        drop(first);
+        assert!(Reader::acquire().is_some());
+    }
+
+    #[test]
     fn window_pin_is_a_separate_toggle_and_preserves_the_source_title() {
         use super::super::actions;
         use crate::app::config::ToolConfig;
@@ -837,12 +962,19 @@ mod tests {
 
         let point = POINT { x: 0, y: 0 };
         let hwnd = window(point).unwrap();
+        let other = hwnd as isize;
+        assert!(
+            thread::spawn(move || is_menu_window(other as HWND))
+                .join()
+                .unwrap()
+        );
         let (tx, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         PENDING.replace(Some(Pending {
             source: Source::Desktop,
             point,
             actions: Vec::new(),
+            pin: None,
             result,
             cancelled: Arc::clone(&cancelled),
         }));

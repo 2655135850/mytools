@@ -1,13 +1,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor,
-    SetTextColor,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -50,8 +50,9 @@ const CLASS_NAME: &str = "MyToolsUnifiedConfigWindow";
 const TIMER_RECORD_RHOLD: usize = 7101;
 const RECORD_RHOLD_MS: u32 = 280;
 
-// 统一极简配置窗口固定尺寸（App 本体与所有工具模块严格共享此窗口规格）
+const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 const CLIENT_W: i32 = 450;
+// 工具配置沿用固定高度，本体配置按内容和显示器工作区调整。
 const CLIENT_H: i32 = 520;
 const HEADER_H: i32 = 64;
 const FOOTER_H: i32 = 64;
@@ -169,6 +170,7 @@ impl ConfigWindowState {
         self.status_message = None;
         self.scroll_y = 0;
         self.hover = HoverTarget::None;
+        self.fit_window();
 
         let edit_class = to_wide("EDIT");
         let combo_class = to_wide("COMBOBOX");
@@ -286,6 +288,53 @@ impl ConfigWindowState {
         out
     }
 
+    fn path_directory(&self, idx: usize) -> Option<PathBuf> {
+        let spec = self.specs.get(idx)?;
+        let SettingValue::ReadOnlyPath(file) = self.values.get(spec.key).unwrap_or(&spec.default)
+        else {
+            return None;
+        };
+        let parent = Path::new(file).parent()?;
+        parent.is_absolute().then(|| parent.to_path_buf())
+    }
+
+    fn fit_window(&mut self) {
+        let dpi = window_dpi(self.hwnd);
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.fonts = FontSet::new(dpi);
+        }
+        let core = self.target == Some(ConfigTarget::AppCore);
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: scale(CLIENT_W, dpi),
+            bottom: if core {
+                scale(HEADER_H, dpi) + self.compute_rows().1 + scale(FOOTER_H, dpi)
+            } else {
+                scale(CLIENT_H, dpi)
+            },
+        };
+        // 在创建子控件之前调整窗口。切换页面时保留位置，小屏用原有滚动区。
+        unsafe {
+            AdjustWindowRectExForDpi(&mut frame, WINDOW_STYLE, 0, 0, dpi);
+            let mut current: RECT = std::mem::zeroed();
+            GetWindowRect(self.hwnd, &mut current);
+            let mut height = frame.bottom - frame.top;
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let work = info.rcWork;
+                if core {
+                    height = height.min(work.bottom - work.top);
+                }
+                current.top = current.top.clamp(work.top, (work.bottom - height).max(work.top));
+            }
+            MoveWindow(self.hwnd, current.left, current.top, frame.right - frame.left, height, 0);
+        }
+    }
+
     fn client_size(&self) -> (i32, i32) {
         let mut rc = RECT {
             left: 0,
@@ -316,7 +365,6 @@ impl ConfigWindowState {
         match kind {
             SettingKind::Unavailable
             | SettingKind::Toggle
-            | SettingKind::ToggleSelect { .. }
             | SettingKind::Hotkey { .. }
             | SettingKind::Select { .. } => {
                 let height = if self.target == Some(ConfigTarget::AppCore) { 62 } else { 72 };
@@ -332,7 +380,6 @@ impl ConfigWindowState {
     fn compute_rows(&self) -> (Vec<RowLayout>, i32) {
         let vp = self.body_viewport();
         let pad_x = scale(16, self.dpi);
-        // 本体设置的五项在同一屏内显示，保留工具页原有的滚动布局。
         let (gap, pad_y) = if self.target == Some(ConfigTarget::AppCore) {
             (scale(6, self.dpi), scale(8, self.dpi))
         } else {
@@ -352,7 +399,7 @@ impl ConfigWindowState {
             };
 
             let (primary_ctrl, secondary_ctrl) = match spec.kind {
-                SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
+                SettingKind::Toggle => {
                     let tw = scale(42, self.dpi);
                     let th = scale(24, self.dpi);
                     let top = row_rect.top + (h - th) / 2;
@@ -362,22 +409,7 @@ impl ConfigWindowState {
                         right: row_rect.right - scale(14, self.dpi),
                         bottom: top + th,
                     };
-                    // 收起下拉框时一并移除命中区域，开关位置始终固定。
-                    let value = self.values.get(spec.key).unwrap_or(&spec.default);
-                    let show_select = matches!(spec.kind, SettingKind::ToggleSelect { .. })
-                        && matches!(value, SettingValue::Bool(true));
-                    let select = show_select.then(|| {
-                        let height = scale(30, self.dpi);
-                        let top = row_rect.top + (h - height) / 2;
-                        let right = toggle.left - scale(8, self.dpi);
-                        RECT {
-                            left: right - scale(132, self.dpi),
-                            top,
-                            right,
-                            bottom: top + height,
-                        }
-                    });
-                    (toggle, select)
+                    (toggle, None)
                 }
                 SettingKind::Hotkey { .. } => {
                     let ctrl_h = scale(30, self.dpi);
@@ -584,18 +616,9 @@ impl ConfigWindowState {
 
     fn selected_value(&self, idx: usize) -> &str {
         let spec = &self.specs[idx];
-        let (key, fallback) = match spec.kind {
-            SettingKind::ToggleSelect { select_key, options } => {
-                (select_key, options.first().map_or("", |item| item.value))
-            }
-            _ => match &spec.default {
-                SettingValue::Select(value) => (spec.key, value.as_str()),
-                _ => (spec.key, ""),
-            },
-        };
-        match self.values.get(key) {
-            Some(SettingValue::Select(value)) => value,
-            _ => fallback,
+        match (self.values.get(spec.key), &spec.default) {
+            (Some(SettingValue::Select(value)), _) | (_, SettingValue::Select(value)) => value,
+            _ => "",
         }
     }
 
@@ -630,11 +653,6 @@ impl ConfigWindowState {
         // 中部滚动设置项
         let vp = self.body_viewport();
         let (rows, content_h) = self.compute_rows();
-        let paint_select = |idx, options: &[SelectOption], rect, target| {
-            let value = self.selected_value(idx);
-            let label = options.iter().find(|o| o.value == value).map_or(value, |o| o.label);
-            draw_select(dc, rect, label, self.hover == target, self.dpi, &self.fonts);
-        };
         for row in &rows {
             if row.row_rect.bottom < vp.top || row.row_rect.top > vp.bottom {
                 continue;
@@ -649,11 +667,10 @@ impl ConfigWindowState {
             );
 
             let text_right = match spec.kind {
-                SettingKind::ToggleSelect { .. } => {
-                    row.secondary_ctrl.unwrap_or(row.primary_ctrl).left - scale(10, self.dpi)
-                }
-                SettingKind::Unavailable | SettingKind::Toggle
-                | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
+                SettingKind::Unavailable
+                | SettingKind::Toggle
+                | SettingKind::Hotkey { .. }
+                | SettingKind::Select { .. } => {
                     row.primary_ctrl.left - scale(10, self.dpi)
                 }
                 SettingKind::Text { .. }
@@ -705,22 +722,16 @@ impl ConfigWindowState {
             let val = self.values.get(spec.key).unwrap_or(&spec.default);
             match &spec.kind {
                 SettingKind::Unavailable => {
-                    if let SettingValue::Text(status) = &spec.default {
+                    if let SettingValue::Text(status) = val {
                         draw_text(
                             dc, status, row.primary_ctrl, self.fonts.caption, TEXT_SECONDARY,
                             DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
                         );
                     }
                 }
-                SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
+                SettingKind::Toggle => {
                     let on = matches!(val, SettingValue::Bool(true));
                     draw_toggle(dc, row.primary_ctrl, on, self.dpi);
-                    if let SettingKind::ToggleSelect { options, .. } = spec.kind
-                        && let Some(rect) = row.secondary_ctrl
-                    {
-                        let target = HoverTarget::RowSecondary(row.spec_idx);
-                        paint_select(row.spec_idx, options, rect, target);
-                    }
                 }
                 SettingKind::Hotkey { allow_mouse } => {
                     let is_recording = self.recording_key.as_deref() == Some(spec.key);
@@ -791,8 +802,13 @@ impl ConfigWindowState {
                     }
                 }
                 SettingKind::Select { options } => {
-                    let target = HoverTarget::RowPrimary(row.spec_idx);
-                    paint_select(row.spec_idx, options, row.primary_ctrl, target);
+                    let value = self.selected_value(row.spec_idx);
+                    let label = options
+                        .iter()
+                        .find(|o| o.value == value)
+                        .map_or(value, |o| o.label);
+                    let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
+                    draw_select(dc, row.primary_ctrl, label, hovered, self.dpi, &self.fonts);
                 }
                 SettingKind::EditableSelect { .. } => {
                     if let Some(btn) = row.secondary_ctrl {
@@ -855,7 +871,7 @@ impl ConfigWindowState {
                             },
                             self.fonts.caption,
                             TEXT_SECONDARY,
-                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
                         );
                     }
                     let btn_hover = self.hover == HoverTarget::RowPrimary(row.spec_idx);
@@ -1079,12 +1095,11 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
         };
         RegisterClassExW(&wc);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
             0,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            style,
+            WINDOW_STYLE,
             0,
             0,
             CLIENT_W,
@@ -1100,15 +1115,9 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
 
         apply_dwm_rounded_corners(hwnd);
 
+        // 先移到目标屏再读取 DPI，加载具体页面时计算实际尺寸。
+        position_on_cursor_monitor(hwnd, CLIENT_W, CLIENT_H, 0.22);
         let dpi = window_dpi(hwnd);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: scale(CLIENT_W, dpi),
-            bottom: scale(CLIENT_H, dpi),
-        };
-        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
-        MoveWindow(hwnd, 0, 0, rect.right - rect.left, rect.bottom - rect.top, 0);
 
         CONFIG_STATE.with(|slot| {
             *slot.borrow_mut() = Some(ConfigWindowState::new(hwnd, dpi));
@@ -1132,6 +1141,10 @@ pub fn open(
     let hwnd_opt = CONFIG_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
+        if state.recording_key.is_some() {
+            state.stop_recording();
+            post_action(AppAction::SetHotkeyCapture(false));
+        }
         state.load(
             target,
             header_title.to_string(),
@@ -1785,25 +1798,12 @@ unsafe extern "system" fn wnd_proc(
                 let was_recording = state.recording_key.is_some();
                 state.expand_when_ready = None;
                 let hit = state.hit_test(x, y);
-                let select_popup = |state: &mut ConfigWindowState, idx: usize, anchor: RECT| {
-                    let spec = &state.specs[idx];
-                    let (key, options) = match spec.kind {
-                        SettingKind::Select { options } => (spec.key, options),
-                        SettingKind::ToggleSelect { select_key, options } => (select_key, options),
-                        _ => return ClickOutcome::None,
-                    };
-                    state.stop_recording();
-                    ClickOutcome::SelectPopup {
-                        key: key.to_string(),
-                        anchor,
-                        options,
-                        current: state.selected_value(idx).to_owned(),
-                        stop_capture: was_recording,
-                    }
-                };
                 match hit {
                     HoverTarget::SaveBtn => {
-                        state.stop_recording();
+                        if was_recording {
+                            state.stop_recording();
+                            post_action(AppAction::SetHotkeyCapture(false));
+                        }
                         ClickOutcome::Save
                     }
                     HoverTarget::CancelBtn => ClickOutcome::Cancel,
@@ -1814,9 +1814,6 @@ unsafe extern "system" fn wnd_proc(
                                 continue;
                             }
                             state.values.insert(spec.key.to_string(), spec.default.clone());
-                            if let SettingKind::ToggleSelect { select_key, .. } = spec.kind {
-                                state.values.remove(select_key);
-                            }
                             if let (SettingValue::Text(v), Some(&edit_hwnd)) =
                                 (&spec.default, state.text_edits.get(spec.key))
                             {
@@ -1832,12 +1829,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     HoverTarget::RowPrimary(idx) => {
-                        let (rows, _) = state.compute_rows();
-                        let row_rc = rows[idx].primary_ctrl;
                         let key = state.specs[idx].key;
                         match &state.specs[idx].kind {
                             SettingKind::Unavailable => ClickOutcome::None,
-                            SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
+                            SettingKind::Toggle => {
                                 let value = state.values.get(key).unwrap_or(&state.specs[idx].default);
                                 let cur = matches!(value, SettingValue::Bool(true));
                                 state.values.insert(key.into(), SettingValue::Bool(!cur));
@@ -1869,27 +1864,29 @@ unsafe extern "system" fn wnd_proc(
                                     ClickOutcome::RedrawWithCapture(true)
                                 }
                             }
-                            SettingKind::Select { .. } => select_popup(state, idx, row_rc),
+                            SettingKind::Select { options } => {
+                                let options = *options;
+                                state.stop_recording();
+                                ClickOutcome::SelectPopup {
+                                    key: key.to_string(),
+                                    anchor: state.compute_rows().0[idx].primary_ctrl,
+                                    options,
+                                    current: state.selected_value(idx).to_owned(),
+                                    stop_capture: was_recording,
+                                }
+                            }
                             SettingKind::ReadOnlyPath => {
-                                let dir = match state.values.get(key) {
-                                    Some(SettingValue::ReadOnlyPath(p)) => {
-                                        let pb = PathBuf::from(p);
-                                        pb.parent().map(PathBuf::from).unwrap_or(pb)
-                                    }
-                                    _ => return ClickOutcome::None,
-                                };
-                                ClickOutcome::OpenDir(dir)
+                                if was_recording {
+                                    state.stop_recording();
+                                    post_action(AppAction::SetHotkeyCapture(false));
+                                }
+                                state.path_directory(idx)
+                                    .map_or(ClickOutcome::None, ClickOutcome::OpenDir)
                             }
                             SettingKind::Text { .. } | SettingKind::Secret | SettingKind::EditableSelect { .. } => ClickOutcome::None,
                         }
                     }
                     HoverTarget::RowSecondary(idx) => {
-                        if let SettingKind::ToggleSelect { .. } = state.specs[idx].kind {
-                            let Some(anchor) = state.compute_rows().0[idx].secondary_ctrl else {
-                                return ClickOutcome::None;
-                            };
-                            return select_popup(state, idx, anchor);
-                        }
                         let key = state.specs[idx].key.to_string();
                         if matches!(state.specs[idx].kind, SettingKind::EditableSelect { .. }) {
                             state.refresh_choices(idx);
@@ -1935,14 +1932,14 @@ unsafe extern "system" fn wnd_proc(
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
-                ClickOutcome::Save => {
-                    post_action(AppAction::SetHotkeyCapture(false));
-                    trigger_save();
-                }
+                ClickOutcome::Save => trigger_save(),
                 ClickOutcome::Cancel => destroy(),
                 ClickOutcome::OpenDir(dir) => {
-                    if let Err(err) = open_directory_in_explorer(&dir) {
-                        super::show_info_message(hwnd, "打开配置目录", &err);
+                    let result = std::fs::create_dir_all(&dir)
+                        .map_err(|err| format!("无法创建目录：{err}"))
+                        .and_then(|()| open_directory_in_explorer(&dir));
+                    if let Err(err) = result {
+                        super::show_info_message(hwnd, "打开目录", &err);
                     }
                 }
                 ClickOutcome::SelectPopup {
@@ -1998,161 +1995,170 @@ fn trigger_save() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::config::{
+        CoreSettings, app_setting_specs, apply_app_setting_values, extract_app_setting_values,
+    };
     use crate::app::module::ToolModule;
+    use crate::app::startup::Registration;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWindowLongW};
 
-    #[test]
-    fn core_settings_keep_startup_and_config_path_visible_together() {
-        use crate::app::config::{CoreSettings, app_setting_specs, extract_app_setting_values};
-        use crate::app::startup::Registration;
+    const CONFIG_FILE: &str = r"C:\便携工具\配置\config.json";
+    const DATA_FILE: &str = r"C:\便携工具\数据\tasks.json";
 
+    fn load_core(settings: &CoreSettings, startup: Option<Registration>) {
         ensure_created(ptr::null_mut()).unwrap();
-        let path = PathBuf::from("config.json");
-        let startup = Some(Registration::Missing);
-        let (hwnd, button) = CONFIG_STATE.with_borrow_mut(|slot| {
-            let state = slot.as_mut().unwrap();
-            state.load(
+        let path = Path::new(CONFIG_FILE);
+        let data = Path::new(DATA_FILE);
+        CONFIG_STATE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().load(
                 ConfigTarget::AppCore,
                 "App 本体设置".into(),
                 String::new(),
-                app_setting_specs(&path, startup),
-                extract_app_setting_values(&CoreSettings::default(), &path, startup),
+                app_setting_specs(path, data, startup),
+                extract_app_setting_values(settings, path, data, startup),
             );
-            let (rows, _) = state.compute_rows();
-            assert_eq!(state.specs[rows[0].spec_idx].key, "auto_start");
-            assert_eq!(state.specs[rows.last().unwrap().spec_idx].key, "config_path");
-            assert_eq!(state.max_scroll(), 0);
-            (state.hwnd, rows[0].primary_ctrl)
         });
-        let pt = (button.left + 5) | ((button.top + 5) << 16);
-        for enabled in [true, false] {
-            // 只点击隐藏窗口的开关，不发送保存命令。
-            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
-            CONFIG_STATE.with_borrow(|slot| {
-                let values = slot.as_ref().unwrap().collect_values_with_edits();
-                assert_eq!(values["auto_start"], SettingValue::Bool(enabled));
-                assert_eq!(values["show_settings_on_relaunch"], SettingValue::Bool(true));
-            });
-        }
-        destroy();
     }
 
     #[test]
-    fn unavailable_startup_stays_visible_and_reset_does_not_submit_it() {
-        use crate::app::config::{CoreSettings, app_setting_specs, extract_app_setting_values};
-        ensure_created(ptr::null_mut()).unwrap();
-        let path = PathBuf::from("config.json");
-        let (hwnd, reset) = CONFIG_STATE.with_borrow_mut(|slot| {
+    fn core_path_buttons_resolve_independent_directories_without_opening_them() {
+        load_core(&CoreSettings::default(), Some(Registration::Current));
+        CONFIG_STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut().unwrap();
+            assert_eq!(state.specs.len(), 6);
+            assert_eq!(state.values["auto_start"], SettingValue::Bool(true));
+            let viewport = state.body_viewport();
+            state.scroll_y = state.max_scroll();
+            let (rows, _) = state.compute_rows();
+            assert!(rows[4].primary_ctrl.bottom < rows[5].primary_ctrl.top);
+            assert_eq!(rows[4].primary_ctrl.left, rows[5].primary_ctrl.left);
+            assert!(rows[5].row_rect.bottom <= viewport.bottom);
+            for (idx, key, file) in [(4, "config_path", CONFIG_FILE), (5, "data_path", DATA_FILE)] {
+                assert_eq!(state.specs[idx].key, key);
+                let button = rows[idx].primary_ctrl;
+                assert!(rows[idx].secondary_ctrl.unwrap().right < button.left);
+                let hit = state.hit_test(button.left + 5, button.top + 5);
+                assert_eq!(hit, HoverTarget::RowPrimary(idx));
+                assert_eq!(state.path_directory(idx).as_deref(), Path::new(file).parent());
+            }
             state.load(
-                ConfigTarget::AppCore,
+                ConfigTarget::Tool("test".into()),
                 String::new(),
                 String::new(),
-                app_setting_specs(&path, None),
-                extract_app_setting_values(&CoreSettings::default(), &path, None),
+                Vec::new(),
+                BTreeMap::new(),
             );
-            let (rows, _) = state.compute_rows();
-            assert_eq!(rows.len(), 5);
-            assert_eq!(state.specs[0].label, "开机自启动");
-            let status = rows[0].primary_ctrl;
-            assert_eq!(state.hit_test(status.left + 5, status.top + 5), HoverTarget::None);
-            assert_eq!(state.max_scroll(), 0);
-            (state.hwnd, state.footer_buttons().0)
-        });
-        let pt = (reset.left + 5) | ((reset.top + 5) << 16);
-        unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
-        CONFIG_STATE.with_borrow(|slot| {
-            let values = slot.as_ref().unwrap().collect_values_with_edits();
-            assert!(!values.contains_key("auto_start"));
-            assert!(values.contains_key("main_window_hotkey"));
+            assert_eq!(state.client_size().1, scale(CLIENT_H, state.dpi));
+            assert_eq!(state.scroll_y, 0);
         });
         destroy();
     }
 
     #[test]
-    fn release_startup_switch_controls_the_privilege_picker_without_saving() {
-        use crate::app::config::{
-            CoreSettings, app_setting_specs, apply_app_setting_values, extract_app_setting_values,
-            startup_setting,
-        };
-        use crate::app::startup::Registration::{Administrator, Current, Missing};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_RETURN};
-        use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
-
-        ensure_created(ptr::null_mut()).unwrap();
-        let path = PathBuf::from("config.json");
-        let mut specs = app_setting_specs(&path, Some(Missing));
-        // 在隐藏窗口加载正式版首行，整个测试只读写窗口内的草稿。
-        specs[0] = startup_setting(Missing, true);
-        let values = extract_app_setting_values(&CoreSettings::default(), &path, Some(Missing));
-        let (hwnd, toggle, reset) = CONFIG_STATE.with_borrow_mut(|slot| {
-            let state = slot.as_mut().unwrap();
-            state.load(ConfigTarget::AppCore, String::new(), String::new(), specs, values);
+    fn core_startup_toggle_ends_recording_and_reset_restores_defaults() {
+        let settings = CoreSettings::default();
+        load_core(&settings, Some(Registration::Off));
+        let (hwnd, hotkey, toggle, reset) = CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
             let (rows, _) = state.compute_rows();
-            assert_eq!(rows.len(), 5);
-            assert!(rows[0].secondary_ctrl.is_none());
-            (state.hwnd, rows[0].primary_ctrl, state.footer_buttons().0)
+            (
+                state.hwnd,
+                rows[1].primary_ctrl,
+                rows[0].primary_ctrl,
+                state.footer_buttons().0,
+            )
         });
         let click = |rect: RECT| {
             let pt = (rect.left + 5) | ((rect.top + 5) << 16);
             unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
         };
-        let key = |vk: u16| {
-            let msg = MSG {
-                hwnd,
-                message: WM_KEYDOWN,
-                wParam: vk as usize,
-                ..unsafe { std::mem::zeroed() }
-            };
-            assert!(crate::app::ui::select::filter(&msg));
-        };
-        let mode = || CONFIG_STATE.with_borrow(|slot| {
-            let values = slot.as_ref().unwrap().collect_values_with_edits();
-            apply_app_setting_values(&mut CoreSettings::default(), &values).unwrap().unwrap()
-        });
-
-        click(toggle);
-        assert_eq!(mode(), Current);
-        let (picker, hotkey) = CONFIG_STATE.with_borrow(|slot| {
-            let state = slot.as_ref().unwrap();
-            let (rows, _) = state.compute_rows();
-            let picker = rows[0].secondary_ctrl.unwrap();
-            assert!(picker.right < toggle.left);
-            assert_eq!(state.max_scroll(), 0);
-            let hit = state.hit_test(picker.left + 5, picker.top + 5);
-            assert_eq!(hit, HoverTarget::RowSecondary(0));
-            (picker, rows[1].primary_ctrl)
-        });
-        click(picker);
-        key(VK_END);
-        key(VK_RETURN);
-        assert_eq!(mode(), Administrator);
         click(hotkey);
         CONFIG_STATE.with_borrow(|slot| {
             let state = slot.as_ref().unwrap();
-            assert!(state.recording_key.is_some() && state.status_message.is_some());
+            assert_eq!(state.recording_key.as_deref(), Some("main_window_hotkey"));
+            assert!(state.recording_allow_mouse && state.status_message.is_some());
         });
-        click(picker);
-        key(VK_HOME);
-        key(VK_ESCAPE);
+        click(toggle);
         CONFIG_STATE.with_borrow(|slot| {
             let state = slot.as_ref().unwrap();
             assert!(state.recording_key.is_none() && state.status_message.is_none());
             assert!(!state.recording_allow_mouse && state.recording_rdown_mods.is_none());
+            assert_eq!(state.collect_values_with_edits()["auto_start"], SettingValue::Bool(true));
         });
-        assert_eq!(mode(), Administrator);
-        click(toggle);
-        assert_eq!(mode(), Missing);
-        CONFIG_STATE.with_borrow(|slot| {
-            let state = slot.as_ref().unwrap();
-            assert_eq!(state.hit_test(picker.left + 5, picker.top + 5), HoverTarget::None);
-        });
-        click(toggle);
-        assert_eq!(mode(), Administrator);
         click(reset);
-        assert_eq!(mode(), Missing);
-        click(toggle);
-        assert_eq!(mode(), Current);
+        CONFIG_STATE.with_borrow(|slot| {
+            let values = slot.as_ref().unwrap().collect_values_with_edits();
+            assert_eq!(values.len(), 6);
+            assert_eq!(values["auto_start"], SettingValue::Bool(false));
+            assert_eq!(
+                values["config_path"],
+                SettingValue::ReadOnlyPath(CONFIG_FILE.into())
+            );
+            assert_eq!(values["data_path"], SettingValue::ReadOnlyPath(DATA_FILE.into()));
+            assert_eq!(values["show_settings_on_relaunch"], SettingValue::Bool(true));
+            assert!(values.contains_key("main_window_hotkey"));
+            assert!(values.contains_key("quick_launch_hotkey"));
+        });
+        destroy();
+    }
+
+    #[test]
+    fn core_records_keyboard_and_both_side_buttons_before_save() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F9;
+
+        let mut settings = CoreSettings::default();
+        load_core(&settings, None);
+        let (hwnd, main, quick, reset, save) = CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            let (rows, _) = state.compute_rows();
+            let disabled = rows[0].primary_ctrl;
+            assert_eq!(state.hit_test(disabled.left + 5, disabled.top + 5), HoverTarget::None);
+            (
+                state.hwnd,
+                rows[1].primary_ctrl,
+                rows[2].primary_ctrl,
+                state.footer_buttons().0,
+                state.footer_buttons().2,
+            )
+        });
+        let click = |rect: RECT| {
+            let pt = (rect.left + 5) | ((rect.top + 5) << 16);
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
+        };
+        let next = || crate::app::ACTION_QUEUE.with_borrow_mut(|q| q.pop_front());
+        click(reset);
+        for (rect, message, param, expected) in [
+            (main, WM_KEYDOWN, VK_F9 as usize, "F9"),
+            (quick, WM_XBUTTONDOWN, 1 << 16, "MouseX1"),
+            (quick, WM_XBUTTONDOWN, 2 << 16, "MouseX2"),
+        ] {
+            click(rect);
+            assert!(matches!(next(), Some(AppAction::SetHotkeyCapture(true))));
+            // 只向隐藏的配置窗口发消息，不合成系统输入，也不占用真实按键。
+            unsafe { SendMessageW(hwnd, message, param, 0) };
+            assert!(matches!(next(), Some(AppAction::SetHotkeyCapture(false))));
+            CONFIG_STATE.with_borrow(|slot| {
+                let state = slot.as_ref().unwrap();
+                assert!(state.recording_key.is_none() && state.status_message.is_none());
+                apply_app_setting_values(&mut settings, &state.collect_values_with_edits());
+                assert!(settings.main_window_hotkey.ends_with("F9"));
+                if message == WM_XBUTTONDOWN {
+                    assert!(settings.quick_launch_hotkey.ends_with(expected));
+                }
+            });
+        }
+        click(save);
+        let Some(AppAction::ConfigSaved {
+            target: ConfigTarget::AppCore,
+            values,
+        }) = next() else {
+            panic!("未收到本体设置保存请求");
+        };
+        assert!(!values.contains_key("auto_start"));
+        assert_eq!(
+            values,
+            extract_app_setting_values(&settings, Path::new(CONFIG_FILE), Path::new(DATA_FILE), None)
+        );
         destroy();
     }
 

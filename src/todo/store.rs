@@ -105,13 +105,50 @@ impl Task {
     }
 }
 
-pub(super) fn now() -> String {
+fn local_time() -> SYSTEMTIME {
     let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };
+    t
+}
+
+fn stamp(t: &SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
     )
+}
+
+pub(super) fn now() -> String {
+    stamp(&local_time())
+}
+
+fn remaining_ms(t: &SYSTEMTIME) -> u32 {
+    60_000u32
+        .saturating_sub(u32::from(t.wSecond) * 1000 + u32::from(t.wMilliseconds))
+        .max(1)
+}
+
+pub(super) fn next_minute_ms() -> u32 {
+    remaining_ms(&local_time())
+}
+
+// 仅用已验证的本地时间计算。跨小时先在整点校时，避免将夏令时切换当作固定时长。
+pub(super) fn reminder_delay_ms(due: &str) -> u32 {
+    delay_at(due, &local_time())
+}
+
+fn delay_at(due: &str, t: &SYSTEMTIME) -> u32 {
+    let now = stamp(t);
+    if due <= now.as_str() {
+        // 首次启动或补检时留给宿主消息循环处理，不在设置保存过程中发送通知。
+        return 100;
+    }
+    let target = if due.get(..13) == now.get(..13) {
+        due.get(14..).and_then(number).unwrap_or(60)
+    } else {
+        60
+    };
+    target.saturating_sub(u32::from(t.wMinute) + 1) * 60_000 + remaining_ms(t)
 }
 
 const INVALID_TIME: &str = "请填写有效的日期或时间，如 2026-12-31 09:00、明天 14:30 或 16:00";
@@ -332,8 +369,18 @@ impl Store {
         self.data.tasks.iter().find(|t| t.id == id)
     }
 
+    pub(super) fn next_reminder(&self) -> Option<&str> {
+        self.data
+            .tasks
+            .iter()
+            .filter(|t| t.pending())
+            .map(|t| t.due.as_str())
+            .min()
+    }
+
+    #[cfg(test)]
     pub(super) fn has_pending(&self) -> bool {
-        self.data.tasks.iter().any(Task::pending)
+        self.next_reminder().is_some()
     }
 
     pub(super) fn list(&self, filter: Filter, query: &str, now: &str) -> Vec<&Task> {
@@ -544,6 +591,26 @@ mod tests {
     }
 
     #[test]
+    fn reminder_uses_the_due_minute_or_next_hour_for_local_clock_changes() {
+        let t = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 31,
+            wHour: 23,
+            wMinute: 57,
+            wSecond: 45,
+            wMilliseconds: 250,
+            wDayOfWeek: 4,
+        };
+        assert_eq!(delay_at("2026-12-31 22:00", &t), 100);
+        assert_eq!(delay_at("2026-12-31 23:57", &t), 100);
+        assert_eq!(delay_at("2026-12-31 23:58", &t), 14_750);
+        assert_eq!(delay_at("2026-12-31 23:59", &t), 74_750);
+        assert_eq!(delay_at("2027-01-01 00:00", &t), 134_750);
+        assert_eq!(delay_at("2027-03-02 23:57", &t), 134_750);
+    }
+
+    #[test]
     fn late_or_early_completion_advances_a_full_period_and_keeps_local_time() {
         use Repeat::*;
         for (repeat, due, at, expected) in [
@@ -620,7 +687,7 @@ mod tests {
                 })
                 .unwrap();
             s.save(task("完成", NOW, Done)).unwrap();
-            assert!(s.has_pending());
+            assert_eq!(s.next_reminder(), Some("2026-12-30 10:00"));
             let batch = s.due(NOW);
             assert_eq!(batch.iter().map(|t| t.id).collect::<Vec<_>>(), [repeat, id]);
             s.mark_due(NOW).unwrap();
@@ -649,6 +716,7 @@ mod tests {
             assert_eq!(next.status, Open);
             assert_eq!(next.due, "2027-01-01 10:00");
             assert!(!next.reminded);
+            assert_eq!(s.next_reminder(), Some("2027-01-01 00:00"));
             assert!(s.due(NOW).is_empty());
             s.delete(repeat).unwrap();
             let mut s = Store::open(s.path.clone()).unwrap();

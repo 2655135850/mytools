@@ -602,7 +602,8 @@ pub(super) fn handle_key(msg: &MSG) -> bool {
 }
 
 pub(super) fn active() -> bool {
-    EDITOR.with_borrow(Option::is_some)
+    // 窗口消息可能在控件更新中重入。此时保留当前草稿对应的存储快照。
+    EDITOR.with(|slot| slot.try_borrow().map_or(true, |editor| editor.is_some()))
 }
 
 pub(super) fn close() {
@@ -611,6 +612,7 @@ pub(super) fn close() {
             KillTimer(p.hwnd, TIMER);
             DestroyWindow(p.hwnd);
         }
+        super::release_idle_store();
     }
 }
 

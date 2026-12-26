@@ -209,6 +209,8 @@ struct Panel {
     rows: Vec<Row>,
     first: usize,
     selected: usize,
+    minimized: bool,
+    resume_id: Option<u64>,
     minute: String,
     dirty: bool,
 }
@@ -216,6 +218,19 @@ struct Panel {
 thread_local! {static PANEL: RefCell<Option<Panel>> = const {RefCell::new(None)};}
 fn panel<T>(f: impl FnOnce(&mut Panel) -> T) -> Option<T> {
     PANEL.with(|slot| slot.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub(super) fn needs_store() -> bool {
+    PANEL.with(|slot| {
+        slot.try_borrow()
+            .map_or(true, |p| p.as_ref().is_some_and(|p| !p.minimized))
+    })
+}
+
+pub(super) fn clock_changed() {
+    if let Some(hwnd) = panel(|p| (!p.minimized).then_some(p.hwnd)).flatten() {
+        unsafe { SetTimer(hwnd, CLOCK, 100, None) };
+    }
 }
 
 impl Panel {
@@ -228,7 +243,8 @@ impl Panel {
         unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
     }
     fn selected_id(&self) -> Option<u64> {
-        self.rows.get(self.selected).map(|item| item.id)
+        self.resume_id
+            .or_else(|| self.rows.get(self.selected).map(|item| item.id))
     }
     fn navigate(&mut self, step: isize) {
         let page = self.layout().page();
@@ -244,6 +260,10 @@ impl Panel {
         self.redraw();
     }
     fn reload(&mut self, id: Option<u64>) -> Result<(), String> {
+        if self.minimized {
+            self.resume_id = id;
+            return Ok(());
+        }
         let query = get_window_text(self.edit);
         let now = store::now();
         if self.query != query {
@@ -775,6 +795,35 @@ pub(super) fn close() {
     }
 }
 
+fn resize(hwnd: HWND, minimized: bool) {
+    if minimized {
+        unsafe {
+            KillTimer(hwnd, SEARCH);
+            KillTimer(hwnd, CLOCK);
+        }
+        panel(|p| {
+            p.resume_id = p.selected_id();
+            p.minimized = true;
+            p.rows = Vec::new();
+        });
+        super::release_idle_store();
+        return;
+    }
+    if let Some(id) = panel(|p| {
+        if !p.minimized {
+            return None;
+        }
+        p.minimized = false;
+        Some(p.resume_id.take())
+    })
+    .flatten()
+    {
+        refresh(id);
+        unsafe { SetTimer(hwnd, CLOCK, store::next_minute_ms(), None) };
+    }
+    arrange();
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -792,8 +841,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return GetStockObject(WHITE_BRUSH) as LRESULT;
             }
             WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => {
-                panel(|p| p.dirty = true);
-                SetTimer(hwnd, SEARCH, 90, None);
+                if panel(|p| {
+                    p.dirty = true;
+                    !p.minimized
+                }) == Some(true)
+                {
+                    SetTimer(hwnd, SEARCH, 90, None);
+                }
                 return 0;
             }
             WM_TIMER if wp == SEARCH => {
@@ -801,8 +855,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             WM_TIMER if wp == CLOCK => {
-                if panel(|p| p.minute != store::now()).unwrap_or(false) {
-                    refresh(None)
+                if needs_store() {
+                    if panel(|p| p.minute != store::now()).unwrap_or(false) {
+                        refresh(None)
+                    }
+                    SetTimer(hwnd, CLOCK, store::next_minute_ms(), None);
                 }
                 return 0;
             }
@@ -813,8 +870,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 size.y = scale(MIN_HEIGHT, dpi);
                 return 0;
             }
-            WM_SIZE if wp != SIZE_MINIMIZED as usize => {
-                arrange();
+            WM_SIZE => {
+                resize(hwnd, wp == SIZE_MINIMIZED as usize);
                 return 0;
             }
             WM_DPICHANGED => {
@@ -872,6 +929,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         *slot = None;
                     }
                 });
+                super::release_idle_store();
                 return 0;
             }
             _ => (),
@@ -960,11 +1018,13 @@ fn create() -> Result<(), String> {
             rows: vec![],
             first: 0,
             selected: 0,
+            minimized: false,
+            resume_id: None,
             minute: String::new(),
             dirty: false,
         }));
         arrange();
-        SetTimer(hwnd, CLOCK, 15_000, None);
+        SetTimer(hwnd, CLOCK, store::next_minute_ms(), None);
     }
     Ok(())
 }
@@ -1090,6 +1150,85 @@ mod tests {
     }
 
     #[test]
+    fn idle_reminders_reopen_at_deadline_and_recheck_after_sleep_without_duplicate_delivery() {
+        use crate::todo;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".dev")
+            .join(format!("todo-schedule-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        let first = "2026-12-26 08:00";
+        let later = "2026-12-26 09:00";
+        let mut store = store::Store::open(path.clone()).unwrap();
+        for time in [later, first] {
+            store
+                .save(Task {
+                    title: time.into(),
+                    due: time.into(),
+                    ..Task::default()
+                })
+                .unwrap();
+        }
+        drop(store);
+        // 借用隐藏列表的 HWND 作为测试宿主，不展示窗口，也不实际投递 Windows 通知。
+        create().unwrap();
+        let hwnd = panel(|p| p.hwnd).unwrap();
+        resize(hwnd, true);
+        todo::configure(
+            hwnd,
+            &dir,
+            &crate::app::config::ToolConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let deadline = || {
+            todo::STATE.with_borrow(|slot| {
+                let rt = slot.as_ref().unwrap();
+                assert!(rt.store.is_none());
+                rt.next_due.clone()
+            })
+        };
+        assert_eq!(deadline().as_deref(), Some(first));
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        todo::clock_changed();
+        todo::check_due("2026-12-26 07:59", |_, _, _| panic!("未到期不能读盘或发送"));
+        todo::check_due(first, |_, title, _| {
+            assert_eq!(title, "无法加载待办提醒");
+            true
+        });
+        todo::check_due(first, |_, _, _| panic!("重复报告读取错误"));
+        drop(locked);
+        todo::check_due(first, |_, _, body| {
+            assert_eq!(body, first);
+            todo::clock_changed();
+            todo::check_due(first, |_, _, _| panic!("通知重入"));
+            false
+        });
+        assert_eq!(deadline().as_deref(), Some(first));
+        todo::check_due(first, |_, _, body| {
+            assert_eq!(body, first);
+            true
+        });
+        assert_eq!(deadline().as_deref(), Some(later));
+        todo::clock_changed();
+        todo::check_due("2026-12-27 10:00", |_, _, body| {
+            assert_eq!(body, later);
+            true
+        });
+        assert_eq!(deadline(), None);
+        assert!(!store::Store::open(path.clone()).unwrap().has_pending());
+        todo::shutdown();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn hidden_list_filters_changes_status_and_reopens_local_data() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(".dev")
@@ -1124,6 +1263,12 @@ mod tests {
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         execute(Command::Source(id)).unwrap();
         assert_eq!(visible(), vec![id]);
+        resize(hwnd, true);
+        assert!(visible().is_empty());
+        assert!(super::super::STATE.with_borrow(|s| s.as_ref().unwrap().store.is_none()));
+        resize(hwnd, false);
+        assert_eq!(visible(), vec![id]);
+        assert_eq!(panel(|p| p.selected_id()), Some(Some(id)));
         execute(Command::Waiting(id)).unwrap();
         execute(Command::Filter(Filter::Waiting)).unwrap();
         assert_eq!(visible(), vec![id]);

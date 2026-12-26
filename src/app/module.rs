@@ -28,14 +28,9 @@ pub enum ChoiceKey {
 /// 统一配置窗口支持的极简控件类型。
 #[derive(Debug, Clone)]
 pub enum SettingKind {
-    /// 状态读取失败时只显示说明，不参与编辑、重置和保存。
+    /// 读取失败的系统设置仅展示状态，不参与编辑、重置和保存。
     Unavailable,
     Toggle,
-    /// 主键控制开关，打开后同一行显示独立的下拉选项。首项为默认值。
-    ToggleSelect {
-        select_key: &'static str,
-        options: &'static [SelectOption],
-    },
     #[allow(dead_code)]
     Text { placeholder: &'static str },
     Secret,

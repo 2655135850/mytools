@@ -23,24 +23,24 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, HICON, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, TranslateMessage, WM_APP,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    GetWindowThreadProcessId, WM_CLOSE, WM_DESTROY, WM_TIMECHANGE, WM_POWERBROADCAST,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
 };
 
 use crate::app::config::{
     AppConfig, apply_app_setting_values, apply_tool_setting_values, app_setting_specs,
-    extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_config_dir,
-    CONFIG_FILE_NAME, save_atomic,
+    extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_user_dirs,
+    CONFIG_FILE_NAME, save_atomic, sync_startup_change,
 };
 use crate::app::hotkey::{
     HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
 };
 use crate::app::module::{LaunchContext, ModuleRegistry, SettingValue};
-use crate::app::mouse_trigger::{
-    TIMER_ID_RHOLD, WM_APP_MOUSE_TRIGGER, WM_APP_RHOLD_CANCEL, WM_APP_RHOLD_START,
-};
+use crate::app::mouse_trigger::WM_APP_MOUSE_TRIGGER;
 use crate::app::theme::create_app_icon;
 use crate::app::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
 use crate::app::ui::config_window::{self, ConfigTarget};
@@ -73,6 +73,7 @@ pub enum AppAction {
     },
     /// 录制快捷键期间临时暂停全局热键，避免如 Alt+Space 被全局拦截无法重新录入。
     SetHotkeyCapture(bool),
+    RestoreBackground,
     ShowTrayMenu,
     RestartAsAdmin,
     Exit,
@@ -84,6 +85,7 @@ struct AppRuntime {
     tray: TrayIcon,
     config_dir: PathBuf,
     config_path: PathBuf,
+    data_dir: PathBuf,
     config: AppConfig,
     startup: Option<startup::Registration>,
     load_warning: Option<String>,
@@ -117,23 +119,23 @@ pub fn run() {
     enable_per_monitor_dpi();
 
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
-    // 登录启动遇到已有实例时静默退出，仍保留手动重复启动时的唤醒能力。
-    let notify = if startup::is_login_launch() { 0 } else { wakeup_msg };
     let restarting = elevation::is_restart();
     if restarting && !elevation::is_admin() {
         show_info_message(ptr::null_mut(), "mytools", "重启未获得管理员权限。");
         return;
     }
+    // 登录启动若遇到已有托盘实例，静默退出，手动双击仍可唤醒设置。
+    let notify = if startup::is_login_launch() { 0 } else { wakeup_msg };
     let Some(_instance_guard) = acquire_single_instance(SINGLE_INSTANCE_MUTEX, notify, restarting)
     else {
         return;
     };
 
     let registry = build_registry();
-    let config_dir = match resolve_config_dir() {
-        Ok(dir) => dir,
+    let (config_dir, data_dir) = match resolve_user_dirs() {
+        Ok(dirs) => dirs,
         Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 配置目录", &err);
+            show_info_message(ptr::null_mut(), "mytools 用户目录", &err);
             return;
         }
     };
@@ -151,11 +153,11 @@ pub fn run() {
     };
     HOST_HWND.with(|slot| slot.set(host_hwnd));
 
+    let taskbar_created_msg = register_window_msg("TaskbarCreated");
     let tray = TrayIcon::new(host_hwnd, icon);
     let mut hotkeys = HotkeyManager::new();
     hotkeys.reload(host_hwnd, &config, &registry);
     crate::clipboard_history::configure(host_hwnd, &config.tool_config("clipboard_history"));
-    let taskbar_created_msg = register_window_msg("TaskbarCreated");
 
     let runtime = AppRuntime {
         host_hwnd,
@@ -163,6 +165,7 @@ pub fn run() {
         tray,
         config_dir,
         config_path,
+        data_dir,
         config,
         startup: None,
         load_warning,
@@ -219,7 +222,7 @@ fn build_registry() -> ModuleRegistry {
 
 fn configure_todo() {
     let snapshot = RUNTIME.with_borrow(|rt| {
-        rt.as_ref().map(|rt| (rt.host_hwnd, rt.config_dir.clone(), rt.config.tool_config("todo")))
+        rt.as_ref().map(|rt| (rt.host_hwnd, rt.data_dir.clone(), rt.config.tool_config("todo")))
     });
     if let Some((host, dir, config)) = snapshot {
         crate::todo::configure(host, &dir, &config);
@@ -368,15 +371,42 @@ fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Opt
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        unsafe {
-            let existing = FindWindowW(to_wide(HOST_CLASS_NAME).as_ptr(), ptr::null());
-            if !existing.is_null() && wakeup_msg != 0 {
-                AllowSetForegroundWindow(ASFW_ANY);
-                PostMessageW(existing, wakeup_msg, 0, 0);
-            }
+        if wakeup_msg != 0 {
+            wake_existing(wakeup_msg);
         }
         return None;
     }
+}
+
+fn wake_existing(message: u32) {
+    use std::time::{Duration, Instant};
+    let class = to_wide(HOST_CLASS_NAME);
+    // 紧接着双击第二次时，首个进程可能刚取得互斥体，还没来得及创建宿主。
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+        if !hwnd.is_null() {
+            let mut pid = 0;
+            unsafe {
+                if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid != 0 {
+                    AllowSetForegroundWindow(pid);
+                }
+                if PostMessageW(hwnd, message, 0, 0) != 0 {
+                    return;
+                }
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    show_info_message(
+        ptr::null_mut(),
+        "mytools",
+        "已有 mytools 实例运行，未能唤醒。请从托盘打开设置，或先退出已有实例再启动。",
+    );
 }
 
 #[test]
@@ -534,8 +564,11 @@ fn execute_action(action: AppAction) {
             let payload = RUNTIME.with(|slot| {
                 slot.borrow_mut().as_mut().map(|rt| {
                     rt.startup = registration.as_ref().ok().copied();
-                    let specs = app_setting_specs(&rt.config_path, rt.startup);
-                    let values = extract_app_setting_values(&rt.config.app, &rt.config_path, rt.startup);
+                    let data_path = crate::todo::data_path(&rt.data_dir);
+                    let specs = app_setting_specs(&rt.config_path, &data_path, rt.startup);
+                    let values = extract_app_setting_values(
+                        &rt.config.app, &rt.config_path, &data_path, rt.startup,
+                    );
                     (specs, values)
                 })
             });
@@ -544,15 +577,14 @@ fn execute_action(action: AppAction) {
                     ConfigTarget::AppCore,
                     "App 本体设置 · mytools",
                     "App 本体设置",
-                    "开机自启动、全局快捷键与配置目录",
+                    "开机自启动、全局快捷键与文件目录",
                     specs,
                     values,
                 );
-                if let Err(err) = registration {
-                    config_window::set_status(Some((err, true)));
-                } else {
-                    show_config_warning(None);
+                if let Err(error) = registration {
+                    config_window::set_status(Some((error, true)));
                 }
+                show_config_warning(None);
             }
         }
         AppAction::OpenToolConfig(tool_id) => {
@@ -686,6 +718,14 @@ fn execute_action(action: AppAction) {
                 });
             }
         }
+        AppAction::RestoreBackground => {
+            RUNTIME.with_borrow_mut(|slot| {
+                if let Some(rt) = slot {
+                    rt.tray.ensure();
+                    rt.hotkeys.restore_mouse(rt.host_hwnd);
+                }
+            });
+        }
         AppAction::ShowTrayMenu => {
             let menu_ctx = RUNTIME.with(|slot| {
                 slot.borrow().as_ref().map(|rt| {
@@ -774,15 +814,7 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
             let mut next_config = rt.config.clone();
             match &target {
                 ConfigTarget::AppCore => {
-                    let requested = apply_app_setting_values(&mut next_config.app, &values)?;
-                    config::save_app_settings(
-                        &rt.config_path,
-                        &rt.config,
-                        &next_config,
-                        &mut rt.startup,
-                        requested,
-                        startup::sync,
-                    )?;
+                    apply_app_setting_values(&mut next_config.app, &values);
                 }
                 ConfigTarget::Tool(tool_id) => {
                     let Some(module) = registry.find_by_id(tool_id) else {
@@ -792,12 +824,25 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
                     let entry = next_config.tools.entry(tool_id.clone()).or_default();
                     apply_tool_setting_values(entry, &values, supports_ql);
                     module.prepare_save(entry, &rt.config.tool_config(tool_id))?;
-                    save_atomic(&rt.config_path, &next_config)?;
                 }
             }
-            rt.config = next_config;
-            rt.load_warning = None;
-            rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
+            let changed = next_config != rt.config;
+            if changed || matches!(target, ConfigTarget::Tool(_)) {
+                rt.hotkeys.validate_change(rt.host_hwnd, &rt.config, &next_config, registry)?;
+                save_atomic(&rt.config_path, &next_config)?;
+                rt.config = next_config;
+                rt.load_warning = None;
+                rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
+            }
+            if matches!(target, ConfigTarget::AppCore)
+                && let Err(err) = sync_startup_change(&mut rt.startup, &values, startup::sync)
+            {
+                return Err(if changed {
+                    format!("其他设置已保存。{err}")
+                } else {
+                    err
+                });
+            }
             let tool_id = match &target {
                 ConfigTarget::AppCore => None,
                 ConfigTarget::Tool(id) => Some(id.as_str()),
@@ -925,50 +970,56 @@ unsafe extern "system" fn host_wnd_proc(
             dispatch_trigger_id(wparam as i32, point);
             0
         }
-        WM_APP_RHOLD_START => {
-            mouse_trigger::on_host_rhold_start(hwnd);
+        WM_CLOSE | WM_DESTROY => {
+            // 宿主关闭时统一走主循环退出清理，不能留下只有互斥体、没有消息接收端的进程。
+            if HOST_HWND.get() == hwnd && RUNTIME.with_borrow(Option::is_some) {
+                unsafe { PostQuitMessage(0) };
+            }
             0
         }
-        WM_APP_RHOLD_CANCEL => {
-            mouse_trigger::on_host_rhold_cancel(hwnd);
+        WM_TIMECHANGE => {
+            crate::todo::clock_changed();
+            0
+        }
+        WM_POWERBROADCAST if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+            crate::todo::clock_changed();
+            if wparam as u32 == PBT_APMRESUMEAUTOMATIC {
+                post_action(AppAction::RestoreBackground);
+            }
+            1
+        }
+        WM_TIMER if matches!(wparam, tray::TRAY_RETRY_TIMER | hotkey::MOUSE_RETRY_TIMER) => {
+            RUNTIME.with_borrow_mut(|slot| {
+                if let Some(rt) = slot {
+                    if wparam == tray::TRAY_RETRY_TIMER {
+                        rt.tray.retry();
+                    } else {
+                        rt.hotkeys.retry_mouse(hwnd);
+                    }
+                }
+            });
             0
         }
         WM_TIMER => {
             if crate::todo::timer(wparam) {
                 return 0;
             }
-            if wparam == TIMER_ID_RHOLD {
-                if let Some((id, point)) = mouse_trigger::on_host_rhold_timer(hwnd) {
-                    dispatch_trigger_id(id, Some(point));
-                }
-                return 0;
-            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => {
             // 处理资源管理器重启（TaskbarCreated）与二次启动单实例唤醒消息
-            let (is_taskbar_created, is_wakeup) = RUNTIME.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .map(|rt| {
-                        let tb = rt.taskbar_created_msg != 0 && msg == rt.taskbar_created_msg;
-                        let wk = rt.wakeup_msg != 0
-                            && msg == rt.wakeup_msg
-                            && rt.config.app.show_settings_on_relaunch;
-                        (tb, wk)
-                    })
-                    .unwrap_or((false, false))
+            let (recover, show) = RUNTIME.with(|slot| {
+                let Ok(guard) = slot.try_borrow() else {return (false, false)};
+                let Some(rt) = guard.as_ref() else {return (false, false)};
+                let wake = rt.wakeup_msg != 0 && msg == rt.wakeup_msg;
+                let explorer = rt.taskbar_created_msg != 0 && msg == rt.taskbar_created_msg;
+                (wake || explorer, wake && rt.config.app.show_settings_on_relaunch)
             });
-            if is_taskbar_created {
-                RUNTIME.with(|slot| {
-                    if let Some(rt) = slot.borrow_mut().as_mut() {
-                        rt.tray.add();
-                    }
-                });
-                return 0;
-            }
-            if is_wakeup {
-                post_action(AppAction::ShowMainWindow);
+            if recover {
+                post_action(AppAction::RestoreBackground);
+                if show {
+                    post_action(AppAction::ShowMainWindow);
+                }
                 return 0;
             }
             // SAFETY: 默认消息处理。
