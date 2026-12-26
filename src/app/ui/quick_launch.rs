@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor,
@@ -13,14 +13,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
-    ES_AUTOHSCROLL, GetClientRect, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW, MoveWindow,
-    RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    ES_AUTOHSCROLL, GetClientRect, GetCursorPos, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+    MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use super::quick_icons::{QuickIcons, SIZE as ICON_SIZE};
 use crate::app::theme::{
     ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
     DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
@@ -57,6 +58,7 @@ struct QuickLaunchState {
     filter_edit: HWND,
     dpi: u32,
     fonts: FontSet,
+    icons: QuickIcons,
     edit_bg_brush: HBRUSH,
     items: Vec<QuickLaunchItem>,
     query: String,
@@ -76,6 +78,7 @@ impl QuickLaunchState {
             filter_edit,
             dpi,
             fonts: FontSet::new(dpi),
+            icons: QuickIcons::default(),
             edit_bg_brush,
             items: Vec::new(),
             query: String::new(),
@@ -295,12 +298,18 @@ impl QuickLaunchState {
                     );
                 }
 
-                // 右侧直达快捷键标签（如有）
+                let icon_x = rc.left + scale(14, self.dpi);
+                let icon_size = scale(ICON_SIZE, self.dpi);
+                let icon_y = rc.top + (rc.bottom - rc.top - icon_size) / 2;
+                self.icons.draw(dc, &item.id, icon_x, icon_y, self.dpi);
+                let text_left = icon_x + icon_size + scale(12, self.dpi);
+
+                // 右侧快捷键为工具名称和说明留出空间。
                 let mut text_right = rc.right - scale(12, self.dpi);
                 if !item.hotkey.trim().is_empty() {
                     let pad_x = scale(7, self.dpi);
                     let tw = measure_text_width(dc, &item.hotkey, self.fonts.badge);
-                    let pill_w = tw + pad_x * 2;
+                    let pill_w = (tw + pad_x * 2).min(scale(160, self.dpi));
                     let pill_h = scale(20, self.dpi);
                     let pill_top = rc.top + ((rc.bottom - rc.top) - pill_h) / 2;
                     let pill_rc = RECT {
@@ -316,19 +325,18 @@ impl QuickLaunchState {
                         pill_rc,
                         self.fonts.badge,
                         TEXT_SECONDARY,
-                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
                     text_right = pill_rc.left - scale(10, self.dpi);
                 }
 
-                let text_left = rc.left + scale(16, self.dpi);
                 draw_text(
                     dc,
                     &item.name,
                     RECT {
                         left: text_left,
                         top: rc.top + scale(7, self.dpi),
-                        right: text_right.max(text_left + scale(60, self.dpi)),
+                        right: text_right,
                         bottom: rc.top + scale(29, self.dpi),
                     },
                     self.fonts.body_bold,
@@ -341,7 +349,7 @@ impl QuickLaunchState {
                     RECT {
                         left: text_left,
                         top: rc.top + scale(29, self.dpi),
-                        right: text_right.max(text_left + scale(60, self.dpi)),
+                        right: text_right,
                         bottom: rc.bottom - scale(6, self.dpi),
                     },
                     self.fonts.caption,
@@ -477,15 +485,18 @@ pub fn ensure_created() -> Result<(), String> {
         };
         RegisterClassExW(&wc);
 
+        // 在目标屏幕创建隐藏窗口，让图标和文字一开始就使用同一显示器的 DPI。
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_w.as_ptr(),
             ptr::null(),
             WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            LAUNCHER_W,
-            INPUT_H + EMPTY_BODY_H + FOOTER_HINT_H,
+            cursor.x,
+            cursor.y,
+            1,
+            1,
             ptr::null_mut(),
             ptr::null_mut(),
             hinstance,
@@ -644,6 +655,71 @@ fn trigger_launch_at(idx: usize) {
         destroy();
         post_action(AppAction::LaunchTool(id, None));
     }
+}
+
+#[test]
+fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
+    use crate::app::{build_quick_launch_items, build_registry, config::AppConfig};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+
+    let registry = build_registry();
+    let mut cfg = AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let items = build_quick_launch_items(&registry, &cfg, "");
+    let original = items.iter().position(|i| i.id == "memory_cleaner").unwrap();
+    ensure_created().unwrap();
+    let (hwnd, edit) = QUICK_STATE.with_borrow(|slot| {
+        let state = slot.as_ref().unwrap();
+        (state.hwnd, state.filter_edit)
+    });
+    for dpi in [96, 120, 144, 192] {
+        let mut state = QuickLaunchState::new(hwnd, edit, dpi);
+        state.items = items.clone();
+        state.selected = original;
+        let (w, h) = state.desired_pixel_size();
+        let screen = unsafe { GetDC(hwnd) };
+        let buf = DoubleBuffer::new(screen, w, h).unwrap();
+        unsafe {
+            ReleaseDC(hwnd, screen);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let sample = |state: &QuickLaunchState, idx| {
+            let row = state.row_rect(idx);
+            let x = row.left + scale(14, dpi);
+            let side = scale(ICON_SIZE, dpi);
+            let y = (row.top + row.bottom - side) / 2;
+            assert_eq!(state.hit_test_row(x + side / 2, y + side / 2), Some(idx));
+            let mut pixels = Vec::new();
+            for j in 0..side {
+                for i in 0..side {
+                    let color = unsafe { GetPixel(buf.hdc, x + i, y + j) };
+                    if !matches!(color, BG_SURFACE | BG_SELECTED) {
+                        pixels.push(color);
+                    }
+                }
+            }
+            assert!(!pixels.is_empty(), "{}", state.items[idx].id);
+            pixels
+        };
+        state.paint(buf.hdc);
+        let icons: Vec<_> = (0..state.items.len()).map(|i| sample(&state, i)).collect();
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(!icons[..i].contains(icon));
+        }
+        state.items = build_quick_launch_items(&registry, &cfg, "ncql");
+        state.selected = 0;
+        state.paint(buf.hdc);
+        assert_eq!(sample(&state, 0), icons[original]);
+    }
+    destroy();
 }
 
 #[test]

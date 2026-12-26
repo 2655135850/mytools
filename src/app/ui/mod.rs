@@ -2,6 +2,7 @@ mod choices;
 pub mod config_window;
 pub mod main_window;
 pub mod popup;
+mod quick_icons;
 pub mod quick_launch;
 pub(crate) mod select;
 

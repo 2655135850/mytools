@@ -83,7 +83,7 @@ fn belongs_to(hwnd: HWND, target: HWND) -> bool {
         if GetAncestor(target, GA_ROOT) == hwnd || GetAncestor(target, GA_ROOTOWNER) == hwnd {
             return true;
         }
-        // 系统弹出菜单和可编辑组合框列表可能是独立顶层窗口，只放行本线程的。
+        // 系统弹出菜单、组合框列表和日期控件的日历可能是独立顶层窗口，只放行本线程的。
         if GetWindowThreadProcessId(target, ptr::null_mut())
             != GetWindowThreadProcessId(hwnd, ptr::null_mut())
         {
@@ -94,6 +94,7 @@ fn belongs_to(hwnd: HWND, target: HWND) -> bool {
         let name = &class[..len];
         name.iter().copied().eq("#32768".encode_utf16())
             || name.iter().copied().eq("ComboLBox".encode_utf16())
+            || name.iter().copied().eq("SysMonthCal32".encode_utf16())
     }
 }
 
@@ -150,7 +151,10 @@ unsafe extern "system" fn on_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
+    use windows_sys::Win32::UI::Controls::{
+        COMBOBOXINFO, GetComboBoxInfo, ICC_DATE_CLASSES, INITCOMMONCONTROLSEX,
+        InitCommonControlsEx, MONTHCAL_CLASSW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CBS_DROPDOWN, CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WM_MOUSEMOVE,
         WM_MOUSEWHEEL, WS_CHILD, WS_POPUP,
@@ -190,6 +194,12 @@ mod tests {
         let front = window(w!("STATIC"), WS_POPUP, ptr::null_mut());
         let edit = window(w!("EDIT"), WS_CHILD, front);
         let dialog = window(w!("STATIC"), WS_POPUP, front);
+        let classes = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_DATE_CLASSES,
+        };
+        assert_ne!(unsafe { InitCommonControlsEx(&classes) }, 0);
+        let calendar = window(MONTHCAL_CLASSW, WS_POPUP, ptr::null_mut());
         let combo = window(w!("COMBOBOX"), WS_CHILD | CBS_DROPDOWN as u32, front);
         let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
         info.cbSize = size_of::<COMBOBOXINFO>() as u32;
@@ -204,7 +214,7 @@ mod tests {
         watch_pending(dialog);
         assert_eq!(WINDOWS.get().front, front);
         deactivated(main, front as LPARAM);
-        for target in [front, edit, dialog, info.hwndList, info.hwndItem] {
+        for target in [front, edit, dialog, calendar, info.hwndList, info.hwndItem] {
             windows.dismiss_outside(target);
         }
         assert!(!close_requested(front) && !close_requested(main));
@@ -231,6 +241,7 @@ mod tests {
         unwatch(main);
         assert!(WINDOWS.get().front.is_null());
         unsafe {
+            DestroyWindow(calendar);
             DestroyWindow(front);
             DestroyWindow(main);
         }

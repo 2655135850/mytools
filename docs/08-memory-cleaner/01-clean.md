@@ -10,13 +10,11 @@
 
 ## 权限和清理项目
 
-普通权限下，工具只尝试整理同一桌面会话、同一次登录且允许调整工作集的进程。其余项目显示「需管理员」并跳过。若当前用户属于本机管理员组，点浮窗顶部的「以管理员身份重启」，核对 Windows 提示并同意。取消授权时原托盘继续运行。
-
-重启会关闭原窗口并清空应用内的剪贴板历史，保留系统剪贴板和已保存设置。重新打开的浮窗顶部显示「管理员」时，再点「立即清理」。重启本身不会触发清理。整个 PanTools 都以管理员权限运行，保持托盘驻留即可反复使用。若要恢复普通权限，可从托盘退出后重新双击 EXE，在 Windows 授权提示中选择取消。详见[登录启动与权限](../02-app/01-design.md#登录启动与权限)。
+PanTools [启动时必须取得管理员权限](../02-app/01-design.md#登录启动与权限)。托盘驻留期间可反复清理，无需重启或再次确认授权。启动程序或打开浮窗都不会自动清理。
 
 | 项目 | 默认 | 作用 |
 | --- | --- | --- |
-| 进程工作集 | 开 | 普通权限按可访问进程整理，管理员模式请求系统统一缩减工作集 |
+| 进程工作集 | 开 | 请求系统统一缩减进程工作集 |
 | 系统文件缓存 | 开 | 缩减文件系统缓存的工作集，保留缓存限额策略 |
 | 已修改页面列表 | 关 | 将已修改的内存页写回磁盘，可能导致明显卡顿 |
 | 全部备用列表 | 关 | 清空所有优先级的备用页，重新访问时可能需要读盘 |
@@ -37,6 +35,8 @@
 
 用 REA 静态检查 Mem Reduct 3.5.2 x64，手动清理入口为 `0x1400235E0`，`ReductMask2` 默认值为 `0xE7`。该版本在 `0x140023220` 枚举卷并写回文件缓存，在 `0x14001A400` 读取清理前后内存用量。以上地址对应映像基址 `0x140000000`。
 
-[系统清理](../../src/memory_cleaner/native.rs)按上述顺序执行。工作集和页面列表对应 `NtSetSystemInformation` 信息类 80 的命令 2、3、4、5，注册表和页面合并分别使用信息类 155、130。文件缓存改用 [SetSystemFileCacheSize](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setsystemfilecachesize)，卷写回使用 [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)，范围限定为本机固定卷。[普通权限路径](../../src/memory_cleaner/session.rs)逐进程调用 [EmptyWorkingSet](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset)。运行时无需安装 Mem Reduct。
+[系统清理](../../src/memory_cleaner/native.rs)按上述顺序执行。工作集和页面列表对应 `NtSetSystemInformation` 信息类 80 的命令 2、3、4、5，注册表和页面合并分别使用信息类 155、130。文件缓存改用 [SetSystemFileCacheSize](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setsystemfilecachesize)，卷写回使用 [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)，范围限定为本机固定卷。运行时无需安装 Mem Reduct。
+
+打开浮窗时会再次检查权限。如果权限检查失败，工具会跳过系统级操作，仅允许[在当前登录会话内](../../src/memory_cleaner/session.rs)对可访问的进程调用 [EmptyWorkingSet](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset)。
 
 在项目根目录运行 `cargo test memory_cleaner`。测试用模拟操作检查系统级执行顺序和失败处理，真实工作集整理仅针对测试进程自身。

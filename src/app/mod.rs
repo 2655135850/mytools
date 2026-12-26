@@ -23,12 +23,12 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, HICON, MSG, PostMessageW,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, HICON, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, TranslateMessage, WM_APP,
     WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
     GetWindowThreadProcessId, WM_CLOSE, WM_DESTROY, WM_TIMECHANGE, WM_POWERBROADCAST,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
 };
 
 use crate::app::config::{
@@ -39,7 +39,6 @@ use crate::app::config::{
 use crate::app::hotkey::{
     HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
 };
-use crate::app::elevation::Target;
 use crate::app::module::{LaunchContext, ModuleRegistry, SettingValue};
 use crate::app::mouse_trigger::WM_APP_MOUSE_TRIGGER;
 use crate::app::startup::Launch;
@@ -77,7 +76,6 @@ pub enum AppAction {
     SetHotkeyCapture(bool),
     RestoreBackground,
     ShowTrayMenu,
-    RestartAsAdmin,
     Exit,
 }
 
@@ -115,18 +113,17 @@ pub fn post_action(action: AppAction) {
     }
 }
 
-/// 启动时检查单实例、建立托盘宿主并注册触发器，交互窗口在首次打开时创建。
+/// 仅管理员实例建立托盘宿主并注册触发器，交互窗口在首次打开时创建。
 pub fn run() {
     enable_per_monitor_dpi();
 
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
     let launch = Launch::from_arg(std::env::args_os().nth(1).as_deref());
-    let admin = elevation::is_admin();
     let _instance_guard = match begin_launch(
         SINGLE_INSTANCE_MUTEX,
         wakeup_msg,
         launch,
-        admin,
+        elevation::is_admin(),
         elevation::request,
     ) {
         Ok(Some(guard)) => guard,
@@ -160,17 +157,10 @@ pub fn run() {
     HOST_HWND.with(|slot| slot.set(host_hwnd));
 
     let taskbar_created_msg = register_window_msg("TaskbarCreated");
-    if admin {
-        // 仅接收普通权限副本的唤醒和资源管理器重建通知。两者均不读取消息参数。
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            ChangeWindowMessageFilterEx, MSGFLT_ALLOW,
-        };
-        for msg in [wakeup_msg, taskbar_created_msg] {
-            if msg != 0 {
-                unsafe {
-                    ChangeWindowMessageFilterEx(host_hwnd, msg, MSGFLT_ALLOW, ptr::null_mut())
-                };
-            }
+    // 仅接收普通权限副本的唤醒和资源管理器重建通知。两者均不读取消息参数。
+    for msg in [wakeup_msg, taskbar_created_msg] {
+        if msg != 0 {
+            unsafe { ChangeWindowMessageFilterEx(host_hwnd, msg, MSGFLT_ALLOW, ptr::null_mut()) };
         }
     }
     let tray = TrayIcon::new(host_hwnd, icon);
@@ -199,9 +189,6 @@ pub fn run() {
         *slot.borrow_mut() = Some(runtime);
     });
     configure_todo();
-    if launch == Launch::Elevated(Target::MemoryCleaner) {
-        post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
-    }
 
     // 工具窗口按需创建，后台工作由事件和按需启用的计时器唤醒。
     // SAFETY: 标准线程消息泵。
@@ -351,9 +338,9 @@ fn begin_launch(
     wakeup_msg: u32,
     launch: Launch,
     admin: bool,
-    request: impl FnOnce(Target) -> Result<bool, String>,
+    request: impl FnOnce() -> Result<(), String>,
 ) -> Result<Option<MutexGuard>, String> {
-    let handoff = matches!(launch, Launch::Elevated(_));
+    let handoff = launch == Launch::Elevated;
     if handoff && !admin {
         return Err("未获得管理员权限，无法以管理员身份启动。".into());
     }
@@ -366,22 +353,15 @@ fn begin_launch(
     let Some(guard) = acquire_single_instance(name, notify, handoff) else {
         return Ok(None);
     };
-    if launch == Launch::Manual && !admin {
-        match request(Target::Tray) {
-            Ok(true) => return Ok(None),
-            Ok(false) => {} // 取消授权或当前账户没有管理员令牌，继续普通启动。
-            Err(err) => show_info_message(
-                ptr::null_mut(),
-                "PanTools",
-                &format!("{err}。将以普通权限继续运行。"),
-            ),
-        }
+    if !admin {
+        request()?;
+        return Ok(None);
     }
     Ok(Some(guard))
 }
 
 /// 确保单实例运行，只有手动重复启动时才通知已有实例按配置唤醒主窗口。
-fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Option<MutexGuard> {
+fn acquire_single_instance(name: &str, wakeup_msg: u32, handoff: bool) -> Option<MutexGuard> {
     use std::time::{Duration, Instant};
     let mutex_name = to_wide(name);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -410,8 +390,8 @@ fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Opt
             return Some(MutexGuard(handle));
         }
         unsafe { CloseHandle(handle) };
-        // 旧实例在清理托盘和热键后释放最后一个句柄。等待时不能自己持有该对象。
-        if restarting {
+        // 授权后的子进程需等父进程释放最后一个句柄。等待时不能自己持有该对象。
+        if handoff {
             if Instant::now() >= deadline {
                 show_info_message(
                     ptr::null_mut(),
@@ -462,62 +442,49 @@ fn wake_existing(message: u32) {
 }
 
 #[test]
-fn manual_launch_requests_elevation_only_for_a_new_instance() {
+fn manual_and_login_launch_never_create_an_ordinary_host() {
     let name = format!("Local\\PanTools-test-launch-{}", std::process::id());
-    let unexpected = |_| panic!("已有实例、登录启动或已获授权时不应重复请求");
-    let ordinary = begin_launch(&name, 0, Launch::Manual, false, |target| {
-        assert_eq!(target, Target::Tray);
-        // 授权期间再次双击或登录时启动，均不能抢占托盘或再次弹出授权。
-        for mode in [Launch::Manual, Launch::Login] {
-            assert!(
-                begin_launch(&name, 0, mode, false, unexpected)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        Ok(false)
-    })
-    .unwrap()
-    .expect("取消授权仍保留普通实例");
-    assert!(
-        begin_launch(&name, 0, Launch::Manual, false, unexpected)
+    let unexpected = || panic!("已有实例或已获授权时不应重复请求");
+    for mode in [Launch::Manual, Launch::Login] {
+        let parent = begin_launch(&name, 0, mode, false, || {
+            // 授权期间再次双击或登录时启动，均不能抢占托盘或再次弹出授权。
+            for duplicate in [Launch::Manual, Launch::Login] {
+                assert!(
+                    begin_launch(&name, 0, duplicate, false, unexpected)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            Ok(()) // 获批和取消都应结束普通进程
+        });
+        assert!(parent.unwrap().is_none());
+        let failed = begin_launch(&name, 0, mode, false, || Err("无法提权".into()));
+        assert!(matches!(failed, Err(message) if message == "无法提权"));
+        let _host = begin_launch(&name, 0, mode, true, unexpected)
             .unwrap()
-            .is_none()
-    );
-    drop(ordinary);
-
-    for (mode, admin) in [(Launch::Manual, true), (Launch::Login, false)] {
+            .expect("管理员实例可以启动");
         assert!(
-            begin_launch(&name, 0, mode, admin, unexpected)
+            begin_launch(&name, 0, mode, false, unexpected)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
     }
 }
 
 #[test]
-fn approved_launch_releases_parent_and_checks_child_privileges() {
+fn handoff_requires_actual_admin_rights_and_never_prompts_again() {
     let name = format!("Local\\PanTools-test-elevated-{}", std::process::id());
-    let parent = begin_launch(&name, 0, Launch::Manual, false, |target| {
-        assert_eq!(target, Target::Tray);
-        Ok(true)
-    })
-    .unwrap();
-    assert!(parent.is_none());
-    let unexpected = |_| panic!("接手时不能递归申请管理员权限");
-    for target in [Target::Tray, Target::MemoryCleaner] {
-        let launch = Launch::Elevated(target);
-        assert!(begin_launch(&name, 0, launch, false, unexpected).is_err());
-        assert!(
-            begin_launch(&name, 0, launch, true, unexpected)
-                .unwrap()
-                .is_some()
-        );
-    }
+    let unexpected = || panic!("接手时不能递归申请管理员权限");
+    assert!(begin_launch(&name, 0, Launch::Elevated, false, unexpected).is_err());
+    assert!(
+        begin_launch(&name, 0, Launch::Elevated, true, unexpected)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
-fn restart_waits_for_the_original_instance_to_release_its_guard() {
+fn handoff_waits_for_the_parent_to_release_its_guard() {
     let name = format!("Local\\PanTools-test-restart-{}", std::process::id());
     let old = acquire_single_instance(&name, 0, false).unwrap();
     assert!(acquire_single_instance(&name, 0, false).is_none());
@@ -853,18 +820,6 @@ fn execute_action(action: AppAction) {
                     TrayCommand::OpenQuickLaunch => post_action(AppAction::ShowQuickLaunch),
                     TrayCommand::Todo => post_action(AppAction::LaunchTool("todo".into(), None)),
                     TrayCommand::Exit => post_action(AppAction::Exit),
-                }
-            }
-        }
-        AppAction::RestartAsAdmin => {
-            // ShellExecuteEx 可能进入嵌套消息循环，此处不持有任何运行态借用。
-            match elevation::request(Target::MemoryCleaner) {
-                Ok(true) => post_action(AppAction::Exit),
-                result => {
-                    if let Err(err) = result {
-                        show_info_message(ptr::null_mut(), "以管理员身份重启", &err);
-                    }
-                    post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
                 }
             }
         }

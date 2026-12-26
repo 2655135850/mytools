@@ -1,6 +1,6 @@
 //! 外部点击收起未保存的草稿。图片只留在本次编辑中，主动选择 AI 整理才发送。
 use super::{
-    chrome,
+    chrome, due,
     intake::{self, Input},
     store::{self, Repeat, Status, Task},
     window,
@@ -19,7 +19,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::DataExchange::GetClipboardSequenceNumber,
     UI::{
-        Controls::{EM_LIMITTEXT, EM_SETSEL, WM_MOUSELEAVE},
+        Controls::{
+            DTN_DATETIMECHANGE, EM_LIMITTEXT, EM_SETSEL, NM_KILLFOCUS, NM_SETFOCUS, NMHDR,
+            WM_MOUSELEAVE,
+        },
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -185,15 +188,15 @@ impl Editor {
         self.notice = None;
     }
 
-    fn read(&self) -> Task {
-        let [title, source, due, notes] = self.edits.map(get_window_text);
-        Task {
-            title,
-            source,
-            due,
-            notes: notes.replace("\r\n", "\n"),
+    fn read(&self) -> Result<Task, String> {
+        let [title, source, picker, notes] = self.edits;
+        Ok(Task {
+            title: get_window_text(title),
+            source: get_window_text(source),
+            due: due::read(picker)?,
+            notes: get_window_text(notes).replace("\r\n", "\n"),
             ..self.task.clone()
-        }
+        })
     }
 
     fn choices(&self, b: Button) -> (&'static [SelectOption], usize) {
@@ -261,7 +264,7 @@ impl Editor {
             text(label, r, f.body_bold, TEXT_PRIMARY, DT_LEFT);
         }
         text(
-            "例如 明天 15:00",
+            "勾选启用 · 24 小时制",
             rc(352, 75, 506, 103),
             f.caption,
             TEXT_SECONDARY,
@@ -419,34 +422,33 @@ fn import_text(task: &mut Task, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-// 程序回填会同步发送 EN_CHANGE。只在释放窗口借用后更新真正改变的控件。
-fn fill(task: Task) {
-    let Some(edits) = panel(|p| p.edits) else {
-        return;
+// 程序回填会同步发送变更通知。只在释放窗口借用后更新真正改变的控件。
+fn fill(task: Task) -> Result<(), String> {
+    let Some([title, source, picker, notes_edit]) = panel(|p| p.edits) else {
+        return Ok(());
     };
+    due::fill(picker, &task.due)?;
     let notes = task.notes.replace("\r\n", "\n").replace('\n', "\r\n");
-    for (edit, value) in edits
-        .into_iter()
-        .zip([&task.title, &task.source, &task.due, &notes])
-    {
+    for (edit, value) in [
+        (title, &task.title),
+        (source, &task.source),
+        (notes_edit, &notes),
+    ] {
         if get_window_text(edit) != *value {
             set_window_text(edit, value);
         }
     }
     update(|p| p.task = task);
+    Ok(())
 }
 
 fn save() -> Result<(), String> {
-    let Some(mut task) = panel(Editor::read) else {
+    let Some(mut task) = panel(Editor::read).transpose()? else {
         return Ok(());
     };
     task.title = task.title.trim().into();
     if task.title.is_empty() {
         return Err("请输入待办标题".into());
-    }
-    task.due = store::normalize_due(&task.due)?;
-    if task.repeat != Repeat::None && task.due.is_empty() {
-        return Err("重复待办需要填写到期提醒".into());
     }
     super::save(task)?;
     close();
@@ -483,7 +485,7 @@ fn wait_for<T: 'static>(
 
 fn import(mut input: Input) -> Result<(), String> {
     intake::validate(&input)?;
-    let Some((mut task, mut images, notes)) = panel(|p| (p.read(), p.images.clone(), p.edits[3]))
+    let Some((task, mut images, notes)) = panel(|p| (p.read(), p.images.clone(), p.edits[3]))
     else {
         return Ok(());
     };
@@ -495,8 +497,9 @@ fn import(mut input: Input) -> Result<(), String> {
         input.validate_images()?;
     }
     if !input.text.is_empty() {
+        let mut task = task?;
         import_text(&mut task, &input.text)?;
-        fill(task);
+        fill(task)?;
     }
     update(|p| {
         p.notice = None;
@@ -567,7 +570,7 @@ fn poll(hwnd: HWND) -> Result<(), String> {
     match result? {
         Reply::Import(input) => import(input),
         Reply::Draft(mut draft) => {
-            let Some(old) = panel(Editor::read) else {
+            let Some(old) = panel(Editor::read).transpose()? else {
                 return Ok(());
             };
             draft.id = old.id;
@@ -580,7 +583,7 @@ fn poll(hwnd: HWND) -> Result<(), String> {
             if draft.due.is_empty() {
                 draft.due = old.due;
             }
-            fill(draft);
+            fill(draft)?;
             // 成功后释放像素，避免下一次纯文字整理又发送旧截图。
             update(|p| p.images.clear());
             arrange();
@@ -673,6 +676,10 @@ pub(super) fn handle_key(msg: &MSG) -> bool {
     if msg.hwnd != hwnd && field.is_none() {
         return false;
     }
+    // 日历弹出时让系统处理方向键、回车和 Esc，避免连同草稿一起关闭。
+    if field == Some(2) && due::calendar_open(edits[2]) {
+        return false;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     match msg.wParam as u16 {
         VK_ESCAPE => close(),
@@ -686,7 +693,7 @@ pub(super) fn handle_key(msg: &MSG) -> bool {
             let next = (field.unwrap_or(3) + if back { 3 } else { 1 }) % 4;
             unsafe { SetFocus(edits[next]) };
         }
-        VK_A if ctrl && field.is_some() => unsafe {
+        VK_A if ctrl && matches!(field, Some(0 | 1 | 3)) => unsafe {
             SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
         },
         VK_V if ctrl => {
@@ -746,7 +753,8 @@ fn dismiss(hwnd: HWND) {
         return;
     }
     let Some((current, keep)) = panel(|p| {
-        let keep = p.pending.is_some() || !p.images.is_empty() || p.read() != p.original;
+        let keep =
+            p.pending.is_some() || !p.images.is_empty() || p.read().as_ref() != Ok(&p.original);
         (p.hwnd, keep)
     }) else {
         return;
@@ -791,11 +799,11 @@ fn arrange() {
     };
     let s = |v| scale(v, dpi);
     for (i, (edit, r)) in edits.into_iter().zip(fields).enumerate() {
-        let pad = s(10);
-        let height = if i == 3 {
-            r.bottom - r.top - s(16)
-        } else {
-            s(22)
+        let pad = if i == 2 { s(6) } else { s(10) };
+        let height = match i {
+            2 => s(26),
+            3 => r.bottom - r.top - s(16),
+            _ => s(22),
         };
         let y = r.top + (r.bottom - r.top - height) / 2;
         unsafe {
@@ -887,10 +895,20 @@ fn create(task: Task) -> Result<(HWND, HWND), String> {
         let placeholders = [
             "要做什么？",
             "姓名、团队或消息来源",
-            "例如 明天 15:00",
+            "",
             "粘贴原文，或为截图补充说明",
         ];
         for (i, edit) in edits.iter_mut().enumerate() {
+            if i == 2 {
+                match due::create(hwnd) {
+                    Ok(picker) => *edit = picker,
+                    Err(err) => {
+                        DestroyWindow(hwnd);
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
             let style = if i == 3 {
                 WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
             } else {
@@ -936,7 +954,10 @@ fn create(task: Task) -> Result<(HWND, HWND), String> {
             hover: None,
             pressed: None,
         }));
-        fill(task);
+        if let Err(err) = fill(task) {
+            close();
+            return Err(err);
+        }
         arrange();
         Ok((hwnd, edits[0]))
     }
@@ -1022,6 +1043,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 SetBkColor(wp as HDC, BG_SURFACE);
                 return GetStockObject(WHITE_BRUSH) as isize;
             }
+            WM_NOTIFY if lp != 0 => {
+                let header = &*(lp as *const NMHDR);
+                if panel(|p| p.edits[2]) == Some(header.hwndFrom) {
+                    match header.code {
+                        DTN_DATETIMECHANGE => update(Editor::changed),
+                        NM_SETFOCUS | NM_KILLFOCUS => {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             WM_COMMAND => match (wp >> 16) as u32 {
                 EN_CHANGE => update(Editor::changed),
                 EN_SETFOCUS | EN_KILLFOCUS => {
@@ -1091,6 +1124,47 @@ mod tests {
         let old = task.clone();
         assert!(import_text(&mut task, &"A".repeat(store::NOTES_LIMIT)).is_err());
         assert_eq!(task, old);
+    }
+
+    #[test]
+    fn fixed_reminder_is_optional_and_manual_changes_protect_the_draft() {
+        let (hwnd, _) = create(Task::default()).unwrap();
+        let picker = panel(|p| p.edits[2]).unwrap();
+        assert_eq!(due::read(picker).unwrap(), "");
+        assert!(!due::calendar_open(picker));
+        let preview = get_window_text(picker);
+        assert!(store::parse_time(&preview).is_ok());
+        assert!(due::fill(picker, "明天3点").is_err());
+        assert_eq!(due::read(picker).unwrap(), "");
+
+        let (tx, rx) = mpsc::channel();
+        wait_for(rx, Reply::Draft, "测试").unwrap();
+        tx.send(Ok(Task {
+            title: "确认时间".into(),
+            due: "2028-02-29 03:05".into(),
+            ..Task::default()
+        }))
+        .unwrap();
+        poll(hwnd).unwrap();
+        assert_eq!(get_window_text(picker), "2028-02-29 03:05");
+        assert_eq!(due::read(picker).unwrap(), "2028-02-29 03:05");
+
+        let (tx, rx) = mpsc::channel();
+        wait_for(rx, Reply::Draft, "测试").unwrap();
+        // 在真实日期控件上切换复选框，验证原生变更通知也能阻止迟到的 AI 回填。
+        let toggle = || unsafe {
+            SendMessageW(picker, WM_KEYDOWN, VK_SPACE as usize, 1);
+            SendMessageW(picker, WM_CHAR, VK_SPACE as usize, 1);
+            SendMessageW(picker, WM_KEYUP, VK_SPACE as usize, 1);
+        };
+        toggle();
+        assert_eq!(due::read(picker).unwrap(), "");
+        tx.send(Ok(Task::default())).unwrap();
+        assert!(poll(hwnd).is_err());
+        assert_eq!(panel(Editor::read).unwrap().unwrap().title, "确认时间");
+        toggle();
+        assert_eq!(due::read(picker).unwrap(), "2028-02-29 03:05");
+        close();
     }
 
     #[test]
@@ -1182,7 +1256,7 @@ mod tests {
             reminded: true,
         };
         let (hwnd, title) = create(task.clone()).unwrap();
-        assert_eq!(panel(Editor::read).unwrap(), task);
+        assert_eq!(panel(Editor::read).unwrap().unwrap(), task);
         let send = || {
             let (tx, rx) = mpsc::channel();
             wait_for(rx, Reply::Draft, "模拟处理").unwrap();
@@ -1200,7 +1274,7 @@ mod tests {
         send();
         poll(hwnd).unwrap();
         task.title = "整理后的标题".into();
-        assert_eq!(panel(Editor::read).unwrap(), task);
+        assert_eq!(panel(Editor::read).unwrap().unwrap(), task);
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         close();
         assert!(!active());

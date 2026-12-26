@@ -1,5 +1,5 @@
 //! 区分手动启动、登录启动和授权后的接手。仅保存开关变更时管理登录启动项。
-use super::elevation::Target;
+use super::elevation::HANDOFF_ARG;
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -34,17 +34,14 @@ thread_local! {
 pub(super) enum Launch {
     Manual,
     Login,
-    Elevated(Target),
+    Elevated,
 }
 
 impl Launch {
     pub(super) fn from_arg(arg: Option<&OsStr>) -> Self {
         match arg {
             Some(v) if v == LOGIN_ARG => Self::Login,
-            Some(v) if v == Target::Tray.argument() => Self::Elevated(Target::Tray),
-            Some(v) if v == Target::MemoryCleaner.argument() => {
-                Self::Elevated(Target::MemoryCleaner)
-            }
+            Some(v) if v == HANDOFF_ARG => Self::Elevated,
             _ => Self::Manual,
         }
     }
@@ -212,18 +209,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_login_and_elevated_entries_have_distinct_targets() {
+    fn manual_login_and_elevated_entries_are_distinct() {
         assert_eq!(Launch::from_arg(None), Launch::Manual);
         assert_eq!(
             Launch::from_arg(Some(OsStr::new("--autostart"))),
             Launch::Login
         );
-        for target in [Target::Tray, Target::MemoryCleaner] {
-            assert_eq!(
-                Launch::from_arg(Some(OsStr::new(target.argument()))),
-                Launch::Elevated(target)
-            );
-        }
+        assert_eq!(
+            Launch::from_arg(Some(OsStr::new("--start-elevated"))),
+            Launch::Elevated
+        );
         assert_eq!(
             Launch::from_arg(Some(OsStr::new("--autostart extra"))),
             Launch::Manual

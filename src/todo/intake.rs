@@ -1,5 +1,5 @@
 //! 选区和剪贴板相互独立。只有用户点「AI 整理」时才通过所选服务商生成一条草稿。
-use super::store::{NOTES_LIMIT, SOURCE_LIMIT, TITLE_LIMIT, Task, normalize_due};
+use super::store::{NOTES_LIMIT, SOURCE_LIMIT, TITLE_LIMIT, Task, parse_time};
 use crate::{
     ai::Client,
     app::clipboard::{self as clip, Content},
@@ -129,10 +129,7 @@ fn spawn<T: Send + 'static>(
 pub(super) fn organize(input: Input, now: String) -> Pending<Task> {
     validate(&input)?;
     let client = Client::configured()?;
-    let now = normalize_due(&now)?;
-    if now.is_empty() {
-        return Err("无法读取本地时间".into());
-    }
+    parse_time(&now).map_err(|_| "无法读取本地时间")?;
     spawn(move || {
         let original = (!input.text.is_empty()).then(|| input.text.clone());
         let instruction = format!(
@@ -190,9 +187,9 @@ fn parse(response: &str, original: Option<String>) -> Result<Task, String> {
     {
         return Err(INVALID.into());
     }
-    let due = normalize_due(draft.due.trim()).map_err(|_| INVALID)?;
-    if due != draft.due.trim() {
-        return Err(INVALID.into());
+    let due = draft.due.trim();
+    if !due.is_empty() {
+        parse_time(due).map_err(|_| INVALID)?;
     }
     let notes = match original {
         None => notes.to_owned(),
@@ -217,7 +214,7 @@ fn parse(response: &str, original: Option<String>) -> Result<Task, String> {
         title: title.to_owned(),
         source: source.to_owned(),
         notes,
-        due,
+        due: due.to_owned(),
         ..Task::default()
     })
 }

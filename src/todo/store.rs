@@ -86,7 +86,7 @@ impl Task {
         }
         if self.due.is_empty() {
             if self.repeat != Repeat::None {
-                return Err("请为重复待办填写到期时间".into());
+                return Err("请为重复待办勾选到期提醒".into());
             }
         } else {
             parse_stamp(&self.due)?;
@@ -111,7 +111,7 @@ fn local_time() -> SYSTEMTIME {
     t
 }
 
-fn stamp(t: &SYSTEMTIME) -> String {
+pub(super) fn stamp(t: &SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
@@ -151,7 +151,7 @@ fn delay_at(due: &str, t: &SYSTEMTIME) -> u32 {
     target.saturating_sub(u32::from(t.wMinute) + 1) * 60_000 + remaining_ms(t)
 }
 
-const INVALID_TIME: &str = "请填写有效的日期或时间，如 2026-12-31 09:00、明天 14:30 或 16:00";
+const INVALID_TIME: &str = "到期时间无效，请重新选择日期和时间";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Date {
@@ -215,14 +215,20 @@ impl Date {
         self
     }
 
-    fn stamp(self, time: &str) -> Result<String, String> {
+    fn at(self, (hour, minute): (u16, u16)) -> Result<SYSTEMTIME, String> {
         if self.year > 9999 {
             return Err("到期时间超出支持的日期范围".into());
         }
-        Ok(format!(
-            "{:04}-{:02}-{:02} {time}",
-            self.year, self.month, self.day
-        ))
+        Ok(SYSTEMTIME {
+            wYear: self.year as u16,
+            wMonth: self.month as u16,
+            wDay: self.day as u16,
+            wHour: hour,
+            wMinute: minute,
+            wDayOfWeek: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        })
     }
 }
 
@@ -233,44 +239,27 @@ fn number(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
-fn valid_time(text: &str) -> bool {
-    text.len() == 5
-        && text.is_ascii()
-        && &text[2..3] == ":"
-        && number(&text[..2]).is_some_and(|n| n < 24)
-        && number(&text[3..]).is_some_and(|n| n < 60)
-}
-
-fn parse_stamp(text: &str) -> Result<(Date, &str), String> {
+fn parse_stamp(text: &str) -> Result<(Date, (u16, u16)), String> {
     let (day, time) = text.split_once(' ').ok_or(INVALID_TIME)?;
-    let date = Date::parse(day)
-        .filter(|_| valid_time(time))
-        .ok_or(INVALID_TIME)?;
-    Ok((date, time))
-}
-
-pub(super) fn normalize_due(text: &str) -> Result<String, String> {
-    normalize_at(text, &now())
-}
-
-fn normalize_at(text: &str, current: &str) -> Result<String, String> {
-    let mut parts = text.split_whitespace();
-    let Some(first) = parts.next() else {
-        return Ok(String::new());
-    };
-    let (today, _) = parse_stamp(current)?;
-    let day = match first {
-        "今天" => today,
-        "明天" => today.plus_days(1),
-        "后天" => today.plus_days(2),
-        _ if valid_time(first) && parts.next().is_none() => return today.stamp(first),
-        _ => Date::parse(first).ok_or(INVALID_TIME)?,
-    };
-    let time = parts.next().unwrap_or("09:00");
-    if parts.next().is_some() || !valid_time(time) {
+    let date = Date::parse(day).ok_or(INVALID_TIME)?;
+    if time.len() != 5 || !time.is_ascii() || &time[2..3] != ":" {
         return Err(INVALID_TIME.into());
     }
-    day.stamp(time)
+    let hour = number(&time[..2]).filter(|&n| n < 24).ok_or(INVALID_TIME)?;
+    let minute = number(&time[3..]).filter(|&n| n < 60).ok_or(INVALID_TIME)?;
+    Ok((date, (hour as u16, minute as u16)))
+}
+
+pub(super) fn parse_time(text: &str) -> Result<SYSTEMTIME, String> {
+    let (date, time) = parse_stamp(text)?;
+    date.at(time)
+}
+
+// 未勾选时只预览下一整点，避免刚启用提醒就已过期。
+pub(super) fn next_hour(current: &str) -> Result<SYSTEMTIME, String> {
+    let (date, (hour, _)) = parse_stamp(current)?;
+    date.plus_days(u32::from(hour == 23))
+        .at(((hour + 1) % 24, 0))
 }
 
 fn next_due(due: &str, repeat: Repeat, current: &str) -> Result<String, String> {
@@ -307,7 +296,7 @@ fn next_due(due: &str, repeat: Repeat, current: &str) -> Result<String, String> 
         }
         Repeat::None => return Err("待办未设置重复周期".into()),
     };
-    next.stamp(time)
+    Ok(stamp(&next.at(time)?))
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,7 +409,6 @@ impl Store {
     }
 
     fn save_at(&mut self, mut task: Task, current: &str) -> Result<u64, String> {
-        task.due = normalize_at(&task.due, current)?;
         task.check()?;
         task.title = task.title.trim().to_owned();
         task.reminded = false;
@@ -558,34 +546,34 @@ mod tests {
     #[test]
     fn local_minutes_and_strict_calendar() {
         assert!(parse_stamp(&now()).is_ok());
-        assert_eq!(normalize_due("  \t ").unwrap(), "");
-        for (text, expected) in [
-            ("2024-02-29", "2024-02-29 09:00"),
-            ("2000-02-29 23:59", "2000-02-29 23:59"),
-            ("今天 00:01", "2026-12-31 00:01"),
-            ("明天 08:00", "2027-01-01 08:00"),
-            ("后天", "2027-01-02 09:00"),
-            ("08:15", "2026-12-31 08:15"),
-        ] {
-            assert_eq!(normalize_at(text, NOW).unwrap(), expected);
+        for text in ["2024-02-29 00:01", "2000-02-29 23:59", NOW] {
+            assert_eq!(stamp(&parse_time(text).unwrap()), text);
         }
         for text in [
-            "0000-01-01",
-            "2100-02-29",
-            "2026-02-29",
-            "2026-12-32",
-            "2026-13-01",
-            "2026-01-00",
-            "2026-1-01",
-            "+123-01-01",
-            "明天 9:00",
-            "今天 24:00",
-            "05:60",
-            "11:30 12:00",
-            "明天 15:00 多余",
-            "今天 九点",
+            "0000-01-01 09:00",
+            "2100-02-29 09:00",
+            "2026-02-29 09:00",
+            "2026-12-32 09:00",
+            "2026-13-01 09:00",
+            "2026-01-00 09:00",
+            "2026-1-01 09:00",
+            "+123-01-01 09:00",
+            "2026-12-31 9:00",
+            "2026-12-31 24:00",
+            "2026-12-31 05:60",
+            "2026-12-31",
+            "明天3点",
+            "明天 15:00",
+            "15:00",
         ] {
-            assert!(normalize_at(text, NOW).is_err(), "{text}");
+            assert!(parse_time(text).is_err(), "{text}");
+        }
+        for (current, expected) in [
+            (NOW, "2026-12-31 12:00"),
+            ("2024-02-28 23:59", "2024-02-29 00:00"),
+            ("2026-12-31 23:00", "2027-01-01 00:00"),
+        ] {
+            assert_eq!(stamp(&next_hour(current).unwrap()), expected);
         }
     }
 

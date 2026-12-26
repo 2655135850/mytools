@@ -51,7 +51,7 @@ impl Action {
             Self::WorkingSets => (
                 "working_sets",
                 "进程工作集",
-                "普通权限仅整理本次登录中可访问的进程",
+                "释放进程工作集中暂时不用的物理内存",
             ),
             Self::FileCache => (
                 "file_cache",

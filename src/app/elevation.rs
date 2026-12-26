@@ -1,4 +1,4 @@
-//! 手动启动和内存清理共用 Windows 授权流程。只启动当前 EXE 和固定参数。
+//! 手动和登录启动共用 Windows 授权流程。只启动当前 EXE 和固定参数。
 use std::{
     mem,
     os::windows::{
@@ -26,20 +26,7 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::w;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Target {
-    Tray,
-    MemoryCleaner,
-}
-
-impl Target {
-    pub(super) fn argument(self) -> &'static str {
-        match self {
-            Self::Tray => "--start-elevated",
-            Self::MemoryCleaner => "--restart-elevated",
-        }
-    }
-}
+pub(super) const HANDOFF_ARG: &str = "--start-elevated";
 
 pub(crate) fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
@@ -72,31 +59,23 @@ fn has_split_token() -> Result<bool, String> {
     Ok(kind == TokenElevationTypeLimited)
 }
 
-fn launch_result(started: bool, code: u32) -> Result<bool, String> {
-    if started {
-        Ok(true)
-    } else if code == ERROR_CANCELLED {
-        Ok(false)
+fn launch_result(started: bool, code: u32) -> Result<(), String> {
+    if started || code == ERROR_CANCELLED {
+        Ok(())
     } else {
         Err(format!("无法以管理员身份启动（错误码 {code}）"))
     }
 }
 
-/// 只有系统确认已启动新进程，调用者才释放单实例互斥体。
-pub(super) fn request(target: Target) -> Result<bool, String> {
-    if is_admin() {
-        return Ok(false);
-    }
+/// 普通权限的调用者始终退出。授权成功和用户取消时均无需再弹提示。
+pub(super) fn request() -> Result<(), String> {
     // 避免标准用户切换到其他管理员账户后混用配置与 DPAPI 凭据。
     if !has_split_token()? {
-        if target == Target::Tray {
-            return Ok(false);
-        }
-        return Err("当前账户没有可用的管理员令牌。请使用属于本机管理员组的账户登录。".into());
+        return Err("当前账户无法获得管理员权限。请使用本机管理员账户登录后再启动 PanTools。".into());
     }
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
     let file: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params = super::ui::to_wide(target.argument());
+    let params = super::ui::to_wide(HANDOFF_ARG);
     unsafe {
         let hr = CoInitializeEx(
             ptr::null(),
@@ -132,10 +111,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancellation_or_failure_preserves_original_tray() {
-        assert_eq!(launch_result(false, ERROR_CANCELLED), Ok(false));
+    fn only_launch_errors_need_a_message() {
+        assert_eq!(launch_result(false, ERROR_CANCELLED), Ok(()));
         assert!(launch_result(false, 5).is_err());
-        assert_eq!(launch_result(true, 0), Ok(true));
+        assert_eq!(launch_result(true, 0), Ok(()));
     }
 
     #[test]

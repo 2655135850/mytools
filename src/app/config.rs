@@ -294,7 +294,7 @@ pub(super) fn app_setting_specs(
             description: if state == Registration::Other {
                 "已有其他路径的启动项，开启后改用当前程序"
             } else {
-                "当前用户登录后自动在托盘运行"
+                "登录后需确认管理员授权才能启动"
             },
             kind: SettingKind::Toggle,
             default: SettingValue::Bool(false),

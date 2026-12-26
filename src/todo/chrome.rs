@@ -10,8 +10,8 @@ use windows_sys::Win32::{
 pub(super) const HEIGHT: i32 = 48;
 pub(super) const GREEN: u32 = rgb(5, 129, 93);
 
-// 按目标尺寸生成圆角勾选图标，边缘用 4×4 采样得到预乘透明度。
-fn icon(size: i32) -> HICON {
+/// 按目标尺寸生成圆角勾选图标，调用方负责用 DestroyIcon 释放。
+pub(crate) fn icon(size: i32) -> HICON {
     let mut pixels = Vec::with_capacity((size * size) as usize);
     let unit = 8.0 / size as f32;
     for y in 0..size {
