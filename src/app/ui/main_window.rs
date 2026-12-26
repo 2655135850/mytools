@@ -14,7 +14,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
     ES_AUTOHSCROLL, GetClientRect, HICON, IDC_ARROW, LoadCursorW, MoveWindow, RegisterClassExW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    PostMessageW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_SIZE,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
@@ -769,21 +770,12 @@ pub fn show_and_focus() {
             if !visible {
                 position_on_cursor_monitor(hwnd, win_w, win_h, 0.20);
             }
+            super::popup::watch(hwnd);
             ShowWindow(hwnd, SW_RESTORE);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(search_edit);
             InvalidateRect(hwnd, ptr::null(), 0);
-        }
-    }
-}
-
-pub fn hide() {
-    let hwnd = MAIN_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
-    if let Some(hwnd) = hwnd {
-        // SAFETY: 隐藏主设置窗，程序继续常驻后台托盘。
-        unsafe {
-            ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -800,6 +792,7 @@ pub fn hwnd() -> HWND {
 pub fn destroy() {
     let state = MAIN_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(state) = state {
+        super::popup::unwatch(state.hwnd);
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
     }
 }
@@ -900,7 +893,7 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 VK_ESCAPE => {
-                    hide();
+                    destroy();
                     0
                 }
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1047,9 +1040,17 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_ACTIVATE if wparam as u16 as u32 == WA_INACTIVE => {
+            super::popup::deactivated(hwnd, lparam);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            0
+        }
         WM_CLOSE => {
-            // 关闭窗口只隐藏回后台托盘，不退出程序。
-            hide();
+            // 托盘由独立宿主维护，关闭设置窗可直接回收控件和字体。
+            destroy();
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

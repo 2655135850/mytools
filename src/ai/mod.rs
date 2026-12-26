@@ -149,15 +149,20 @@ impl Request {
         }
     }
 
-    fn execute(&self, config: &ToolConfig, target: &str) -> Result<String, String> {
+    fn prepare(&self, config: &ToolConfig, target: &str) -> Result<Prepared, String> {
         let client = Client::new(config)?;
-        match self {
+        let body = match self {
             Self::Extract(img) => client.recognize(img),
             Self::TranslateImage(img) => client.translate(img, target),
             Self::TranslateText(text) => {
-                client.complete(&language::prompt(target), Value::String(text.clone()))
+                client.encode(&language::prompt(target), Value::String(text.clone()))
             }
-        }
+        }?;
+        Ok(Prepared {
+            client,
+            body,
+            image: self.image().is_some(),
+        })
     }
 
     fn title(&self) -> &'static str {
@@ -202,6 +207,20 @@ struct Client {
     path: &'static str,
     model: String,
     key: String,
+}
+
+struct Prepared {
+    client: Client,
+    body: Vec<u8>,
+    image: bool,
+}
+
+impl Prepared {
+    fn send(self) -> Result<String, String> {
+        let client = self.client;
+        let response = http::post(client.host, client.path, &client.key, self.body, self.image)?;
+        parse_response(&response)
+    }
 }
 
 impl Client {
@@ -249,17 +268,12 @@ impl Client {
         }
     }
 
-    fn complete(&self, instruction: &str, content: Value) -> Result<String, String> {
-        let image = content.is_array();
-        let payload = self.payload(instruction, content);
-        let bytes = serde_json::to_vec(&payload).map_err(|_| "无法生成请求")?;
-        drop(payload);
-        let response = http::post(self.host, self.path, &self.key, &bytes, image)?;
-        parse_response(&response)
+    fn encode(&self, instruction: &str, content: Value) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&self.payload(instruction, content)).map_err(|_| "无法生成请求".into())
     }
 
-    fn image(&self, instruction: &str, image: &Image) -> Result<String, String> {
-        self.complete(
+    fn image(&self, instruction: &str, image: &Image) -> Result<Vec<u8>, String> {
+        self.encode(
             instruction,
             image_content(image, self.host == "api.openai.com")?,
         )
@@ -270,21 +284,26 @@ fn image_content(image: &Image, responses: bool) -> Result<Value, String> {
     if image.pixels.len() > 96 * 1024 * 1024 {
         return Err("图片过大，请缩小选区后再试".into());
     }
-    let png = image.png_bytes()?;
-    let data = secret::base64(&png)?;
-    let url = format!("data:image/png;base64,{data}");
+    let url = secret::base64(&image.png_bytes()?, "data:image/png;base64,")?;
     let text = "请处理这张图片中的文字。";
-    Ok(if responses {
+    let mut content = if responses {
         json!([
             {"type":"input_text","text":text},
-            {"type":"input_image","image_url":url}
+            {"type":"input_image","image_url":null}
         ])
     } else {
         json!([
             {"type":"text","text":text},
-            {"type":"image_url","image_url":{"url":url}}
+            {"type":"image_url","image_url":{"url":null}}
         ])
-    })
+    };
+    // 将大字符串直接移入 JSON，避免 json! 序列化时再复制一份。
+    if responses {
+        content[1]["image_url"] = Value::String(url);
+    } else {
+        content[1]["image_url"]["url"] = Value::String(url);
+    }
+    Ok(content)
 }
 
 fn parse_response(bytes: &[u8]) -> Result<String, String> {
@@ -324,8 +343,8 @@ fn parse_response(bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-impl ImageRecognizer for Client {
-    fn recognize(&self, image: &Image) -> Result<String, String> {
+impl ImageRecognizer<Vec<u8>> for Client {
+    fn recognize(&self, image: &Image) -> Result<Vec<u8>, String> {
         self.image(
             "准确提取图片中所有可见原文，不翻译，不补写。没有文字则返回空字符串。",
             image,
@@ -333,8 +352,8 @@ impl ImageRecognizer for Client {
     }
 }
 
-impl ImageTranslator for Client {
-    fn translate(&self, image: &Image, target_language: &str) -> Result<String, String> {
+impl ImageTranslator<Vec<u8>> for Client {
+    fn translate(&self, image: &Image, target_language: &str) -> Result<Vec<u8>, String> {
         self.image(&language::prompt(target_language), image)
     }
 }
@@ -472,6 +491,32 @@ mod tests {
                 true
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn prepared_request_does_not_hold_the_original_image() {
+        use std::sync::Arc;
+
+        let mut config = defaults();
+        let key = secret::seal("dummy-test-token").unwrap();
+        config.settings.insert("deepseek_key".into(), key.into());
+        let input = Arc::new(Request::TranslateImage(Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        }));
+        let original = Arc::downgrade(&input);
+        let prepared = input.prepare(&config, "fr").unwrap();
+        drop(input);
+        assert!(original.upgrade().is_none());
+        assert!(prepared.image);
+        let json: Value = serde_json::from_slice(&prepared.body).unwrap();
+        let url = &json["messages"][1]["content"][1]["image_url"]["url"];
+        assert!(
+            url.as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBOR")
         );
     }
 

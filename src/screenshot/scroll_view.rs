@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON}
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
-use super::detect::{intersect_rect, rect_height, rect_width, virtual_screen_rect};
+use super::detect::{contains_point, intersect_rect, rect_height, rect_width, virtual_screen_rect};
 use super::output::{self, Image};
 use super::toolbar::{self, fit_image};
 use crate::app::theme::{DoubleBuffer, FontSet, draw_text, fill_rect, fill_round_rect, rgb, scale};
@@ -219,6 +219,14 @@ impl View {
             ShowWindow(self.frame, SW_SHOWNOACTIVATE);
             ShowWindow(self.bar, SW_SHOWNOACTIVATE);
         }
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        // 蓝框中间镂空，点击会落到原应用。按完整外框和含按钮的预览窗分别判断。
+        [self.frame, self.bar].into_iter().any(|hwnd| unsafe {
+            let mut rect = mem::zeroed();
+            GetWindowRect(hwnd, &mut rect) != 0 && contains_point(rect, x, y)
+        })
     }
 
     pub fn refresh_mode(&self) {

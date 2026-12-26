@@ -10,12 +10,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::detect::{contains_point, rect_height};
 use super::output::Image;
 use super::scroll_view::{COPY, DONE, MODE, View};
-use crate::app::ui::module_handle;
+use crate::app::ui::{module_handle, popup};
 
 pub const WM_SCROLL_DONE: u32 = WM_APP + 44;
 pub const WM_SCROLL_CANCEL: u32 = WM_APP + 45;
 const WM_USER_WHEEL: u32 = WM_APP + 46;
 pub const WM_SCROLL_COPY: u32 = WM_APP + 47;
+const WM_USER_CLICK: u32 = WM_APP + 48;
 const WHEEL_INTERVAL: Duration = Duration::from_millis(95);
 const SETTLE: Duration = Duration::from_millis(560);
 const MAX_BYTES: usize = 192 * 1024 * 1024;
@@ -157,25 +158,28 @@ struct Capture {
 }
 
 thread_local! {
-    static WHEEL_BAR: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static SCROLL_BAR: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
 }
 
-// 只旁听真实滚轮，不吞掉原应用的输入。程序投递的自动滚动消息不会再次经过低级钩子。
-unsafe extern "system" fn wheel_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+// 放行原始输入，已由全局快捷键消费的按键不再触发取消。窗口命中判断留给预览窗。
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if code >= 0 && wp == WM_MOUSEWHEEL as usize && lp != 0 {
-            let bar = WHEEL_BAR.get();
-            if !bar.is_null() {
-                let mouse = &*(lp as *const MSLLHOOKSTRUCT);
+        let result = CallNextHookEx(ptr::null_mut(), code, wp, lp);
+        let bar = SCROLL_BAR.get();
+        if code >= 0 && result == 0 && lp != 0 && !bar.is_null() {
+            let mouse = &*(lp as *const MSLLHOOKSTRUCT);
+            if wp == WM_MOUSEWHEEL as usize {
                 PostMessageW(
                     bar,
                     WM_USER_WHEEL,
                     mouse.mouseData as usize,
                     position(mouse.pt),
                 );
+            } else if popup::is_mouse_down(wp) {
+                PostMessageW(bar, WM_USER_CLICK, mouse.pt.x as usize, mouse.pt.y as isize);
             }
         }
-        CallNextHookEx(ptr::null_mut(), code, wp, lp)
+        result
     }
 }
 
@@ -190,12 +194,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(
+    fn prepare(
         owner: HWND,
         rect: RECT,
         first: Image,
         auto_interval: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<RefCell<Capture>>, String> {
         first.validate()?;
         if first.width != rect.right - rect.left
             || first.height != rect.bottom - rect.top
@@ -227,14 +231,27 @@ impl Session {
         }));
         unsafe {
             SetWindowLongPtrW(bar, GWLP_USERDATA, ptr::from_ref(capture.as_ref()) as isize);
+        }
+        Ok(capture)
+    }
+
+    pub fn start(
+        owner: HWND,
+        rect: RECT,
+        first: Image,
+        auto_interval: Duration,
+    ) -> Result<Self, String> {
+        let capture = Self::prepare(owner, rect, first, auto_interval)?;
+        let bar = capture.borrow().view.bar;
+        unsafe {
             if SetTimer(bar, 1, 45, None) == 0 {
                 return Err("无法启动长截图计时器".into());
             }
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), module_handle(), 0);
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module_handle(), 0);
             if hook.is_null() {
-                return Err("无法监听长截图滚轮".into());
+                return Err("无法监听长截图鼠标操作".into());
             }
-            WHEEL_BAR.set(bar);
+            SCROLL_BAR.set(bar);
             capture.borrow().view.show();
             Ok(Self { capture, hook })
         }
@@ -252,7 +269,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        WHEEL_BAR.set(ptr::null_mut());
+        SCROLL_BAR.set(ptr::null_mut());
         unsafe {
             UnhookWindowsHookEx(self.hook);
         }
@@ -429,7 +446,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 EndPaint(hwnd, &ps);
             }
-            WM_TIMER | WM_USER_WHEEL | WM_COMMAND | WM_CLOSE => {
+            WM_TIMER | WM_USER_WHEEL | WM_USER_CLICK | WM_COMMAND | WM_CLOSE => {
                 let Ok(mut c) = cell.try_borrow_mut() else {
                     return 0;
                 };
@@ -449,7 +466,8 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         let manual = !c.manual;
                         c.set_manual(manual);
                     }
-                    (WM_COMMAND, DONE | COPY) | (WM_CLOSE, _) => {
+                    (WM_USER_CLICK, _) if c.view.contains(wp as i32, lp as i32) => {}
+                    (WM_COMMAND, DONE | COPY) | (WM_CLOSE | WM_USER_CLICK, _) => {
                         c.closing = true;
                         KillTimer(hwnd, 1);
                         let action = match (msg, wp & 0xffff) {
@@ -492,6 +510,52 @@ mod tests {
             width: 60,
             height: 120,
             pixels,
+        }
+    }
+
+    #[test]
+    fn only_clicks_outside_frame_and_preview_cancel_scroll() {
+        // 创建隐藏窗口，不安装全局钩子、不启动滚动。空 owner 把取消消息发到本测试线程。
+        let rect = RECT {
+            left: 32,
+            top: 32,
+            right: 92,
+            bottom: 152,
+        };
+        let capture = Session::prepare(ptr::null_mut(), rect, frame(0), SETTLE).unwrap();
+        let bar = capture.borrow().view.bar;
+        let click = |x: i32, y: i32| unsafe {
+            SendMessageW(bar, WM_USER_CLICK, x as usize, y as isize);
+        };
+        click(50, 50);
+        click(rect.left - 1, rect.top);
+        unsafe {
+            let mut bounds = mem::zeroed();
+            let button = GetDlgItem(bar, MODE as i32);
+            for hwnd in [bar, button] {
+                assert_ne!(GetWindowRect(hwnd, &mut bounds), 0);
+                click(
+                    (bounds.left + bounds.right) / 2,
+                    (bounds.top + bounds.bottom) / 2,
+                );
+            }
+            assert!(!capture.borrow().closing);
+            click(-120, -50);
+            assert!(capture.borrow().closing);
+            let mut msg = mem::zeroed();
+            assert_ne!(
+                PeekMessageW(
+                    &mut msg,
+                    ptr::null_mut(),
+                    WM_SCROLL_CANCEL,
+                    WM_SCROLL_CANCEL,
+                    PM_REMOVE
+                ),
+                0
+            );
+            drop(capture);
+            assert_eq!(IsWindow(bar), 0);
+            assert_eq!(IsWindow(button), 0);
         }
     }
 

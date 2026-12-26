@@ -1,5 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+};
 use std::{mem, ptr, thread};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -14,10 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
     GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -55,6 +59,7 @@ struct Pending {
     point: POINT,
     actions: Vec<&'static Action>,
     result: Receiver<Context>,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct Row {
@@ -83,8 +88,8 @@ pub fn is_foreground() -> bool {
 }
 
 pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
-    if MENU.with_borrow(Option::is_some) || PENDING.with_borrow(Option::is_some) {
-        hide(WINDOW.get());
+    if !WINDOW.get().is_null() {
+        destroy();
         return Ok(());
     }
     let Some(source) = Source::foreground() else {
@@ -98,6 +103,8 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     let hwnd = window(point)?;
     let target = hwnd as isize;
     let (tx, result) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
     let read_text = actions.iter().any(|a| a.group == Group::Text);
     let read_clipboard = actions.iter().any(|a| a.reads_text());
     let read_image = actions.iter().any(|a| a.uses_image());
@@ -107,17 +114,24 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
         .iter()
         .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
     // 后台读取一次，菜单执行时复用同一快照，不跟随之后的剪贴板变化。
-    thread::Builder::new()
+    let worker = thread::Builder::new()
         .name("mouse-context".into())
         .spawn(move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let snapshot = clipboard::snapshot(read_clipboard, read_image, search_clipboard);
             let mut ctx = Context::default();
             let mut file = None;
-            if read_text {
+            if read_text && !stop.load(Ordering::Relaxed) {
                 ctx.selected = source.selected_text();
             }
-            if read_items {
+            if read_items && !stop.load(Ordering::Relaxed) {
                 ctx.items = source.read().unwrap_or_default();
+            }
+            // UI Automation 和剪贴板提供方均可能阻塞，取消后不再解码大图。
+            if stop.load(Ordering::Relaxed) {
+                return;
             }
             match snapshot {
                 Some(clipboard::Content::File(path)) => {
@@ -143,26 +157,30 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
                 }
                 None => {}
             }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             ctx.check_folders(search_folder, search_clipboard, file);
             if tx.send(ctx).is_ok() {
                 unsafe { PostMessageW(target as HWND, WM_READY, 0, 0) };
             }
-        })
-        .map_err(|_| "无法读取快捷操作上下文")?;
+        });
+    if worker.is_err() {
+        destroy();
+        return Err("无法读取快捷操作上下文".into());
+    }
     PENDING.replace(Some(Pending {
         source,
         point,
         actions,
         result,
+        cancelled,
     }));
-    popup::watch(hwnd);
+    popup::watch_pending(hwnd);
     Ok(())
 }
 
 fn window(point: POINT) -> Result<HWND, String> {
-    if !WINDOW.get().is_null() {
-        return Ok(WINDOW.get());
-    }
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -206,7 +224,7 @@ fn ready(hwnd: HWND) {
     };
     request.actions.retain(|a| (a.available)(&context));
     if request.actions.is_empty() || Source::foreground() != Some(request.source) {
-        hide(hwnd);
+        destroy();
         return;
     }
     let pt = request.point;
@@ -219,7 +237,7 @@ fn ready(hwnd: HWND) {
         let mut info: MONITORINFO = mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
-            hide(hwnd);
+            destroy();
             return;
         }
         let r = info.rcWork;
@@ -228,6 +246,7 @@ fn ready(hwnd: HWND) {
         let y = position(pt.y, h, gap, r.top, r.bottom);
         MENU.replace(Some(menu));
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        popup::watch(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         // 从鼠标钩子唤起时，系统可能仍将键盘焦点留给原窗口。
@@ -264,30 +283,43 @@ fn release_navigation(hwnd: HWND) {
     }
 }
 
-fn hide(hwnd: HWND) {
+fn detach() -> HWND {
+    let hwnd = WINDOW.replace(ptr::null_mut());
+    if hwnd.is_null() {
+        return hwnd;
+    }
     release_navigation(hwnd);
     popup::unwatch(hwnd);
-    PENDING.take();
+    if let Some(pending) = PENDING.take() {
+        pending.cancelled.store(true, Ordering::Relaxed);
+    }
     MENU.take();
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    hwnd
 }
 
 pub fn destroy() {
-    let hwnd = WINDOW.replace(ptr::null_mut());
+    let hwnd = detach();
     if !hwnd.is_null() {
-        hide(hwnd);
         unsafe { DestroyWindow(hwnd) };
     }
 }
 
 fn invoke(hwnd: HWND, index: usize) {
     let Some(mut menu) = MENU.take() else { return };
-    hide(hwnd);
-    if let Some(row) = menu.rows.get(index)
-        && let Err(err) = (row.action.run)(hwnd, &mut menu.context)
-    {
+    // 复制操作要用有效的剪贴板所有者。先解除监听，动作结束再销毁本次窗口。
+    detach();
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    let result = menu.rows.get(index).map(|row| {
+        if !row.action.uses_image() {
+            menu.context.image = None;
+        }
+        (row.action.run)(hwnd, &mut menu.context)
+    });
+    drop(menu);
+    if let Some(Err(err)) = result {
         show_info_message(hwnd, "鼠标快捷操作", &err);
     }
+    unsafe { DestroyWindow(hwnd) };
 }
 
 impl Menu {
@@ -615,9 +647,15 @@ impl Menu {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if WINDOW.get() != hwnd {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
     match msg {
         WM_READY => ready(hwnd),
-        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => hide(hwnd),
+        WM_SIZE if wp as u32 == SIZE_MINIMIZED => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => popup::deactivated(hwnd, lp),
         WM_ACTIVATE => {
             release_navigation(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -626,14 +664,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if is_foreground() {
                 release_navigation(hwnd);
             } else if Source::foreground() != BACKGROUND_SOURCE.get() {
-                hide(hwnd);
+                destroy();
                 return 0;
             }
             if msg == WM_HOTKEY && NAV_KEYS.contains(&(wp as u16)) {
                 unsafe { PostMessageW(hwnd, WM_KEYDOWN, wp, 0) };
             }
         }
-        WM_CLOSE | WM_RBUTTONDOWN => hide(hwnd),
+        WM_CLOSE | WM_RBUTTONDOWN => destroy(),
         WM_ERASEBKGND => return 1,
         WM_PAINT => unsafe {
             let mut ps: PAINTSTRUCT = mem::zeroed();
@@ -655,7 +693,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             .is_some_and(|menu| pt_in_rect(menu.escape_rect(), x, y))
                     }))
             {
-                hide(hwnd);
+                destroy();
                 return 0;
             }
             let run = MENU.with_borrow_mut(|slot| {
@@ -695,6 +733,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_cancels_pending_context_and_destroys_the_hidden_window() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+
+        let point = POINT { x: 0, y: 0 };
+        let hwnd = window(point).unwrap();
+        let (tx, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        PENDING.replace(Some(Pending {
+            source: Source::Desktop,
+            point,
+            actions: Vec::new(),
+            result,
+            cancelled: Arc::clone(&cancelled),
+        }));
+        unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(tx.send(Context::default()).is_err());
+        assert!(WINDOW.get().is_null());
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+    }
 
     #[test]
     fn image_menu_separates_local_and_ai_actions_and_shows_source_for_mixed_selection() {

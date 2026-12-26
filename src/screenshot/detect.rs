@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,7 @@ pub struct RectDetector {
     monitors: Vec<(RECT, u32)>,
     windows: Vec<TopWindow>,
     owner: HWND,
+    worker: Option<Arc<SyncSender<Probe>>>,
     last_icon: Option<(RECT, RECT)>,
 }
 
@@ -89,6 +91,7 @@ impl RectDetector {
             monitors,
             windows,
             owner: ptr::null_mut(),
+            worker: None,
             last_icon: None,
         }
     }
@@ -176,13 +179,15 @@ impl RectDetector {
                     Err(TryRecvError::Empty) => {}
                 }
             }
-            if top
+            let needs_probe = top
                 .last_probe
                 .is_none_or(|p| x.abs_diff(p.x) >= 6 || y.abs_diff(p.y) >= 6)
                 && top.pending.is_none()
-                && !self.owner.is_null()
-                && let Some(worker) = uia_worker()
-            {
+                && !self.owner.is_null();
+            if needs_probe && self.worker.is_none() {
+                self.worker = uia_worker();
+            }
+            if needs_probe && let Some(worker) = &self.worker {
                 let (tx, rx) = mpsc::channel();
                 let job = Probe {
                     target: top.hwnd as isize,
@@ -484,34 +489,45 @@ struct Probe {
     reply: mpsc::Sender<Vec<RECT>>,
 }
 
-// UIA 可等待其他应用的无障碍提供方。整个进程只使用一个后台工作线程和一个待处理位置。
-fn uia_worker() -> Option<&'static SyncSender<Probe>> {
-    static WORKER: OnceLock<Option<SyncSender<Probe>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel::<Probe>(1);
-            std::thread::Builder::new()
-                .name("screenshot-uia".into())
-                .spawn(move || {
-                    let session = UiaSession::new();
-                    for job in receiver {
-                        let rects = session
-                            .as_ref()
-                            .map(|s| {
-                                s.collect_window_rects(job.target as HWND, job.clip, job.cursor)
-                            })
-                            .unwrap_or_default();
-                        if job.reply.send(rects).is_ok() {
-                            unsafe {
-                                PostMessageW(job.owner as HWND, WM_DETECTION_READY, 0, 0);
-                            }
-                        }
+// 截图结束即断开通道。若上一轮 UIA 还在等待其他应用，继续用 HWND 识框，不阻塞或叠加线程。
+fn uia_worker() -> Option<Arc<SyncSender<Probe>>> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Busy;
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let busy = Busy;
+    let (sender, receiver) = mpsc::sync_channel::<Probe>(1);
+    let sender = Arc::new(sender);
+    let active = Arc::downgrade(&sender);
+    std::thread::Builder::new()
+        .name("screenshot-uia".into())
+        .spawn(move || {
+            let _busy = busy;
+            let session = std::cell::OnceCell::new();
+            for job in receiver {
+                if active.strong_count() == 0 {
+                    break;
+                }
+                let rects = session
+                    .get_or_init(UiaSession::new)
+                    .as_ref()
+                    .map(|s| s.collect_window_rects(job.target as HWND, job.clip, job.cursor))
+                    .unwrap_or_default();
+                if job.reply.send(rects).is_ok() {
+                    unsafe {
+                        PostMessageW(job.owner as HWND, WM_DETECTION_READY, 0, 0);
                     }
-                })
-                .ok()?;
-            Some(sender)
+                }
+            }
         })
-        .as_ref()
+        .ok()?;
+    Some(sender)
 }
 
 /// 轻量 COM UI Automation 会话封装，用于识别浏览器/VS Code/Electron/WinUI 内部面板与控件矩形。
@@ -772,6 +788,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uia_worker_is_exclusive_and_stops_with_its_detector() {
+        let (mut detector, _) = icon_scene();
+        detector.worker = Some(uia_worker().unwrap());
+        assert!(uia_worker().is_none());
+        drop(detector);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while uia_worker().is_none() {
+            assert!(Instant::now() < deadline, "识框线程未退出");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn picks_smallest_valid_containing_rect() {
         let window_rc = RECT {
             left: 0,
@@ -891,6 +920,7 @@ mod tests {
             monitors: vec![(screen, 96)],
             windows: Vec::new(),
             owner: ptr::null_mut(),
+            worker: None,
             last_icon: None,
         };
         let mut pixels = vec![0u32; 320 * 180];

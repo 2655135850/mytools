@@ -3,6 +3,7 @@ pub mod config_window;
 pub mod main_window;
 pub mod popup;
 pub mod quick_launch;
+pub(crate) mod select;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;

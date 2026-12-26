@@ -6,7 +6,7 @@ use windows_sys::Win32::Security::Cryptography::*;
 const PREFIX: &str = "dpapi:";
 const INVALID: &str = "无法解密 API Key，请在当前 Windows 账户下重新填写";
 
-pub(super) fn base64(input: &[u8]) -> Result<String, String> {
+pub(super) fn base64(input: &[u8], prefix: &str) -> Result<String, String> {
     let mut len = 0;
     let size = u32::try_from(input.len()).map_err(|_| "数据过大")?;
     let flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
@@ -14,11 +14,13 @@ pub(super) fn base64(input: &[u8]) -> Result<String, String> {
         if CryptBinaryToStringA(input.as_ptr(), size, flags, ptr::null_mut(), &mut len) == 0 {
             return Err("无法计算编码长度".into());
         }
-        let mut buf = vec![0; len as usize];
-        if CryptBinaryToStringA(input.as_ptr(), size, flags, buf.as_mut_ptr(), &mut len) == 0 {
+        let mut buf = vec![0; prefix.len() + len as usize];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        let out = buf[prefix.len()..].as_mut_ptr();
+        if CryptBinaryToStringA(input.as_ptr(), size, flags, out, &mut len) == 0 {
             return Err("数据编码失败".into());
         }
-        buf.truncate(len as usize);
+        buf.truncate(prefix.len() + len as usize);
         String::from_utf8(buf).map_err(|_| "数据编码无效".into())
     }
 }
@@ -78,10 +80,7 @@ pub(super) fn seal(key: &str) -> Result<String, String> {
     if !valid(key) {
         return Err("请全选后粘贴完整 API Key，或清空以移除".into());
     }
-    Ok(format!(
-        "{PREFIX}{}",
-        base64(&protect(key.as_bytes(), true)?)?
-    ))
+    base64(&protect(key.as_bytes(), true)?, PREFIX)
 }
 
 pub(super) fn open(saved: &str) -> Result<String, String> {
@@ -118,7 +117,7 @@ mod tests {
 
     #[test]
     fn windows_base64_and_user_encryption_round_trip() {
-        assert_eq!(base64(b"abcd").unwrap(), "YWJjZA==");
+        assert_eq!(base64(b"abcd", "").unwrap(), "YWJjZA==");
         let dummy = "dummy-test-token";
         let stored = seal(dummy).unwrap();
         assert!(!stored.contains(dummy));

@@ -172,6 +172,9 @@ pub fn run() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if ui::select::filter(&msg) {
+                continue;
+            }
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
                 && (crate::ai::handle_key(msg.hwnd, msg.wParam as u16)
                     || crate::file_search::handle_key(msg.hwnd, msg.wParam as u16))
@@ -466,7 +469,7 @@ fn execute_action(action: AppAction) {
         }
         AppAction::ToggleQuickLaunch => {
             if quick_launch::is_visible() {
-                quick_launch::hide();
+                quick_launch::destroy();
             } else {
                 execute_action(AppAction::ShowQuickLaunch);
             }
@@ -585,6 +588,9 @@ fn execute_action(action: AppAction) {
 }
 
 fn refresh_main_window() {
+    if main_window::hwnd().is_null() {
+        return;
+    }
     let query = main_window::current_query();
     let cfg_opt = RUNTIME.with(|slot| slot.borrow().as_ref().map(|rt| rt.config.clone()));
     let data = cfg_opt.and_then(|cfg| {
@@ -667,7 +673,7 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
     }
     match result {
         Ok(None) => {
-            config_window::hide();
+            config_window::destroy();
         }
         Ok(Some(error)) => {
             config_window::set_status(Some((format!("已保存，但{error}"), true)));

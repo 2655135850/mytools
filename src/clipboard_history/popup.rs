@@ -353,6 +353,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
+                popup::deactivated(hwnd, lp);
+                0
+            }
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 0
             }
@@ -528,10 +532,11 @@ mod tests {
             history().entries = p.records.iter().cloned().collect();
             PANEL.replace(Some(p));
             proc(hwnd, WM_LBUTTONUP, 0, (20 << 16) | 330);
-            let count = history().entries.len();
-            history().entries.clear();
-            close();
-            assert_eq!(count, 2);
+            proc(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindow(hwnd), 0);
+            let entries = mem::take(&mut history().entries);
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().all(|entry| Arc::strong_count(entry) == 1));
         }
     }
 }

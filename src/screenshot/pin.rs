@@ -4,17 +4,26 @@ use std::{mem, ptr};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, ClientToScreen, DT_CENTER, DT_SINGLELINE, DT_VCENTER, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    ScreenToClient, SetBkMode, TRANSPARENT,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::w;
 
+use super::detect::{rect_height, rect_width};
 use super::output::{self, Image};
-use super::toolbar::{Action, Ink, InkView, fit_image};
-use crate::app::ui::{module_handle, show_info_message, to_wide, window_dpi};
+use super::toolbar::{Action, BAR_TEXT, Ink, InkView, fit_image};
+use crate::app::theme::{
+    ACCENT, DoubleBuffer, FontSet, draw_text, fill_rect, fill_round_rect, rgb, scale,
+};
+use crate::app::ui::{
+    get_window_text, module_handle, set_window_text, show_info_message, to_wide, window_dpi,
+};
 
 const CLASS: &str = "MyToolsPinnedScreenshot";
 const EDIT: usize = 1;
@@ -25,6 +34,8 @@ const CLOSE: usize = 5;
 const BOX: usize = 6;
 const DONE: usize = 7;
 const CONTROL_MASK: usize = 0x0008;
+const ZOOM_TIMER: usize = 1;
+const ZOOM_KEY: u32 = rgb(255, 0, 255);
 
 struct Pin {
     image: Image,
@@ -34,6 +45,7 @@ struct Pin {
     zoom: f64,
     fit_zoom: f64,
     wheel: i32,
+    zoom_hint: HWND,
 }
 
 impl Pin {
@@ -86,6 +98,138 @@ impl Pin {
         let mut image = self.image.clone();
         self.ink.apply(&mut image);
         Cow::Owned(image)
+    }
+
+    fn zoom_label(&self, preview: RECT) -> String {
+        // 按实际显示的长边计算，适应屏幕的长图也以原图像素为 100%。
+        let displayed = rect_width(preview).max(rect_height(preview));
+        let percent =
+            100.0 * f64::from(displayed) / f64::from(self.image.width.max(self.image.height));
+        if percent < 0.01 {
+            "<0.01%".into()
+        } else if percent < 1.0 {
+            format!("{percent:.2}%")
+        } else if percent < 10.0 {
+            format!("{percent:.1}%")
+        } else {
+            format!("{}%", percent.round() as u32)
+        }
+    }
+}
+
+fn zoom_hint_rect(cursor: POINT, area: RECT, dpi: u32) -> RECT {
+    let (width, height, gap) = (scale(68, dpi), scale(28, dpi), scale(16, dpi));
+    let left = (cursor.x - width / 2).clamp(area.left, (area.right - width).max(area.left));
+    let above = cursor.y - height - gap;
+    let top = if above >= area.top {
+        above
+    } else {
+        cursor.y + gap * 2
+    }
+    .clamp(area.top, (area.bottom - height).max(area.top));
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+// 独立的鼠标穿透窗口让极小的贴图也能显示完整比例，随所属贴图关闭而销毁。
+unsafe fn show_zoom_hint(owner: HWND, mut hint: HWND, cursor: POINT, label: &str) -> HWND {
+    unsafe {
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return hint;
+        }
+        let (mut dpi, mut y_dpi) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y_dpi) < 0 || dpi == 0 {
+            dpi = window_dpi(owner);
+        }
+        let r = zoom_hint_rect(cursor, info.rcWork, dpi);
+        if hint.is_null() {
+            let mut wc: WNDCLASSW = mem::zeroed();
+            wc.hInstance = module_handle();
+            wc.lpszClassName = w!("MyToolsPinZoom");
+            wc.lpfnWndProc = Some(zoom_hint_proc);
+            RegisterClassW(&wc);
+            hint = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                wc.lpszClassName,
+                ptr::null(),
+                WS_POPUP,
+                r.left,
+                r.top,
+                rect_width(r),
+                rect_height(r),
+                owner,
+                ptr::null_mut(),
+                wc.hInstance,
+                ptr::null(),
+            );
+            if hint.is_null() {
+                return hint;
+            }
+            if SetLayeredWindowAttributes(hint, ZOOM_KEY, 236, LWA_COLORKEY | LWA_ALPHA) == 0 {
+                DestroyWindow(hint);
+                return ptr::null_mut();
+            }
+        }
+        // 同一贴图的连续滚动复用提示，并从最后一格重新计时。
+        if SetTimer(owner, ZOOM_TIMER, 1000, None) == 0 {
+            DestroyWindow(hint);
+            return ptr::null_mut();
+        }
+        set_window_text(hint, label);
+        let visibility = if IsWindowVisible(owner) != 0 {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        SetWindowPos(
+            hint,
+            HWND_TOPMOST,
+            r.left,
+            r.top,
+            rect_width(r),
+            rect_height(r),
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility,
+        );
+        InvalidateRect(hint, ptr::null(), 0);
+        hint
+    }
+}
+
+unsafe extern "system" fn zoom_hint_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if msg != WM_PAINT {
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let mut ps: PAINTSTRUCT = mem::zeroed();
+        let target = BeginPaint(hwnd, &mut ps);
+        let mut r = mem::zeroed();
+        GetClientRect(hwnd, &mut r);
+        let dpi = window_dpi(hwnd);
+        let buffer = DoubleBuffer::new(target, r.right, r.bottom);
+        let dc = buffer.as_ref().map_or(target, |b| b.hdc);
+        SetBkMode(dc, TRANSPARENT as i32);
+        fill_rect(dc, r, ZOOM_KEY);
+        fill_round_rect(dc, r, scale(7, dpi), ACCENT, Some(rgb(86, 89, 93)));
+        draw_text(
+            dc,
+            &get_window_text(hwnd),
+            r,
+            FontSet::new(dpi).body_bold,
+            BAR_TEXT,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        if let Some(buffer) = buffer {
+            buffer.present(target);
+        }
+        EndPaint(hwnd, &ps);
+        0
     }
 }
 
@@ -146,6 +290,7 @@ pub fn show(
             zoom: fit_zoom,
             fit_zoom,
             wheel: 0,
+            zoom_hint: ptr::null_mut(),
             drag: None,
             image,
             save_dir,
@@ -253,17 +398,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if GetWindowRect(hwnd, &mut bounds) != 0
                     && super::detect::contains_point(bounds, cursor.x, cursor.y)
                     && let Some(r) = (*state).zoom_at(bounds, cursor, (w >> 16) as i16 as i32)
-                {
-                    SetWindowPos(
+                    && SetWindowPos(
                         hwnd,
                         ptr::null_mut(),
                         r.left,
                         r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
+                        rect_width(r),
+                        rect_height(r),
                         SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
+                    ) != 0
+                {
                     InvalidateRect(hwnd, ptr::null(), 0);
+                    let label = (*state).zoom_label((*state).ink_view(hwnd).rect);
+                    (*state).zoom_hint = show_zoom_hint(hwnd, (*state).zoom_hint, cursor, &label);
+                }
+            }
+            WM_TIMER if w == ZOOM_TIMER => {
+                KillTimer(hwnd, ZOOM_TIMER);
+                let hint = mem::take(&mut (*state).zoom_hint);
+                if !hint.is_null() {
+                    DestroyWindow(hint);
                 }
             }
             WM_LBUTTONDBLCLK if (*state).ink.tool.is_none() => {
@@ -398,13 +552,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 mod tests {
     use super::*;
 
-    #[test]
-    fn fractional_wheel_zoom_preserves_anchor_and_original_image() {
-        let mut pin = Pin {
+    fn test_pin(width: i32, height: i32) -> Pin {
+        Pin {
             image: Image {
-                width: 200,
-                height: 100,
-                pixels: vec![0; 200 * 100 * 4],
+                width,
+                height,
+                pixels: vec![0; (width * height * 4) as usize],
             },
             save_dir: None,
             ink: Ink::default(),
@@ -412,7 +565,13 @@ mod tests {
             zoom: 1.0,
             fit_zoom: 1.0,
             wheel: 0,
-        };
+            zoom_hint: ptr::null_mut(),
+        }
+    }
+
+    #[test]
+    fn fractional_wheel_zoom_preserves_anchor_and_original_image() {
+        let mut pin = test_pin(200, 100);
         let bounds = RECT {
             left: -640,
             top: 30,
@@ -422,6 +581,7 @@ mod tests {
         let anchor = POINT { x: -600, y: 50 };
         assert!(pin.zoom_at(bounds, anchor, 60).is_none());
         let larger = pin.zoom_at(bounds, anchor, 60).unwrap();
+        assert_eq!(pin.zoom_label(larger), "115%");
         assert_eq!(
             (larger.left, larger.top, larger.right, larger.bottom),
             (-646, 27, -416, 142)
@@ -430,6 +590,102 @@ mod tests {
             pin.zoom_at(larger, anchor, -120).unwrap(),
             bounds
         ));
+        assert_eq!(pin.zoom_label(bounds), "100%");
         assert_eq!((pin.rendered().width, pin.rendered().height), (200, 100));
+    }
+
+    #[test]
+    fn zoom_uses_displayed_pixels_even_for_fitted_and_tiny_pins() {
+        let preview = |width, height| RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let tall = test_pin(1, 100_000);
+        assert_eq!(tall.zoom_label(preview(1, 500)), "0.50%");
+        assert_eq!(tall.zoom_label(preview(1, 1280)), "1.3%");
+        assert_eq!(tall.zoom_label(preview(1, 8)), "<0.01%");
+        let mut tiny = test_pin(3, 2);
+        let larger = tiny
+            .zoom_at(preview(3, 2), POINT { x: 1, y: 1 }, 120)
+            .unwrap();
+        assert_eq!(tiny.zoom_label(larger), "100%");
+        assert_eq!(tiny.zoom_label(preview(24, 16)), "800%");
+    }
+
+    #[test]
+    fn zoom_hint_stays_visible_and_clear_of_the_cursor_at_monitor_edges() {
+        let area = RECT {
+            left: -1600,
+            top: -200,
+            right: 0,
+            bottom: 680,
+        };
+        for dpi in [96, 120, 144, 192] {
+            for x in [area.left, -700, area.right - 1] {
+                for y in [area.top, 200, area.bottom - 1] {
+                    let r = zoom_hint_rect(POINT { x, y }, area, dpi);
+                    assert!(area.left <= r.left && r.right <= area.right);
+                    assert!(area.top <= r.top && r.bottom <= area.bottom);
+                    assert!(r.bottom < y || y < r.top);
+                    assert_eq!(rect_width(r), scale(68, dpi));
+                    assert_eq!(rect_height(r), scale(28, dpi));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_hints_refresh_and_expire_independently() {
+        // 在隐藏贴图上直接回放滚轮和到时消息，不操作桌面或等待真实时间。
+        unsafe {
+            let owner = || {
+                let hwnd = CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    200,
+                    100,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    module_handle(),
+                    ptr::null(),
+                );
+                assert!(!hwnd.is_null());
+                hwnd
+            };
+            let zoom = |hwnd| {
+                window_proc(
+                    hwnd,
+                    WM_MOUSEWHEEL,
+                    (120 << 16) | CONTROL_MASK,
+                    (50 << 16) | 50,
+                );
+            };
+            let (a, b) = (owner(), owner());
+            let (mut first, mut second) = (test_pin(200, 100), test_pin(200, 100));
+            SetWindowLongPtrW(a, GWLP_USERDATA, (&raw mut first) as isize);
+            SetWindowLongPtrW(b, GWLP_USERDATA, (&raw mut second) as isize);
+            zoom(a);
+            let hint = first.zoom_hint;
+            assert_eq!(get_window_text(hint), "115%");
+            zoom(b);
+            zoom(a);
+            assert_eq!(first.zoom_hint, hint);
+            assert_eq!(get_window_text(hint), "132%");
+            assert_eq!(get_window_text(second.zoom_hint), "115%");
+            assert_eq!(IsWindowVisible(hint), 0);
+            assert!(matches!(first.rendered(), Cow::Borrowed(_)));
+            window_proc(a, WM_TIMER, ZOOM_TIMER, 0);
+            assert!(first.zoom_hint.is_null() && IsWindow(hint) == 0);
+            assert_ne!(IsWindow(second.zoom_hint), 0);
+            DestroyWindow(a);
+            DestroyWindow(b);
+            assert_eq!(IsWindow(second.zoom_hint), 0);
+        }
     }
 }

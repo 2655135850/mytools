@@ -77,10 +77,16 @@ impl Hit {
     }
 }
 
-fn read(path: &Path) -> std::io::Result<Arc<Folder>> {
+fn read(path: &Path, version: &AtomicU64) -> std::io::Result<Arc<Folder>> {
+    if version.load(Ordering::Relaxed) == 0 {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let mut items = Vec::new();
     let mut names = String::new();
     for file in fs::read_dir(path)?.flatten() {
+        if version.load(Ordering::Relaxed) == 0 {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let Ok(meta) = file.metadata() else { continue };
         let Ok(name) = file.file_name().into_string() else {
             continue;
@@ -123,12 +129,13 @@ fn key(path: &Path) -> String {
 // 仅目录枚举并行执行，最多预取 32 个目录，完成后立即释放读取线程。
 type Batch = (PathBuf, std::io::Result<Arc<Folder>>);
 struct Readers {
+    version: Arc<AtomicU64>,
     send: mpsc::Sender<PathBuf>,
     done: mpsc::Receiver<Batch>,
     pending: usize,
 }
 impl Readers {
-    fn new() -> Self {
+    fn new(version: &Arc<AtomicU64>) -> Self {
         let (send, inbox) = mpsc::channel::<PathBuf>();
         let inbox = Arc::new(Mutex::new(inbox));
         let (out, done) = mpsc::channel();
@@ -138,13 +145,15 @@ impl Readers {
         for _ in 0..count {
             let inbox = Arc::clone(&inbox);
             let out = out.clone();
+            let version = Arc::clone(version);
             let _ = thread::Builder::new()
                 .name("file-directory".into())
                 .spawn(move || {
                     loop {
                         let task = inbox.lock().unwrap().recv();
                         let Ok(path) = task else { break };
-                        let result = read(&path);
+                        // 即使取消也要应答，索引线程可能正在等待这批结果。
+                        let result = read(&path, &version);
                         if out.send((path, result)).is_err() {
                             break;
                         }
@@ -152,6 +161,7 @@ impl Readers {
                 });
         }
         Self {
+            version: Arc::clone(version),
             send,
             done,
             pending: 0,
@@ -162,7 +172,7 @@ impl Readers {
             && let Some(path) = stack.pop()
         {
             if let Err(e) = self.send.send(path) {
-                let result = read(&e.0);
+                let result = read(&e.0, &self.version);
                 return Some((e.0, result));
             }
             self.pending += 1;
@@ -201,12 +211,15 @@ impl Catalog {
         }
     }
 
-    fn rescan(&mut self, path: PathBuf) -> Option<Arc<Folder>> {
+    fn rescan(&mut self, path: PathBuf, version: &AtomicU64) -> Option<Arc<Folder>> {
         if !super::local_folder(&path) {
             self.remove(&path);
             return None;
         }
-        let result = read(&path);
+        let result = read(&path, version);
+        if version.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.insert(path, result, false)
     }
 
@@ -267,9 +280,18 @@ impl Catalog {
     }
 }
 
-fn matches(dir: &Arc<Folder>, path: &str, q: &Query, rows: &mut Vec<Hit>) {
+fn matches(
+    dir: &Arc<Folder>,
+    path: &str,
+    q: &Query,
+    rows: &mut Vec<Hit>,
+    stale: impl Fn() -> bool,
+) {
     let mut scratch = String::new();
     for (at, item) in dir.items.iter().enumerate() {
+        if at % 1024 == 0 && stale() {
+            break;
+        }
         if q.matches(path, dir.folded(item), item.folder, item.bits, &mut scratch) {
             rows.push(Hit {
                 parent: Arc::clone(dir),
@@ -290,6 +312,20 @@ fn compare(a: &Hit, b: &Hit, (column, desc): (Column, bool)) -> std::cmp::Orderi
     .then_with(|| a.folded().cmp(b.folded()))
     .then_with(|| a.parent().as_os_str().cmp(b.parent().as_os_str()));
     if desc { by.reverse() } else { by }
+}
+
+// 按中位数原地分区，避免复制整份结果，并允许关闭或改词后中断大范围排序。
+fn sort(rows: &mut [Hit], by: (Column, bool), stale: &impl Fn() -> bool) -> bool {
+    if stale() {
+        return false;
+    }
+    let cmp = |a: &Hit, b: &Hit| compare(a, b, by);
+    if rows.len() <= 65_536 {
+        rows.sort_unstable_by(cmp);
+        return true;
+    }
+    let (left, _, right) = rows.select_nth_unstable_by(rows.len() / 2, cmp);
+    sort(left, by, stale) && sort(right, by, stale)
 }
 
 // 只对变更目录的新结果排序，再与原有的有序行合并。避免临时文件变化触发全盘重排。
@@ -326,12 +362,12 @@ pub(super) struct View {
 #[derive(Default)]
 struct Control {
     input: Option<Input>,
-    stop: bool,
     reset: bool,
 }
 struct Shared {
     wake: OwnedHandle,
-    version: AtomicU64,
+    // 0 表示已关闭。读取线程只持有这个取消信号，不延长结果集的生命周期。
+    version: Arc<AtomicU64>,
     control: Mutex<Control>,
     view: Mutex<View>,
 }
@@ -341,7 +377,7 @@ impl Engine {
     pub fn new(hwnd: HWND, roots: Vec<PathBuf>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             wake: watch::event(false).map_err(|_| "无法创建查询事件")?,
-            version: AtomicU64::new(1),
+            version: Arc::new(AtomicU64::new(1)),
             control: Mutex::default(),
             view: Mutex::default(),
         });
@@ -367,8 +403,7 @@ impl Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.0.control.lock().unwrap().stop = true;
-        self.0.version.fetch_add(1, Ordering::Relaxed);
+        self.0.version.store(0, Ordering::Relaxed);
         watch::wake(&self.0.wake);
     }
 }
@@ -386,20 +421,26 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
     let mut last_update = Instant::now();
     let current = || shared.version.load(Ordering::Relaxed);
     loop {
-        if current() != version {
+        let next = current();
+        if next == 0 {
+            return;
+        }
+        if next != version {
             let mut c = shared.control.lock().unwrap();
-            if c.stop {
-                return;
-            }
-            version = current();
+            version = next;
             rebuild |= mem::take(&mut c.reset);
             query = c.input.as_ref().map(Input::parse);
             order = c.input.as_ref().and_then(|v| v.order);
             replace = true;
         }
+        let stale = || current() != version;
         if rebuild {
             readers = None;
-            watches = roots.iter().filter_map(|r| Watch::new(r).ok()).collect();
+            watches = roots
+                .iter()
+                .take_while(|_| current() != 0)
+                .filter_map(|r| Watch::new(r).ok())
+                .collect();
             catalog = Catalog {
                 stack: roots.to_vec(),
                 ..Default::default()
@@ -427,16 +468,19 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
             && last_update.elapsed() >= Duration::from_millis(450)
         {
             for path in mem::take(&mut changed) {
-                if current() != version {
+                if current() == 0 {
+                    return;
+                }
+                if stale() {
                     changed.insert(path);
                     continue;
                 }
                 if catalog.folders.contains_key(&key(&path)) {
-                    let folder = catalog.rescan(path);
+                    let folder = catalog.rescan(path, &shared.version);
                     if !replace && let Some(q) = &query {
                         delta = true;
                         if let Some(dir) = folder {
-                            matches(&dir, &key(&dir.path), q, &mut rows);
+                            matches(&dir, &key(&dir.path), q, &mut rows, stale);
                         }
                     }
                 }
@@ -445,18 +489,18 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
         }
         if replace && let Some(q) = &query {
             for (id, dir) in &catalog.folders {
-                if current() != version {
+                if stale() {
                     break;
                 }
-                matches(dir, id, q, &mut rows);
+                matches(dir, id, q, &mut rows, stale);
             }
         }
         let deadline = Instant::now() + Duration::from_millis(110);
-        if readers.is_none() && !catalog.stack.is_empty() {
-            readers = Some(Readers::new());
+        if readers.is_none() && !catalog.stack.is_empty() && !stale() {
+            readers = Some(Readers::new(&shared.version));
         }
         let was_building = readers.is_some();
-        while current() == version
+        while !stale()
             && Instant::now() < deadline
             && let Some(pool) = &mut readers
         {
@@ -467,10 +511,10 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
             if let Some(dir) = catalog.insert(path, result, true)
                 && let Some(q) = &query
             {
-                matches(&dir, &key(&dir.path), q, &mut rows);
+                matches(&dir, &key(&dir.path), q, &mut rows, stale);
             }
         }
-        if current() != version {
+        if stale() {
             continue;
         }
         let building = readers.is_some();
@@ -478,10 +522,13 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
             replace = true;
             continue;
         }
-        if !building && let Some(by) = order {
-            rows.sort_unstable_by(|a, b| compare(a, b, by));
+        if !building
+            && let Some(by) = order
+            && !sort(&mut rows, by, &stale)
+        {
+            continue;
         }
-        if delta && current() == version {
+        if delta && !stale() {
             let old = {
                 let mut view = shared.view.lock().unwrap();
                 // 合并在锁外完成，窗口在此期间继续显示上一页快照。
@@ -491,7 +538,7 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
             rows = merge(old, rows, order);
             replace = true;
         }
-        if current() != version {
+        if stale() {
             continue;
         }
         {
@@ -509,7 +556,7 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
         }
         drop(rows);
         replace = false;
-        if dest != 0 && query.is_some() {
+        if dest != 0 && query.is_some() && !stale() {
             unsafe {
                 PostMessageW(dest as HWND, READY, 0, 0);
             }
@@ -528,12 +575,54 @@ fn run(shared: &Shared, dest: isize, roots: &[PathBuf]) {
 mod tests {
     use super::*;
 
+    impl Engine {
+        pub(in crate::file_search) fn release_check(&self) -> impl FnOnce() + use<> {
+            let engine = Arc::downgrade(&self.0);
+            let readers = Arc::downgrade(&self.0.version);
+            let folder = self
+                .view()
+                .rows
+                .first()
+                .map(|row| Arc::downgrade(&row.parent));
+            move || {
+                wait_until(|| {
+                    engine.strong_count() == 0
+                        && readers.strong_count() == 0
+                        && folder.as_ref().is_none_or(|v| v.strong_count() == 0)
+                })
+            }
+        }
+    }
+
     fn wait_until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while !ready() {
             assert!(Instant::now() < deadline, "索引或通知超时");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn large_sort_orders_all_rows_and_checks_for_cancellation_between_runs() {
+        let root = std::env::current_dir().unwrap().join("src/file_search");
+        let dir = read(&root, &AtomicU64::new(1)).unwrap();
+        let mut rows = (0..65_537)
+            .map(|i| Hit {
+                parent: Arc::clone(&dir),
+                at: i % dir.items.len(),
+            })
+            .collect::<Vec<_>>();
+        let order = (Column::Name, true);
+        let calls = std::cell::Cell::new(0);
+        assert!(!sort(&mut rows, order, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 3
+        }));
+        assert!(sort(&mut rows, order, &|| false));
+        assert!(
+            rows.windows(2)
+                .all(|p| compare(&p[0], &p[1], order).is_le())
+        );
     }
 
     #[test]
@@ -619,8 +708,8 @@ mod tests {
             let v = engine.view();
             v.rows.len() == 3 && v.rows[0].name() == "two.md"
         });
-        let weak = Arc::downgrade(&engine.0);
+        let released = engine.release_check();
         drop(engine);
-        wait_until(|| weak.upgrade().is_none());
+        released();
     }
 }

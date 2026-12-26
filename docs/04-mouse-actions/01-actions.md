@@ -44,7 +44,7 @@
 - [selection.rs](../../src/mouse_actions/selection.rs) 通过 Shell COM 接口读取桌面和资源管理器选中项。在其他应用中读取标准 EDIT 选区或 UI Automation TextPattern，跳过密码控件。读取上限为 32768 个 UTF-16 代码单元，不模拟复制。
 - [clipboard.rs](../../src/app/clipboard.rs) 在触发快捷操作时按需读取文本、图片或资源管理器中单个复制项的路径，遵守剪贴板排除标记。释放剪贴板后在工作线程[解码图片](../../src/screenshot/input.rs)。[target.rs](../../src/mouse_actions/target.rs) 识别路径或网页地址，菜单沿用触发时的快照。识别过程不改写剪贴板，不请求网页。[剪贴板历史](../06-clipboard-history/01-history.md)由独立模块管理。
 - [actions.rs](../../src/mouse_actions/actions.rs) 的 `ACTIONS` 数组按显示顺序注册操作。添加操作时声明唯一键、名称、说明、分组、图标、适用条件和执行函数。设置列表与菜单复用同一份声明，新增操作按组排放即可。所有函数在进程内直接调用。
-- [popup.rs](../../src/mouse_actions/popup.rs) 按需创建独立菜单窗口，查询期间切换前台或关闭菜单会丢弃无效结果。若 Windows 仍将焦点留在原视图，菜单临时注册四个导航键，取得焦点或关闭时释放。外部点击检测与快捷启动共用 [ui/popup.rs](../../src/app/ui/popup.rs)。
+- [popup.rs](../../src/mouse_actions/popup.rs) 按需创建独立菜单窗口。查询期间切换前台或关闭菜单会丢弃无效结果，取消后跳过尚未开始的图片解码。菜单关闭时销毁窗口、释放快照，执行操作时只将所需内容交给对应工具。若 Windows 仍将焦点留在原视图，菜单临时注册四个导航键，取得焦点或关闭时释放。外部点击检测与快捷启动共用 [ui/popup.rs](../../src/app/ui/popup.rs)。
 
 ## 验证要点
 

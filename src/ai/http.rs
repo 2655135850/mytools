@@ -74,7 +74,7 @@ pub(super) fn post(
     host: &str,
     path: &str,
     key: &str,
-    body: &[u8],
+    body: Vec<u8>,
     image: bool,
 ) -> Result<Vec<u8>, String> {
     request(
@@ -87,14 +87,14 @@ pub(super) fn post(
 }
 
 pub(super) fn get_models(host: &str, path: &str, key: &str) -> Result<Vec<u8>, String> {
-    request(host, path, key, &[], Purpose::Models)
+    request(host, path, key, Vec::new(), Purpose::Models)
 }
 
 fn request(
     host: &str,
     path: &str,
     key: &str,
-    body: &[u8],
+    body: Vec<u8>,
     purpose: Purpose,
 ) -> Result<Vec<u8>, String> {
     let listing = matches!(purpose, Purpose::Models);
@@ -160,6 +160,8 @@ fn request(
             ) != 0,
         )?;
         check(WinHttpReceiveResponse(req.0, ptr::null_mut()) != 0)?;
+        // WinHTTP 的可选发送缓冲区须保留至收到响应头。
+        drop(body);
         let mut code = 0u32;
         let mut len = 4;
         check(

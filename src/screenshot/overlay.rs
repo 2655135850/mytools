@@ -22,7 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+    GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW,
@@ -645,9 +645,11 @@ pub fn start_capture(
 pub fn close_capture() {
     let hwnd = ACTIVE_OVERLAY_HWND.with(|h| *h.borrow());
     if !hwnd.is_null() {
-        // SAFETY: 释放可能残留的鼠标捕获并销毁覆盖层窗口，触发 WM_DESTROY 释放所有资源。
+        // 长截图外部点击可能已由同线程的其他窗口开始拖动，只释放覆盖层自己的捕获。
         unsafe {
-            ReleaseCapture();
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
             DestroyWindow(hwnd);
         }
     }

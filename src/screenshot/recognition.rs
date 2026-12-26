@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use windows_sys::core::{GUID, w};
 
-/// Windows 离线识别与显式触发的 AI 提取共用选区接口。
-pub trait ImageRecognizer {
-    fn recognize(&self, image: &Image) -> Result<String, String>;
+/// 本机 OCR 直接返回文字，AI 返回独立请求体，避免等待网络期间一直借用原图。
+pub trait ImageRecognizer<T = String> {
+    fn recognize(&self, image: &Image) -> Result<T, String>;
 }
 
 /// 自动识别原文语言，目标使用 BCP 47 语言标签或 auto 智能互译。
-pub trait ImageTranslator {
-    fn translate(&self, image: &Image, target_language: &str) -> Result<String, String>;
+pub trait ImageTranslator<T = String> {
+    fn translate(&self, image: &Image, target_language: &str) -> Result<T, String>;
 }
 
 static RECOGNIZING: AtomicBool = AtomicBool::new(false);

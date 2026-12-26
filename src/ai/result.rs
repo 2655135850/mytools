@@ -1,4 +1,4 @@
-//! 每次请求独占一个通道。窗口和工作线程共享原始输入，关闭后旧响应无法覆盖下一次结果。
+//! 每次请求独占一个通道。工作线程只在编码时持有原始输入，关闭后旧响应无法覆盖下一次结果。
 use std::{
     cell::RefCell,
     mem, ptr,
@@ -52,6 +52,7 @@ thread_local! {
 
 pub(super) fn close() {
     if let Some(panel) = PANEL.take() {
+        popup::unwatch(panel.hwnd);
         unsafe {
             DestroyWindow(panel.hwnd);
         }
@@ -98,12 +99,7 @@ impl Panel {
         if active != Some(&self.config) {
             return Err("AI 设置已更改，请重新发起翻译".into());
         }
-        self.receiver = start(
-            self.hwnd,
-            Arc::clone(&self.request),
-            self.config.clone(),
-            target,
-        )?;
+        self.receiver = start(self.hwnd, &self.request, self.config.clone(), target)?;
         self.target = target;
         self.result = None;
         self.copied = false;
@@ -341,16 +337,27 @@ fn line_breaks(s: &str) -> String {
 
 fn start(
     hwnd: HWND,
-    request: Arc<Request>,
+    request: &Arc<Request>,
     config: ToolConfig,
     target: SelectOption,
 ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
     let (send, receiver) = mpsc::channel();
     let dest = hwnd as isize;
+    let source = Arc::downgrade(request);
     thread::Builder::new()
         .name("ai-request".into())
         .spawn(move || {
-            if send.send(request.execute(&config, target.value)).is_ok() {
+            let Some(input) = source.upgrade() else {
+                return;
+            };
+            let prepared = input.prepare(&config, target.value);
+            drop(input);
+            // 面板已关闭时丢弃尚未提交的任务。网络等待期间不保留原图。
+            if source.strong_count() == 0 {
+                return;
+            }
+            let result = prepared.and_then(super::Prepared::send);
+            if send.send(result).is_ok() {
                 unsafe { PostMessageW(dest as HWND, READY, 0, 0) };
             }
         })
@@ -454,7 +461,7 @@ pub(super) fn show(title: &str, request: Request, config: ToolConfig) -> Result<
             return Err("无法创建文字视图".into());
         }
         let request = Arc::new(request);
-        let receiver = match start(hwnd, Arc::clone(&request), config.clone(), target) {
+        let receiver = match start(hwnd, &request, config.clone(), target) {
             Ok(receiver) => receiver,
             Err(err) => {
                 DestroyWindow(hwnd);
@@ -479,6 +486,7 @@ pub(super) fn show(title: &str, request: Request, config: ToolConfig) -> Result<
             copied: false,
         }));
         arrange();
+        popup::watch(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(edit);
@@ -530,37 +538,39 @@ fn choose_language() {
                 p.hwnd,
                 p.layout().language,
                 p.target,
-                Arc::clone(&p.request),
+                Arc::downgrade(&p.request),
             )
         })
     }) else {
         return;
     };
-    let Some(code) =
-        config_window::show_select_popup(hwnd, anchor, language::TARGETS, current.value)
-    else {
-        return;
-    };
-    let target = language::target(&code);
-    // 原生菜单有嵌套消息循环，返回时可能已打开另一张图或修改了服务商。
-    let change = PANEL.with_borrow_mut(|slot| {
-        let Some(p) = slot else { return Ok(None) };
-        if !Arc::ptr_eq(&p.request, &request) || p.target != current {
-            return Ok(None);
-        }
-        p.retranslate(target, app::tool_config("ai").as_ref())
-    });
-    match change {
-        Ok(Some(edit)) => {
-            set_window_text(edit, &format!("正在重新翻译（{}）…", target.label));
-            unsafe {
-                KillTimer(hwnd, COPIED);
-                InvalidateRect(hwnd, ptr::null(), 0);
+    select::open(
+        hwnd,
+        anchor,
+        language::TARGETS,
+        current.value,
+        move |target| {
+            // 下拉框打开期间可能切换请求，不能用新面板的原文重译。
+            let change = PANEL.with_borrow_mut(|slot| {
+                let Some(p) = slot else { return Ok(None) };
+                if Arc::as_ptr(&p.request) != request.as_ptr() || p.target != current {
+                    return Ok(None);
+                }
+                p.retranslate(target, app::tool_config("ai").as_ref())
+            });
+            match change {
+                Ok(Some(edit)) => {
+                    set_window_text(edit, &format!("正在重新翻译（{}）…", target.label));
+                    unsafe {
+                        KillTimer(hwnd, COPIED);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                Err(err) => show_info_message(hwnd, "重新翻译", &err),
+                Ok(None) => {}
             }
-        }
-        Err(err) => show_info_message(hwnd, "重新翻译", &err),
-        Ok(None) => {}
-    }
+        },
+    );
 }
 
 fn invoke(action: Action) {
@@ -750,6 +760,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         match msg {
             WM_CLOSE => close(),
+            WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => popup::deactivated(hwnd, lp),
             WM_ERASEBKGND => return 1,
             WM_CTLCOLORSTATIC => {
                 SetTextColor(wp as HDC, TEXT_PRIMARY);
@@ -761,6 +772,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dpi = window_dpi(hwnd);
                 min.x = scale(492, dpi);
                 min.y = scale(254, dpi);
+            }
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             WM_SIZE => arrange(),
             WM_DPICHANGED => {
@@ -835,10 +849,75 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screenshot::recognition::Image;
+
+    fn test_panel(request: Arc<Request>, config: ToolConfig) -> Panel {
+        Panel {
+            hwnd: ptr::null_mut(),
+            edit: ptr::null_mut(),
+            original: ptr::null_mut(),
+            request,
+            config,
+            target: language::target("en"),
+            fonts: FontSet::new(96),
+            dpi: 96,
+            receiver: mpsc::channel().1,
+            result: Some(Ok("previous result".into())),
+            compare: false,
+            preview: Preview::default(),
+            hover: Some(Action::Language),
+            pressed: None,
+            copied: true,
+        }
+    }
+
+    #[test]
+    fn minimizing_drops_the_image_and_disconnects_late_replies() {
+        // 只用隐藏窗口和模拟响应，不打开界面或连接服务商。
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                module_handle(),
+                ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let input = Arc::new(Request::Extract(Image {
+                width: 1,
+                height: 1,
+                pixels: vec![255; 4],
+            }));
+            let source = Arc::downgrade(&input);
+            let (tx, receiver) = mpsc::channel();
+            let mut panel = test_panel(input, ToolConfig::default());
+            panel.hwnd = hwnd;
+            panel.receiver = receiver;
+            panel.result = None;
+            PANEL.replace(Some(panel));
+            proc(hwnd, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+            let mut msg = mem::zeroed();
+            assert_ne!(
+                PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE),
+                0
+            );
+            proc(hwnd, msg.message, msg.wParam, msg.lParam);
+            assert_eq!(IsWindow(hwnd), 0);
+            assert!(source.upgrade().is_none());
+            assert!(tx.send(Ok("late".into())).is_err());
+            assert!(PANEL.with_borrow(Option::is_none));
+        }
+    }
 
     #[test]
     fn switching_reuses_the_source_and_never_changes_saved_settings() {
-        use crate::screenshot::recognition::Image;
         let image = Image {
             width: 1,
             height: 1,
@@ -857,23 +936,7 @@ mod tests {
             Request::Extract(image.clone()),
         ] {
             let request = Arc::new(req);
-            let mut p = Panel {
-                hwnd: ptr::null_mut(),
-                edit: ptr::null_mut(),
-                original: ptr::null_mut(),
-                request: Arc::clone(&request),
-                config: config.clone(),
-                target: language::target("en"),
-                fonts: FontSet::new(96),
-                dpi: 96,
-                receiver: mpsc::channel().1,
-                result: Some(Ok("previous result".into())),
-                compare: false,
-                preview: Preview::default(),
-                hover: Some(Action::Language),
-                pressed: None,
-                copied: true,
-            };
+            let mut p = test_panel(Arc::clone(&request), config.clone());
             let next = language::target("fr");
             assert_eq!(p.retranslate(p.target, Some(&config)), Ok(None));
             if matches!(&*request, Request::Extract(_)) {

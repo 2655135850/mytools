@@ -122,11 +122,24 @@ impl Search {
             Scope::Configured(roots) => roots.clone(),
             Scope::Folder(path) => vec![path.clone()],
         };
+        let engine = Engine::new(hwnd, roots)?;
+        let input = match &scope {
+            Scope::Configured(_) => REGULAR.take(),
+            Scope::Folder(_) => Input::default(),
+        };
         Ok(Self {
             scope,
-            engine: Engine::new(hwnd, roots)?,
-            input: Input::default(),
+            engine,
+            input,
         })
+    }
+
+    fn remember(mut self, text: String) {
+        if self.folder().is_none() {
+            // 关闭和切换范围时，输入框里的最新文字可能还在等待防抖定时器。
+            self.input.text = text;
+            REGULAR.replace(self.input);
+        }
     }
 
     fn folder(&self) -> Option<&Path> {
@@ -146,7 +159,6 @@ struct Window {
     loaded: bool,
     dpi: u32,
     current: Search,
-    regular: Option<Search>,
     version: u64,
     first: usize,
     selected: Option<usize>,
@@ -155,7 +167,10 @@ struct Window {
     status: String,
     notice: Option<String>,
 }
-thread_local! {static WINDOW:RefCell<Option<Window>>=const {RefCell::new(None)};}
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    static REGULAR: RefCell<Input> = RefCell::default();
+}
 fn with<T>(f: impl FnOnce(&mut Window) -> T) -> Option<T> {
     WINDOW.with_borrow_mut(|v| v.as_mut().map(f))
 }
@@ -573,36 +588,20 @@ fn request(reset: bool) {
     });
     update(false);
 }
-fn hide() {
-    // 不让临时目录在关闭后继续占用索引和监听句柄。
-    if with(|p| p.current.folder().is_some() && p.regular.is_none()) == Some(true) {
-        shutdown();
-        return;
-    }
-    if let Some((hwnd, edit, text)) = with(|p| {
-        let text = p.regular.take().map(|regular| {
-            p.current = regular;
-            p.current.input.text.clone()
-        });
-        p.version = p.current.engine.request(None, false);
-        p.rows.clear();
-        (p.hwnd, p.edit, text)
-    }) {
-        if let Some(text) = text {
-            set_window_text(edit, &text);
-        }
+fn close() {
+    // 先解除窗口借用和点击监听。销毁控件可能同步回到窗口过程。
+    if let Some(p) = WINDOW.take() {
+        popup::unwatch(p.hwnd);
+        p.current.remember(get_window_text(p.edit));
         unsafe {
-            KillTimer(hwnd, DELAY);
-            ShowWindow(hwnd, SW_HIDE);
+            KillTimer(p.hwnd, DELAY);
+            DestroyWindow(p.hwnd);
         }
     }
 }
 pub(crate) fn shutdown() {
-    if let Some(p) = WINDOW.take() {
-        unsafe {
-            DestroyWindow(p.hwnd);
-        }
-    }
+    close();
+    REGULAR.take();
 }
 
 fn perform(action: Action, hit: Hit) {
@@ -764,7 +763,7 @@ pub(crate) fn handle_key(target: HWND, key: u16) -> bool {
     }
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     match key {
-        VK_ESCAPE => hide(),
+        VK_ESCAPE => close(),
         VK_F5 => request(true),
         VK_F | VK_L if ctrl => unsafe {
             SetFocus(edit);
@@ -977,7 +976,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 .unwrap_or(HTCLIENT) as LRESULT;
             }
             WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
-            WM_CLOSE => hide(),
+            WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => popup::deactivated(hwnd, lp),
+            WM_CLOSE => close(),
+            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => close(),
             WM_ERASEBKGND => return 1,
             WM_CTLCOLOREDIT => {
                 SetTextColor(wp as HDC, TEXT_PRIMARY);
@@ -989,6 +990,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dpi = window_dpi(hwnd);
                 min.x = scale(710, dpi);
                 min.y = scale(335, dpi);
+            }
+            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             WM_SIZE => arrange(),
             WM_DPICHANGED => {
@@ -1145,7 +1149,6 @@ fn create(scope: Scope) -> Result<(), String> {
             grip: None,
             loaded: false,
             current,
-            regular: None,
             version: 0,
             rows: Vec::new(),
             selected: None,
@@ -1162,6 +1165,10 @@ fn create(scope: Scope) -> Result<(), String> {
 fn prepare(scope: Scope) -> Result<(), String> {
     let Some((hwnd, edit)) = with(|p| (p.hwnd, p.edit)) else {
         create(scope)?;
+        let (edit, text) = with(|p| (p.edit, p.current.input.text.clone())).unwrap();
+        if !text.is_empty() {
+            set_window_text(edit, &text);
+        }
         request(false);
         return Ok(());
     };
@@ -1173,19 +1180,9 @@ fn prepare(scope: Scope) -> Result<(), String> {
             }
             p.current.input = Input::default();
         } else {
-            let next = if p.regular.as_ref().is_some_and(|s| s.scope == scope) {
-                p.regular.take().unwrap()
-            } else {
-                Search::new(hwnd, scope)?
-            };
-            // 普通搜索只保留一份。目录间切换直接释放旧的临时索引。
-            let mut old = mem::replace(&mut p.current, next);
-            if p.current.folder().is_none() {
-                p.regular = None;
-            } else if old.folder().is_none() {
-                old.engine.request(None, false);
-                old.input.text = text;
-                p.regular = Some(old);
+            let old = mem::replace(&mut p.current, Search::new(hwnd, scope)?);
+            if p.current.folder().is_some() {
+                old.remember(text);
             }
         }
         Ok(Some(p.current.input.text.clone()))
@@ -1195,8 +1192,6 @@ fn prepare(scope: Scope) -> Result<(), String> {
         // 设置文本同步触发 EN_CHANGE，须在释放窗口借用后进行。
         set_window_text(edit, &text);
         request(false);
-    } else if unsafe { IsWindowVisible(hwnd) } == 0 {
-        request(false);
     }
     Ok(())
 }
@@ -1205,18 +1200,12 @@ pub(super) fn show(scope: Scope) -> Result<(), String> {
     prepare(scope)?;
     let (hwnd, edit) = with(|p| (p.hwnd, p.edit)).unwrap();
     unsafe {
-        ShowWindow(
-            hwnd,
-            if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
+        ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(edit);
         SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
     }
+    popup::watch(hwnd);
     Ok(())
 }
 
@@ -1273,11 +1262,14 @@ mod tests {
         let app = root.join("src/app");
         let docs = root.join("docs/07-file-search");
         prepare(configured()).unwrap();
+        wait_for_search();
+        let regular_released = with(|p| p.current.engine.release_check()).unwrap();
         let edit = with(|p| p.edit).unwrap();
         with(|p| p.current.input.kind = Kind::File);
         // 输入尚在防抖期间时，通过侧键进入另一个未列入普通索引的目录。
         set_window_text(edit, "window.rs");
         prepare(Scope::Folder(app.clone())).unwrap();
+        regular_released();
         wait_for_search();
         assert_eq!(get_window_text(edit), "");
         assert_eq!(with(|p| p.current.input.kind), Some(Kind::All));
@@ -1296,7 +1288,9 @@ mod tests {
         assert!(handle_key(edit, VK_F5));
         wait_for_search();
         assert_eq!(with(|p| p.count), Some(1));
+        let temporary_released = with(|p| p.current.engine.release_check()).unwrap();
         prepare(Scope::Folder(docs.clone())).unwrap();
+        temporary_released();
         wait_for_search();
         assert!(with(|p| p.count > 0 && p.rows.iter().all(|h| h.parent() == docs)).unwrap());
         prepare(configured()).unwrap();
@@ -1308,15 +1302,66 @@ mod tests {
             Some(root.join("src/file_search/window.rs"))
         );
         prepare(Scope::Folder(app.clone())).unwrap();
+        let temporary_released = with(|p| p.current.engine.release_check()).unwrap();
         assert!(handle_key(edit, VK_ESCAPE));
+        assert!(WINDOW.with_borrow(Option::is_none));
+        assert_eq!(unsafe { IsWindow(edit) }, 0);
+        prepare(configured()).unwrap();
+        temporary_released();
+        let edit = with(|p| p.edit).unwrap();
         assert_eq!(get_window_text(edit), "window.rs");
-        assert!(with(|p| p.current.scope == configured() && p.regular.is_none()).unwrap());
+        assert!(with(|p| p.current.scope == configured()).unwrap());
         shutdown();
 
         // 第一次就从目录入口启动时，关闭不会顺带创建一个全盘索引。
         prepare(Scope::Folder(app)).unwrap();
-        hide();
+        close();
         assert!(WINDOW.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn close_and_minimize_destroy_window_and_restore_only_regular_input() {
+        let root = std::env::current_dir().unwrap().join("src/file_search");
+        let configured = || Scope::Configured(vec![root.clone()]);
+        prepare(configured()).unwrap();
+        wait_for_search();
+        let (hwnd, edit, released) = with(|p| {
+            p.current.input.kind = Kind::File;
+            p.current.input.paths = true;
+            p.current.input.order = Some((Column::Name, true));
+            (p.hwnd, p.edit, p.current.engine.release_check())
+        })
+        .unwrap();
+        set_window_text(edit, "window.rs");
+        unsafe {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindow(hwnd), 0);
+            assert_eq!(IsWindow(edit), 0);
+        }
+        assert!(WINDOW.with_borrow(Option::is_none));
+        prepare(configured()).unwrap();
+        released();
+        wait_for_search();
+        let (hwnd, released) = with(|p| {
+            assert_eq!(p.current.input.kind, Kind::File);
+            assert!(p.current.input.paths);
+            assert_eq!(p.current.input.order, Some((Column::Name, true)));
+            assert_eq!(p.count, 1);
+            assert_eq!(p.selected().unwrap().path(), root.join("window.rs"));
+            (p.hwnd, p.current.engine.release_check())
+        })
+        .unwrap();
+        unsafe {
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            assert_eq!(IsWindow(hwnd), 0);
+        }
+        released();
+        shutdown();
+        prepare(configured()).unwrap();
+        assert!(
+            with(|p| p.current.input.text.is_empty() && p.current.input.kind == Kind::All).unwrap()
+        );
+        shutdown();
     }
 
     #[test]

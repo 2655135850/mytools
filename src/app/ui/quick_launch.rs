@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
     ES_AUTOHSCROLL, GetClientRect, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
@@ -621,17 +621,6 @@ pub fn update_filtered_items(items: Vec<QuickLaunchItem>) {
     }
 }
 
-pub fn hide() {
-    let hwnd = QUICK_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.hwnd));
-    if let Some(hwnd) = hwnd {
-        // SAFETY: 隐藏快捷启动浮窗，做到“呼之即来、用完即走”。
-        unsafe {
-            super::popup::unwatch(hwnd);
-            ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
-
 pub fn destroy() {
     let state = QUICK_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(state) = state {
@@ -648,9 +637,36 @@ fn trigger_launch_at(idx: usize) {
             .map(|item| item.id.clone())
     });
     if let Some(id) = tool_id {
-        // 先隐藏浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
-        hide();
+        // 先关闭浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
+        destroy();
         post_action(AppAction::LaunchTool(id));
+    }
+}
+
+#[test]
+fn escape_in_the_search_edit_releases_windows_and_allows_reopen() {
+    use super::main_window;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, IsWindow};
+
+    for _ in 0..3 {
+        main_window::ensure_created(ptr::null_mut()).unwrap();
+        let main = main_window::hwnd();
+        let search = unsafe { GetWindow(main, GW_CHILD) };
+        assert!(!search.is_null());
+        unsafe { SendMessageW(search, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0) };
+        assert!(main_window::hwnd().is_null());
+        assert_eq!(unsafe { IsWindow(main) }, 0);
+        assert_eq!(unsafe { IsWindow(search) }, 0);
+
+        ensure_created().unwrap();
+        let (quick, edit) = QUICK_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            (state.hwnd, state.filter_edit)
+        });
+        unsafe { SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0) };
+        assert!(QUICK_STATE.with_borrow(Option::is_none));
+        assert_eq!(unsafe { IsWindow(quick) }, 0);
+        assert_eq!(unsafe { IsWindow(edit) }, 0);
     }
 }
 
@@ -688,14 +704,11 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
-            hide();
+            destroy();
             0
         }
-        WM_ACTIVATE => {
-            let active_state = (wparam & 0xFFFF) as u32;
-            if active_state == WA_INACTIVE {
-                hide();
-            }
+        WM_ACTIVATE if wparam as u16 as u32 == WA_INACTIVE => {
+            super::popup::deactivated(hwnd, lparam);
             0
         }
         WM_COMMAND => {
@@ -764,7 +777,7 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 VK_ESCAPE => {
-                    hide();
+                    destroy();
                     0
                 }
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

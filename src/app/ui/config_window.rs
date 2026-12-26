@@ -3,11 +3,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT,
-    SetBkColor, SetTextColor,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -17,17 +16,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CB_GETCOUNT, CB_SHOWDROPDOWN, CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE,
-    CBS_AUTOHSCROLL, CBS_DROPDOWN, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect,
-    GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW, IsChild, IsWindowVisible, KillTimer,
-    LoadCursorW, MF_CHECKED, MF_MENUBARBREAK, MF_STRING, MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
-    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    CB_GETCOUNT, CB_SHOWDROPDOWN, CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBS_AUTOHSCROLL,
+    CBS_DROPDOWN, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EN_CHANGE, ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW,
+    IsChild, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::choices;
@@ -1065,6 +1062,8 @@ pub fn open(
     specs: Vec<SettingSpec>,
     values: BTreeMap<String, SettingValue>,
 ) {
+    // 复用同一个配置窗口前，先丢弃上一页尚未确认的选项。
+    super::select::dismiss();
     let hwnd_opt = CONFIG_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -1092,6 +1091,7 @@ pub fn open(
             if IsWindowVisible(hwnd) == 0 {
                 position_on_cursor_monitor(hwnd, rc.right - rc.left, rc.bottom - rc.top, 0.22);
             }
+            super::popup::watch_with_main(hwnd, super::main_window::hwnd());
             ShowWindow(hwnd, SW_RESTORE);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
@@ -1115,44 +1115,18 @@ pub fn set_status(message: Option<(String, bool)>) {
     }
 }
 
-pub fn hide() {
-    let info = CONFIG_STATE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let state = guard.as_mut()?;
-        let was_recording = state.recording_key.take().is_some();
-        // 配置窗只是隐藏，及时释放密钥输入框、下拉列表与未完成查询。
-        if state.specs.iter().any(|s| {
-            matches!(
-                s.kind,
-                SettingKind::Secret | SettingKind::EditableSelect { .. }
-            )
-        }) {
-            state.clear_text_edits();
-        }
-        state.recording_allow_mouse = false;
-        state.recording_rdown_mods = None;
-        state.suppress_next_syschar = false;
-        state.suppress_next_rbutton_up = false;
-        Some((state.hwnd, was_recording))
-    });
-    if let Some((hwnd, was_recording)) = info {
-        unsafe {
-            KillTimer(hwnd, TIMER_RECORD_RHOLD);
-        }
-        if was_recording {
-            post_action(AppAction::SetHotkeyCapture(false));
-        }
-        // SAFETY: 隐藏统一配置窗口。
-        unsafe {
-            ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
-
 pub fn destroy() {
+    // 先移出线程状态再销毁子控件，避免同步通知重入借用。后台查询的接收端也随之释放。
     let state = CONFIG_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(state) = state {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+        super::popup::unwatch(state.hwnd);
+        if state.recording_key.is_some() {
+            post_action(AppAction::SetHotkeyCapture(false));
+        }
+        unsafe {
+            KillTimer(state.hwnd, TIMER_RECORD_RHOLD);
+            DestroyWindow(state.hwnd);
+        }
     }
 }
 
@@ -1197,53 +1171,6 @@ pub(crate) fn draw_select(
         TEXT_SECONDARY,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
-}
-
-pub(crate) fn show_select_popup(
-    hwnd: HWND,
-    anchor_rc: RECT,
-    options: &[SelectOption],
-    current: &str,
-) -> Option<String> {
-    // SAFETY: 在下拉框正下方弹出原生极简选择菜单并返回选中项。
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return None;
-        }
-        for (idx, opt) in options.iter().enumerate() {
-            let label_w = to_wide(opt.label);
-            let mut flags = MF_STRING;
-            // 长列表分列，缩放较大时也能直接看到常用选项。
-            if idx > 0 && idx % 10 == 0 {
-                flags |= MF_MENUBARBREAK;
-            }
-            if opt.value == current {
-                flags |= MF_CHECKED;
-            }
-            AppendMenuW(menu, flags, idx + 1, label_w.as_ptr());
-        }
-        let mut pt = POINT {
-            x: anchor_rc.left,
-            y: anchor_rc.bottom,
-        };
-        ClientToScreen(hwnd, &mut pt);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            ptr::null(),
-        ) as usize;
-        DestroyMenu(menu);
-        if cmd >= 1 && cmd <= options.len() {
-            Some(options[cmd - 1].value.to_string())
-        } else {
-            None
-        }
-    }
 }
 
 fn current_modifiers() -> u32 {
@@ -1515,9 +1442,9 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            // 非录制状态快捷键：Ctrl+S 保存，Esc 取消隐藏
+            // 非录制状态快捷键：Ctrl+S 保存，Esc 取消并关闭
             if vk == VK_ESCAPE as u32 {
-                hide();
+                destroy();
                 return 0;
             }
             if vk == b'S' as u32 && (current_modifiers() & MOD_CONTROL) != 0 {
@@ -1945,7 +1872,7 @@ unsafe extern "system" fn wnd_proc(
                     post_action(AppAction::SetHotkeyCapture(false));
                     trigger_save();
                 }
-                ClickOutcome::Cancel => hide(),
+                ClickOutcome::Cancel => destroy(),
                 ClickOutcome::OpenDir(dir) => {
                     if let Err(err) = open_directory_in_explorer(&dir) {
                         super::show_info_message(hwnd, "打开配置目录", &err);
@@ -1961,23 +1888,27 @@ unsafe extern "system" fn wnd_proc(
                     if stop_capture {
                         post_action(AppAction::SetHotkeyCapture(false));
                     }
-                    if let Some(chosen) = show_select_popup(hwnd, anchor, options, &current) {
-                        CONFIG_STATE.with(|slot| {
-                            if let Some(state) = slot.borrow_mut().as_mut() {
-                                state.values.insert(key, SettingValue::Select(chosen));
+                    super::select::open(hwnd, anchor, options, &current, move |chosen| {
+                        CONFIG_STATE.with_borrow_mut(|slot| {
+                            if let Some(state) = slot
+                                && state.hwnd == hwnd
+                            {
+                                state.values.insert(key, SettingValue::Select(chosen.value.into()));
                                 state.status_message = None;
                             }
                         });
-                        unsafe {
-                            InvalidateRect(hwnd, ptr::null(), 0);
-                        }
-                    }
+                        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+                    });
                 }
             }
             0
         }
+        WM_ACTIVATE if wparam as u16 as u32 == WA_INACTIVE => {
+            super::popup::deactivated(hwnd, lparam);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
-            hide();
+            destroy();
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -2068,9 +1999,10 @@ mod tests {
                 SettingValue::Text("dummy-text".into())
             );
         });
-        hide();
-        CONFIG_STATE.with_borrow(|slot| assert!(slot.as_ref().unwrap().text_edits.is_empty()));
+        let edit = CONFIG_STATE.with_borrow(|slot| slot.as_ref().unwrap().text_edits["openai_key"]);
         destroy();
+        assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(edit) }, 0);
+        CONFIG_STATE.with_borrow(|slot| assert!(slot.is_none()));
     }
 
     #[test]
@@ -2226,8 +2158,7 @@ mod tests {
             );
         });
         assert_eq!(get_window_text(second), "other");
-        hide();
-        CONFIG_STATE.with_borrow(|slot| assert!(slot.as_ref().unwrap().choices.is_empty()));
         destroy();
+        CONFIG_STATE.with_borrow(|slot| assert!(slot.is_none()));
     }
 }
