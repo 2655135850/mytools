@@ -1,0 +1,608 @@
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc::{self, Receiver};
+use std::{mem, ptr, thread};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, EndPaint,
+    GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    PAINTSTRUCT,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    GetForegroundWindow, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows_sys::core::w;
+
+use super::actions::{Action, Context, Group, Icon};
+use super::selection::Source;
+use super::target::Target;
+use crate::app::clipboard;
+use crate::app::theme::{
+    DoubleBuffer, FontSet, draw_circle, draw_line, draw_text, fill_rect, fill_round_rect,
+    pt_in_rect, rgb, scale,
+};
+use crate::app::ui::{
+    apply_dwm_rounded_corners, module_handle, popup, show_info_message, window_dpi,
+};
+
+const WM_READY: u32 = WM_APP + 31;
+const NAV_KEYS: [u16; 4] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN];
+const CHECK_FOREGROUND: usize = 1;
+const BG: u32 = rgb(44, 45, 48);
+const LINE: u32 = rgb(71, 73, 78);
+const TEXT: u32 = rgb(245, 246, 248);
+const CENTER: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+
+thread_local! {
+    static WINDOW: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+    static BACKGROUND_SOURCE: Cell<Option<Source>> = const { Cell::new(None) };
+}
+
+struct Pending {
+    source: Source,
+    point: POINT,
+    actions: Vec<&'static Action>,
+    result: Receiver<Context>,
+}
+
+struct Row {
+    action: &'static Action,
+    rect: RECT,
+    separator: bool,
+}
+
+struct Menu {
+    dpi: u32,
+    fonts: FontSet,
+    title: String,
+    context: Context,
+    rows: Vec<Row>,
+    width: i32,
+    height: i32,
+    selected: Option<usize>,
+}
+
+pub fn is_foreground() -> bool {
+    let hwnd = WINDOW.get();
+    !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
+    if MENU.with_borrow(Option::is_some) || PENDING.with_borrow(Option::is_some) {
+        hide(WINDOW.get());
+        return Ok(());
+    }
+    let Some(source) = Source::foreground() else {
+        return Ok(());
+    };
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    let hwnd = window(point)?;
+    let target = hwnd as isize;
+    let (tx, result) = mpsc::channel();
+    let read_clipboard = actions.iter().any(|a| a.group == Group::Clipboard);
+    let read_items = actions.iter().any(|a| a.group != Group::Clipboard);
+    // 后台读取一次，菜单执行时复用同一快照，不跟随之后的剪贴板变化。
+    thread::Builder::new()
+        .name("mouse-context".into())
+        .spawn(move || {
+            let mut ctx = Context::default();
+            if read_clipboard {
+                ctx.copied = clipboard::read_text().as_deref().and_then(Target::parse);
+            }
+            if read_items {
+                ctx.items = source.read().unwrap_or_default();
+            }
+            if tx.send(ctx).is_ok() {
+                unsafe { PostMessageW(target as HWND, WM_READY, 0, 0) };
+            }
+        })
+        .map_err(|_| "无法读取快捷操作上下文")?;
+    PENDING.replace(Some(Pending {
+        source,
+        point,
+        actions,
+        result,
+    }));
+    popup::watch(hwnd);
+    Ok(())
+}
+
+fn window(point: POINT) -> Result<HWND, String> {
+    if !WINDOW.get().is_null() {
+        return Ok(WINDOW.get());
+    }
+    unsafe {
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: module_handle(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            lpszClassName: w!("MyToolsMouseActions"),
+            ..mem::zeroed()
+        };
+        RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class.lpszClassName,
+            w!("鼠标快捷操作"),
+            WS_POPUP,
+            point.x,
+            point.y,
+            1,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            class.hInstance,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("创建鼠标快捷操作窗口失败".into());
+        }
+        apply_dwm_rounded_corners(hwnd);
+        WINDOW.set(hwnd);
+        Ok(hwnd)
+    }
+}
+
+fn ready(hwnd: HWND) {
+    let Some(context) = PENDING.with_borrow(|p| p.as_ref()?.result.try_recv().ok()) else {
+        return;
+    };
+    let Some(mut request) = PENDING.take() else {
+        return;
+    };
+    request.actions.retain(|a| (a.available)(&context));
+    if request.actions.is_empty() || Source::foreground() != Some(request.source) {
+        hide(hwnd);
+        return;
+    }
+    let pt = request.point;
+    unsafe {
+        // 先将隐藏窗口移到触发点，跨屏时再用目标显示器的 DPI 布局。
+        SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, 1, 1, SWP_NOACTIVATE);
+        let dpi = window_dpi(hwnd);
+        let menu = Menu::new(context, request.actions, dpi);
+        let (w, h) = (menu.width, menu.height);
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            hide(hwnd);
+            return;
+        }
+        let r = info.rcWork;
+        let gap = scale(9, dpi);
+        let x = position(pt.x, w, gap, r.left, r.right);
+        let y = position(pt.y, h, gap, r.top, r.bottom);
+        MENU.replace(Some(menu));
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        // 从鼠标钩子唤起时，系统可能仍将键盘焦点留给原窗口。
+        // 只在原视图仍位于前台时临时接收菜单导航键，不强制切换输入线程。
+        if Source::foreground() == Some(request.source)
+            && SetTimer(hwnd, CHECK_FOREGROUND, 100, None) != 0
+        {
+            BACKGROUND_SOURCE.set(Some(request.source));
+            for vk in NAV_KEYS {
+                RegisterHotKey(hwnd, vk as i32, MOD_NOREPEAT, vk as u32);
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+fn position(point: i32, size: i32, gap: i32, start: i32, end: i32) -> i32 {
+    let origin = if point + gap + size <= end {
+        point + gap
+    } else {
+        point - gap - size
+    };
+    origin.clamp(start, (end - size).max(start))
+}
+
+fn release_navigation(hwnd: HWND) {
+    if BACKGROUND_SOURCE.take().is_some() {
+        unsafe {
+            KillTimer(hwnd, CHECK_FOREGROUND);
+            for vk in NAV_KEYS {
+                UnregisterHotKey(hwnd, vk as i32);
+            }
+        }
+    }
+}
+
+fn hide(hwnd: HWND) {
+    release_navigation(hwnd);
+    popup::unwatch(hwnd);
+    PENDING.take();
+    MENU.take();
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+pub fn destroy() {
+    let hwnd = WINDOW.replace(ptr::null_mut());
+    if !hwnd.is_null() {
+        hide(hwnd);
+        unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+fn invoke(hwnd: HWND, index: usize) {
+    let Some(menu) = MENU.take() else { return };
+    hide(hwnd);
+    if let Some(row) = menu.rows.get(index)
+        && let Err(err) = (row.action.run)(hwnd, &menu.context)
+    {
+        show_info_message(hwnd, "鼠标快捷操作", &err);
+    }
+}
+
+impl Menu {
+    fn escape_rect(&self) -> RECT {
+        let s = |v| scale(v, self.dpi);
+        RECT {
+            left: s(194),
+            top: s(12),
+            right: s(225),
+            bottom: s(32),
+        }
+    }
+
+    fn new(context: Context, actions: Vec<&'static Action>, dpi: u32) -> Self {
+        let s = |v| scale(v, dpi);
+        let width = s(238);
+        let items = &context.items;
+        let folders = items.iter().filter(|i| i.directory).count();
+        let kind = if folders == 0 {
+            "文件"
+        } else if folders == items.len() {
+            "文件夹"
+        } else {
+            "项目"
+        };
+        let title = if actions.iter().all(|a| a.group == Group::Clipboard)
+            && let Some(target) = &context.copied
+        {
+            target.title().to_owned()
+        } else {
+            format!("已选中{} {} 个", kind, items.len())
+        };
+        let mut y = s(50);
+        let mut previous = None;
+        let mut rows = Vec::new();
+        for action in actions {
+            let separator = previous.is_some_and(|g| g != action.group);
+            if separator {
+                y += s(11);
+            }
+            let rect = RECT {
+                left: s(6),
+                right: width - s(6),
+                top: y,
+                bottom: y + s(if action.group == Group::Clipboard {
+                    51
+                } else {
+                    35
+                }),
+            };
+            rows.push(Row {
+                action,
+                rect,
+                separator,
+            });
+            y = rect.bottom;
+            previous = Some(action.group);
+        }
+        Self {
+            dpi,
+            fonts: FontSet::new(dpi),
+            title,
+            context,
+            rows,
+            width,
+            height: y + s(6),
+            selected: None,
+        }
+    }
+
+    fn paint(&self, hdc: HDC) {
+        let Some(buffer) = DoubleBuffer::new(hdc, self.width, self.height) else {
+            return;
+        };
+        let dc = buffer.hdc;
+        let s = |v| scale(v, self.dpi);
+        let rect = |l, t, r, b| RECT {
+            left: s(l),
+            top: s(t),
+            right: s(r),
+            bottom: s(b),
+        };
+        let muted = rgb(164, 170, 181);
+        fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.width,
+                bottom: self.height,
+            },
+            BG,
+        );
+        for i in 0..3 {
+            for j in 0..3 {
+                let (x, y) = (15 + 6 * i, 15 + 6 * j);
+                fill_rect(dc, rect(x, y, x + 3, y + 3), muted);
+            }
+        }
+        draw_text(
+            dc,
+            &self.title,
+            rect(41, 0, 193, 44),
+            self.fonts.body_bold,
+            TEXT,
+            DT_SINGLELINE | DT_VCENTER,
+        );
+        fill_round_rect(dc, self.escape_rect(), s(5), rgb(57, 59, 64), Some(LINE));
+        draw_text(
+            dc,
+            "Esc",
+            self.escape_rect(),
+            self.fonts.caption,
+            muted,
+            CENTER,
+        );
+        draw_line(dc, 0, s(44), self.width, s(44), LINE);
+        for (i, row) in self.rows.iter().enumerate() {
+            let r = row.rect;
+            if row.separator {
+                let y = r.top - s(6);
+                draw_line(dc, s(13), y, self.width - s(13), y, LINE);
+            }
+            if self.selected == Some(i) {
+                fill_round_rect(dc, r, s(6), rgb(65, 69, 76), None);
+            }
+            let mut label = row.action.label;
+            let mut icon = row.action.icon;
+            let mut label_rect = RECT { left: s(44), ..r };
+            if row.action.group == Group::Clipboard
+                && let Some(target) = &self.context.copied
+            {
+                if matches!(target, Target::Path(item) if !item.directory) {
+                    label = "定位文件";
+                    icon = Icon::Locate;
+                }
+                label_rect.top += s(4);
+                label_rect.bottom = r.top + s(26);
+                let mut preview = target.preview();
+                if row.separator {
+                    preview.insert_str(0, "剪贴板 · ");
+                }
+                let ellipsis = if matches!(target, Target::Path(_)) {
+                    DT_PATH_ELLIPSIS
+                } else {
+                    DT_END_ELLIPSIS
+                };
+                draw_text(
+                    dc,
+                    &preview,
+                    RECT {
+                        left: s(44),
+                        top: r.top + s(25),
+                        right: r.right - s(7),
+                        bottom: r.bottom - s(4),
+                    },
+                    self.fonts.caption,
+                    muted,
+                    DT_SINGLELINE | DT_VCENTER | ellipsis,
+                );
+            }
+            self.icon(dc, icon, (r.top + r.bottom) / 2);
+            draw_text(
+                dc,
+                label,
+                label_rect,
+                self.fonts.body,
+                TEXT,
+                DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        buffer.present(hdc);
+    }
+
+    fn icon(&self, dc: HDC, icon: Icon, y: i32) {
+        let s = |v| scale(v, self.dpi);
+        let rect = |l, t, r, b| RECT {
+            left: s(l),
+            top: y + s(t + 10) - s(10),
+            right: s(r),
+            bottom: y + s(b + 10) - s(10),
+        };
+        match icon {
+            Icon::Path => {
+                fill_round_rect(dc, rect(15, -9, 29, 5), s(3), rgb(44, 113, 200), None);
+                fill_round_rect(dc, rect(20, -5, 34, 9), s(3), rgb(86, 166, 249), None);
+                for offset in [-1, 3] {
+                    let yy = y + s(5 + offset) - s(5);
+                    draw_line(dc, s(23), yy, s(31), yy, TEXT);
+                }
+            }
+            Icon::Name => {
+                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), rgb(26, 157, 136), None);
+                draw_text(
+                    dc,
+                    "T",
+                    rect(15, -9, 34, 10),
+                    self.fonts.body_bold,
+                    TEXT,
+                    CENTER,
+                );
+            }
+            Icon::Folder => {
+                fill_round_rect(dc, rect(14, -8, 24, 0), s(2), rgb(234, 162, 62), None);
+                fill_round_rect(dc, rect(14, -5, 35, 8), s(3), rgb(251, 194, 86), None);
+            }
+            Icon::Web => {
+                let x = s(24);
+                draw_circle(dc, x, y, s(10), rgb(52, 139, 229));
+                for offset in [-3, 3] {
+                    let yy = y + s(5 + offset) - s(5);
+                    draw_line(dc, x - s(8), yy, x + s(9), yy, TEXT);
+                }
+                for side in [-1, 1] {
+                    let edge = x + side * s(4);
+                    draw_line(dc, x, y - s(8), edge, y - s(3), TEXT);
+                    draw_line(dc, edge, y - s(3), edge, y + s(3), TEXT);
+                    draw_line(dc, edge, y + s(3), x, y + s(8), TEXT);
+                }
+            }
+            Icon::Locate => {
+                let x = s(24);
+                let color = rgb(172, 150, 253);
+                draw_circle(dc, x, y, s(8), color);
+                draw_circle(dc, x, y, s(6), BG);
+                draw_line(dc, x - s(10), y, x + s(10), y, color);
+                draw_line(dc, x, y - s(10), x, y + s(10), color);
+                draw_circle(dc, x, y, s(3), color);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_READY => ready(hwnd),
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => hide(hwnd),
+        WM_ACTIVATE => {
+            release_navigation(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_TIMER | WM_HOTKEY if BACKGROUND_SOURCE.get().is_some() => {
+            if is_foreground() {
+                release_navigation(hwnd);
+            } else if Source::foreground() != BACKGROUND_SOURCE.get() {
+                hide(hwnd);
+                return 0;
+            }
+            if msg == WM_HOTKEY && NAV_KEYS.contains(&(wp as u16)) {
+                unsafe { PostMessageW(hwnd, WM_KEYDOWN, wp, 0) };
+            }
+        }
+        WM_CLOSE | WM_RBUTTONDOWN => hide(hwnd),
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            MENU.with_borrow(|slot| {
+                if let Some(menu) = slot {
+                    menu.paint(dc);
+                }
+            });
+            EndPaint(hwnd, &ps);
+        },
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_KEYDOWN => {
+            let x = lp as i16 as i32;
+            let y = (lp >> 16) as i16 as i32;
+            if (msg == WM_KEYDOWN && wp as u16 == VK_ESCAPE)
+                || (msg == WM_LBUTTONDOWN
+                    && MENU.with_borrow(|slot| {
+                        slot.as_ref()
+                            .is_some_and(|menu| pt_in_rect(menu.escape_rect(), x, y))
+                    }))
+            {
+                hide(hwnd);
+                return 0;
+            }
+            let run = MENU.with_borrow_mut(|slot| {
+                let menu = slot.as_mut()?;
+                let n = menu.rows.len();
+                let next = if msg == WM_KEYDOWN {
+                    match wp as u16 {
+                        VK_DOWN => Some(menu.selected.map_or(0, |i| (i + 1) % n)),
+                        VK_UP => Some(menu.selected.map_or(n - 1, |i| (i + n - 1) % n)),
+                        VK_RETURN => return Some(menu.selected.unwrap_or(0)),
+                        _ => return None,
+                    }
+                } else {
+                    let hit = menu.rows.iter().position(|r| pt_in_rect(r.rect, x, y));
+                    if msg == WM_LBUTTONDOWN {
+                        return hit;
+                    }
+                    hit
+                };
+                if menu.selected != next {
+                    menu.selected = next;
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                None
+            });
+            if let Some(i) = run {
+                invoke(hwnd, i);
+            }
+        }
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separators_only_appear_between_visible_groups() {
+        use crate::app::config::ToolConfig;
+        use crate::mouse_actions::actions::{self, Group};
+        use crate::mouse_actions::selection::Item;
+
+        let mut cfg = ToolConfig::default();
+        let separators = |cfg: &ToolConfig| {
+            let items = vec![Item {
+                path: r"C:\demo\folder".into(),
+                directory: true,
+            }];
+            let ctx = Context {
+                items,
+                copied: None,
+            };
+            let actions = actions::enabled(cfg)
+                .into_iter()
+                .filter(|a| (a.available)(&ctx))
+                .collect();
+            let menu = Menu::new(ctx, actions, 96);
+            menu.rows
+                .iter()
+                .filter(|r| r.separator)
+                .map(|r| r.action.group)
+                .collect::<Vec<_>>()
+        };
+        assert!(separators(&cfg) == [Group::Navigate]);
+        cfg.settings.insert("copy_path".into(), false.into());
+        cfg.settings.insert("copy_name".into(), false.into());
+        assert!(separators(&cfg).is_empty());
+    }
+
+    #[test]
+    fn placement_flips_at_edges_and_handles_negative_monitors() {
+        assert_eq!(position(-1500, 238, 9, -1920, 0), -1491);
+        assert_eq!(position(-1, 238, 9, -1920, 0), -248);
+        assert_eq!(position(920, 200, 9, 0, 960), 711);
+        assert_eq!(position(5, 238, 9, 0, 210), 0);
+    }
+}

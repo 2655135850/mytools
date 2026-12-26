@@ -11,18 +11,20 @@
 | `src/app/config.rs` | 唯一配置文件 `%APPDATA%\mytools\config.json` 读写、原子替换保存、开机自启注册表同步 |
 | `src/app/hotkey.rs` | 统一触发器（键盘组合键 + 鼠标中键/侧键/长按右键）解析、规范化显示与注册管理 |
 | `src/app/mouse_trigger.rs` | 低级鼠标钩子 `WH_MOUSE_LL`（仅存在鼠标触发绑定时按需挂载，支持侧键/中键与右键长按判定） |
+| `src/app/clipboard.rs` | 剪贴板 Unicode 文本读取，以及截图、识别文字和文件路径共用的写入接口 |
 | `src/app/theme.rs` | 极简配色规范、DPI 缩放、ClearType 字体、双缓冲绘制辅助与内存合成 32x32 程序图标 |
 | `src/app/tray.rs` | 系统托盘图标管理、资源管理器重启恢复（`TaskbarCreated`）与极简右键菜单 |
 | `src/app/ui/main_window.rs` | 固定大小可滚动极简主设置窗（顶部定位搜索、中部工具列表双击进配置、底部 App 本体设置） |
 | `src/app/ui/config_window.rs` | 统一极简配置窗口引擎（App 本体设置与所有内置工具配置共用） |
 | `src/app/ui/quick_launch.rs` | 无选中全局热键呼出的内部模块快捷启动浮窗 |
+| `src/app/ui/popup.rs` | 快捷启动与鼠标操作菜单共用的外部点击检测，关闭后卸载监听 |
 
 ## 2. 核心交互闭环
 
 1. **后台常驻与托盘**：启动时建立托盘宿主和全局触发，三个交互窗口在首次打开时创建；双击托盘打开主设置窗，关闭设置窗仅隐藏回后台，仅右键菜单「退出 mytools」真正退出并释放热键与托盘图标。
 2. **主设置窗**：固定逻辑尺寸 `420 × 560`（自动按显示器 DPI 缩放）。顶部搜索栏仅用于定位筛选内部工具；中部列表支持滚轮滚动、上下键选择、双击或回车打开对应工具配置；底部入口打开 App 本体设置。
-3. **统一配置窗**使用固定逻辑尺寸 `450 × 520`，内部可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text` 和可直接打开目录的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」「上下文工具触发（预留）」及工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。上下文工具目前仅保存绑定，平时保留该按键原有行为。保存时校验输入、原子写盘并重新注册触发器。开机自启设置变更时同步注册表。
-4. **无选中快捷启动浮窗**：默认按 `Alt + Space`（可在 App 本体设置修改）在当前光标所在显示器居中偏上呼出，列出已启用且加入快捷启动的内部模块；点击或回车先隐藏浮窗再单进程直调对应模块，按 `Esc` 或失焦立即收起。
+3. **统一配置窗**使用固定逻辑尺寸 `450 × 520`，内部可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text` 和可直接打开目录的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」及各工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。文件操作的触发键由「鼠标快捷操作」独立管理。保存时校验输入、原子写盘并重新注册触发器。开机自启设置变更时同步注册表。
+4. **无选中快捷启动浮窗**：默认按 `Alt + Space`（可在 App 本体设置修改）在当前光标所在显示器居中偏上呼出，列出已启用且加入快捷启动的内部模块；点击或回车先隐藏浮窗再单进程直调对应模块，按 `Esc`、失焦或点击外部收起。点击搜索框仍保留浮窗，点击外部时原点击继续传给目标窗口。
 
 快捷键注册失败时，提示只显示在对应的设置窗口。例如，快捷启动入口的 `Alt+Space` 被占用时，App 本体设置显示冲突提示，截图工具仍可独立设置和保存触发键。
 
@@ -37,10 +39,22 @@
     "auto_start": false,
     "main_window_hotkey": "",
     "quick_launch_hotkey": "Alt+Space",
-    "context_trigger": "RightLongPress",
     "show_settings_on_relaunch": true
   },
   "tools": {
+    "mouse_actions": {
+      "enabled": true,
+      "quick_launch": false,
+      "hotkey": "MouseX2",
+      "settings": {
+        "clipboard_path": true,
+        "copy_name": true,
+        "copy_path": true,
+        "open_folder": true,
+        "open_url": true,
+        "reveal": true
+      }
+    },
     "screenshot": {
       "enabled": true,
       "quick_launch": true,
@@ -54,7 +68,7 @@
 }
 ```
 
-鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。
+鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。文件菜单开关见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
 
 配置目录依据 Windows 当前用户的漫游已知文件夹解析，支持目录重定向。出现写入错误时，设置窗会显示失败路径。后续独立 AI 模块的 API key 规划由 Windows 凭据管理器按当前用户保存，JSON 仅记录提供商和凭据名称。本阶段没有密钥输入字段。
 
@@ -65,4 +79,4 @@
 1. 在 `src/<模块名>/mod.rs` 实现 `crate::app::module::ToolModule`（声明 `ToolMeta`、可选专属 `setting_specs()` 以及 `launch()` 入口）。
 2. 在 `src/main.rs` 声明 `mod <模块名>;`，并在 `src/app/mod.rs` 的 `build_registry()` 中增加一行 `registry.register(...)`。
 
-接入后，该工具将自动获得主设置窗搜索/列表管理、统一风格配置界面、JSON 配置持久化、独立全局热键绑定以及无选中快捷启动菜单集成。
+接入后，该工具将自动获得主设置窗搜索/列表管理、统一风格配置界面、JSON 配置持久化、独立触发键绑定。`ToolMeta.default_hotkey` 用于首次初始化与恢复默认设置。只有 `supports_quick_launch` 为真的工具支持无选中快捷启动。注册时 `ToolModule::mouse_scope` 根据工具配置返回过滤函数。低级钩子只检查前台窗口与剪贴板格式标志，在工具线程读取选中项和剪贴板文本。

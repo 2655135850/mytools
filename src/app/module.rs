@@ -57,6 +57,8 @@ pub struct ToolMeta {
     pub supports_quick_launch: bool,
     /// 首次初始化配置时是否默认加入快捷启动菜单。
     pub default_quick_launch: bool,
+    /// 新建与恢复默认设置时使用的启动触发键。
+    pub default_hotkey: &'static str,
 }
 
 /// 内部模块被触发启动时获得的只读上下文。
@@ -70,6 +72,11 @@ pub struct LaunchContext<'a> {
 /// 内部工具模块契约：单进程源码直调，不做外部插件加载。
 pub trait ToolModule {
     fn meta(&self) -> ToolMeta;
+
+    /// 注册时确定过滤条件。低级钩子只查窗口或格式标志，不读取实际内容。
+    fn mouse_scope(&self, _config: &ToolConfig) -> Option<fn() -> bool> {
+        None
+    }
 
     /// 工具专属配置项（通用项：启用、加入快捷启动、全局快捷键由主体统一提供）。
     fn setting_specs(&self) -> Vec<SettingSpec> {
@@ -202,6 +209,7 @@ mod tests {
                 keywords: self.keywords,
                 supports_quick_launch: self.supports_quick_launch,
                 default_quick_launch: self.supports_quick_launch,
+                default_hotkey: "",
             }
         }
 

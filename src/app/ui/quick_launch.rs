@@ -584,6 +584,7 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>) {
                 }
             });
             position_on_cursor_monitor(hwnd, w, h, 0.22);
+            super::popup::watch(hwnd);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(edit);
@@ -625,6 +626,7 @@ pub fn hide() {
     if let Some(hwnd) = hwnd {
         // SAFETY: 隐藏快捷启动浮窗，做到“呼之即来、用完即走”。
         unsafe {
+            super::popup::unwatch(hwnd);
             ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -633,6 +635,7 @@ pub fn hide() {
 pub fn destroy() {
     let state = QUICK_STATE.with(|slot| slot.borrow_mut().take());
     if let Some(state) = state {
+        super::popup::unwatch(state.hwnd);
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
     }
 }
@@ -683,6 +686,10 @@ unsafe extern "system" fn wnd_proc(
                 return brush as LRESULT;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            hide();
+            0
         }
         WM_ACTIVATE => {
             let active_state = (wparam & 0xFFFF) as u32;

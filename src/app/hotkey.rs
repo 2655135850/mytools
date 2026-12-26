@@ -406,6 +406,9 @@ impl HotkeyManager {
                 HotkeyAction::LaunchTool(meta.id.to_string()),
                 &mut mouse_bindings,
             );
+            if let Some(binding) = mouse_bindings.last_mut().filter(|b| b.id == id) {
+                binding.scope = module.mouse_scope(&tool_cfg);
+            }
         }
 
         if let Err(err) = mouse_trigger::set_bindings(hwnd, mouse_bindings) {
@@ -461,7 +464,7 @@ impl HotkeyManager {
                     self.registration_errors.push((action, message));
                 } else {
                     self.registered_mouse.insert(id, action);
-                    mouse_bindings.push(MouseBinding { id, trigger: mt });
+                    mouse_bindings.push(MouseBinding { id, trigger: mt, scope: None });
                 }
             }
             Ok(None) => {}

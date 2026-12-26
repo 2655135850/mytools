@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod config;
 pub mod hotkey;
 pub mod module;
@@ -176,6 +177,7 @@ pub fn run() {
 fn build_registry() -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
     registry.register(crate::screenshot::ScreenshotTool);
+    registry.register(crate::mouse_actions::MouseActions);
     registry
 }
 
@@ -288,7 +290,7 @@ fn build_main_window_items(
                 description: meta.description.to_string(),
                 enabled: cfg.enabled,
                 quick_launch: meta.supports_quick_launch && cfg.quick_launch,
-                hotkey: cfg.hotkey,
+                hotkey: hotkey::format_trigger_for_display(&cfg.hotkey),
             }
         })
         .collect();
@@ -312,7 +314,7 @@ fn build_quick_launch_items(
                 id: meta.id.to_string(),
                 name: meta.name.to_string(),
                 description: meta.description.to_string(),
-                hotkey: cfg.hotkey,
+                hotkey: hotkey::format_trigger_for_display(&cfg.hotkey),
             })
         })
         .collect()
@@ -635,6 +637,7 @@ fn destroy_icon_safe(icon: HICON) {
 
 fn shutdown_runtime() {
     crate::screenshot::close_if_active();
+    crate::mouse_actions::close_if_active();
     let rt_opt = RUNTIME.with(|slot| slot.borrow_mut().take());
     if let Some(mut rt) = rt_opt {
         rt.hotkeys.unregister_all(rt.host_hwnd);

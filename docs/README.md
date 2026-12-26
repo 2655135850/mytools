@@ -10,3 +10,4 @@
 | `01` | [01-development](01-development/00-README.md) | 构建、测试与日常开发指引 |
 | `02` | [02-app](02-app/00-README.md) | 主体程序模块设计、配置格式与内部模块接入 |
 | `03` | [03-screenshot](03-screenshot/00-README.md) | 截图模块设计与选区捕获动作说明 |
+| `04` | [04-mouse-actions](04-mouse-actions/00-README.md) | 鼠标快捷操作、文件选择与剪贴板地址导航 |

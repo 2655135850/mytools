@@ -58,6 +58,7 @@ impl ToolModule for ScreenshotTool {
             keywords: &["screenshot", "jietu", "jt", "capture", "截图"],
             supports_quick_launch: true,
             default_quick_launch: true,
+            default_hotkey: "",
         }
     }
 

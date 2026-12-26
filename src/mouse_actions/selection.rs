@@ -1,0 +1,242 @@
+//! 从前台 Shell 视图读取真实选择。COM 指针仅在查询线程的 STA 内有效。
+use std::ffi::{OsString, c_void};
+use std::mem::{self, transmute};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::{ptr, slice};
+
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Com::{
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
+use windows_sys::Win32::System::Variant::{VARIANT, VT_I4};
+use windows_sys::Win32::UI::Shell::{
+    CSIDL_DESKTOP, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    ShellWindows,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, IsWindowVisible,
+};
+use windows_sys::core::GUID;
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub path: PathBuf,
+    pub directory: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Desktop,
+    Explorer(isize),
+    Other(isize),
+}
+
+impl Source {
+    pub fn foreground() -> Option<Self> {
+        let mut class = [0u16; 32];
+        let hwnd = unsafe { GetForegroundWindow() };
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        let class = &class[..len as usize];
+        let matches = |name: &str| class.iter().copied().eq(name.encode_utf16());
+        if matches("Progman") || matches("WorkerW") {
+            Some(Self::Desktop)
+        } else if matches("CabinetWClass") || matches("ExploreWClass") {
+            Some(Self::Explorer(hwnd as isize))
+        } else if !hwnd.is_null() {
+            Some(Self::Other(hwnd as isize))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_shell(self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
+
+    pub fn read(self) -> Option<Vec<Item>> {
+        if !self.is_shell() {
+            return None;
+        }
+        let _sta = Apartment::enter()?;
+        unsafe {
+            let windows = Com::out(|p| {
+                CoCreateInstance(
+                    &ShellWindows,
+                    ptr::null_mut(),
+                    CLSCTX_LOCAL_SERVER,
+                    &SHELL_WINDOWS,
+                    p,
+                )
+            })?;
+            let Self::Explorer(target) = self else {
+                // IShellWindows::FindWindowSW 返回桌面视图的 IDispatch。
+                let find: extern "system" fn(
+                    Raw,
+                    *mut VARIANT,
+                    *mut VARIANT,
+                    i32,
+                    *mut i32,
+                    i32,
+                    *mut Raw,
+                ) -> i32 = transmute(windows.slot(15));
+                let desktop = Com::out(|p| {
+                    find(
+                        windows.0,
+                        &mut index(CSIDL_DESKTOP as i32),
+                        &mut mem::zeroed(),
+                        SWC_DESKTOP,
+                        &mut 0,
+                        SWFO_NEEDDISPATCH,
+                        p,
+                    )
+                })?;
+                return read_view(&desktop);
+            };
+            // IShellWindows::get_Count / Item。多标签资源管理器可有多个相同的顶层 HWND。
+            let count: extern "system" fn(Raw, *mut i32) -> i32 = transmute(windows.slot(7));
+            let item: extern "system" fn(Raw, VARIANT, *mut Raw) -> i32 =
+                transmute(windows.slot(8));
+            let mut n = 0;
+            if count(windows.0, &mut n) < 0 {
+                return None;
+            }
+            for i in 0..n {
+                let Some(dispatch) = Com::out(|p| item(windows.0, index(i), p)) else {
+                    continue;
+                };
+                let Some(browser) = dispatch.query(&WEB_BROWSER_APP) else {
+                    continue;
+                };
+                let get_hwnd: extern "system" fn(Raw, *mut isize) -> i32 =
+                    transmute(browser.slot(37));
+                let mut hwnd = 0;
+                if get_hwnd(browser.0, &mut hwnd) >= 0
+                    && hwnd == target
+                    && let Some(items) = read_view(&dispatch)
+                {
+                    return Some(items);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub struct Apartment;
+
+impl Apartment {
+    pub fn enter() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        (hr >= 0).then(|| Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+type Raw = *mut c_void;
+
+const SHELL_WINDOWS: GUID = GUID::from_u128(0x85cb6900_4d95_11cf_960c_0080c7f4ee85);
+const WEB_BROWSER_APP: GUID = GUID::from_u128(0x0002df05_0000_0000_c000_000000000046);
+const SERVICE_PROVIDER: GUID = GUID::from_u128(0x6d5140c1_7436_11ce_8034_00aa006009fa);
+const SHELL_BROWSER: GUID = GUID::from_u128(0x000214e2_0000_0000_c000_000000000046);
+const FOLDER_VIEW_2: GUID = GUID::from_u128(0x1af3a467_214f_4298_908e_06b03e0b39f9);
+
+/// 一个由 COM 返回的强引用。所有接口共用 IUnknown 的前三个槽位。
+struct Com(Raw);
+
+impl Com {
+    fn out(call: impl FnOnce(*mut Raw) -> i32) -> Option<Self> {
+        let mut raw = ptr::null_mut();
+        if call(&mut raw) < 0 || raw.is_null() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    unsafe fn slot(&self, n: usize) -> *const c_void {
+        unsafe { *(*(self.0 as *const *const *const c_void)).add(n) }
+    }
+
+    fn query(&self, iid: &GUID) -> Option<Self> {
+        let query: extern "system" fn(Raw, *const GUID, *mut Raw) -> i32 =
+            unsafe { transmute(self.slot(0)) };
+        Self::out(|p| query(self.0, iid, p))
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        let release: extern "system" fn(Raw) -> u32 = unsafe { transmute(self.slot(2)) };
+        release(self.0);
+    }
+}
+
+fn index(value: i32) -> VARIANT {
+    // VT_I4 不持有需要 VariantClear 释放的资源。
+    unsafe {
+        let mut variant: VARIANT = mem::zeroed();
+        variant.Anonymous.Anonymous.vt = VT_I4;
+        variant.Anonymous.Anonymous.Anonymous.lVal = value;
+        variant
+    }
+}
+
+fn read_view(dispatch: &Com) -> Option<Vec<Item>> {
+    unsafe {
+        // IServiceProvider::QueryService → IShellBrowser::QueryActiveShellView。
+        let provider = dispatch.query(&SERVICE_PROVIDER)?;
+        let service: extern "system" fn(Raw, *const GUID, *const GUID, *mut Raw) -> i32 =
+            transmute(provider.slot(3));
+        let browser = Com::out(|p| service(provider.0, &SID_STopLevelBrowser, &SHELL_BROWSER, p))?;
+        let active: extern "system" fn(Raw, *mut Raw) -> i32 = transmute(browser.slot(15));
+        let view = Com::out(|p| active(browser.0, p))?;
+        let get_window: extern "system" fn(Raw, *mut HWND) -> i32 = transmute(view.slot(3));
+        let mut hwnd = ptr::null_mut();
+        if get_window(view.0, &mut hwnd) < 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+
+        // IFolderView2::GetSelection(FALSE) 不把空选择替换为当前目录。
+        let folder = view.query(&FOLDER_VIEW_2)?;
+        let selection: extern "system" fn(Raw, i32, *mut Raw) -> i32 = transmute(folder.slot(32));
+        let array = Com::out(|p| selection(folder.0, 0, p))?;
+        let count: extern "system" fn(Raw, *mut u32) -> i32 = transmute(array.slot(7));
+        let item_at: extern "system" fn(Raw, u32, *mut Raw) -> i32 = transmute(array.slot(8));
+        let mut n = 0;
+        if count(array.0, &mut n) < 0 {
+            return None;
+        }
+        let mut items = Vec::new();
+        for i in 0..n {
+            let item = Com::out(|p| item_at(array.0, i, p))?;
+            // IShellItem::GetDisplayName 仅接受文件系统路径，避免误复制虚拟项的名称。
+            let get_name: extern "system" fn(Raw, i32, *mut *mut u16) -> i32 =
+                transmute(item.slot(5));
+            let mut name = ptr::null_mut();
+            if get_name(item.0, SIGDN_FILESYSPATH, &mut name) < 0 || name.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            while *name.add(len) != 0 {
+                len += 1;
+            }
+            let path = PathBuf::from(OsString::from_wide(slice::from_raw_parts(name, len)));
+            CoTaskMemFree(name.cast());
+            if !path.is_absolute() {
+                return None;
+            }
+            items.push(Item {
+                directory: path.is_dir(),
+                path,
+            });
+        }
+        Some(items)
+    }
+}

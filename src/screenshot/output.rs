@@ -5,7 +5,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::{mem, ptr, slice};
 
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{HWND, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, DIB_RGB_COLORS, GdiFlush, HDC, SRCCOPY,
     StretchDIBits,
@@ -15,16 +15,11 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdiplusStartup, GdiplusStartupInput,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
-};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
 use windows_sys::core::GUID;
 
+use crate::app::clipboard::write_clipboard;
 use super::overlay::{cleanup_surface, create_dib_surface};
 
 /// 自顶向下、每行连续的 BGRA 像素，尺寸为物理像素。
@@ -262,42 +257,6 @@ fn encode_png(image: &Image, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_clipboard(
-    hwnd: HWND,
-    format: u32,
-    size: usize,
-    fill: impl FnOnce(&mut [u8]),
-) -> Result<(), String> {
-    if hwnd.is_null() {
-        return Err("缺少剪贴板所属窗口".into());
-    }
-    unsafe {
-        let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
-        if block.is_null() {
-            return Err("分配剪贴板内存失败".into());
-        }
-        let data = GlobalLock(block);
-        if data.is_null() {
-            GlobalFree(block);
-            return Err("锁定剪贴板内存失败".into());
-        }
-        fill(slice::from_raw_parts_mut(data.cast(), size));
-        GlobalUnlock(block);
-        if OpenClipboard(hwnd) == 0 {
-            GlobalFree(block);
-            return Err("剪贴板正被其他程序占用，请重试".into());
-        }
-        let published = EmptyClipboard() != 0 && !SetClipboardData(format, block).is_null();
-        CloseClipboard();
-        // SetClipboardData 成功后由系统接管 HGLOBAL。
-        if !published {
-            GlobalFree(block);
-            return Err("写入剪贴板失败".into());
-        }
-    }
-    Ok(())
-}
-
 pub fn copy(hwnd: HWND, image: &Image) -> Result<(), String> {
     const CF_DIB: u32 = 8;
     image.validate()?;
@@ -313,14 +272,6 @@ pub fn copy(hwnd: HWND, image: &Image) -> Result<(), String> {
         {
             target.copy_from_slice(source);
         }
-    })
-}
-
-pub fn copy_text(hwnd: HWND, text: &str) -> Result<(), String> {
-    const CF_UNICODETEXT: u32 = 13;
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    write_clipboard(hwnd, CF_UNICODETEXT, wide.len() * 2, |dest| unsafe {
-        ptr::copy_nonoverlapping(wide.as_ptr().cast(), dest.as_mut_ptr(), dest.len());
     })
 }
 

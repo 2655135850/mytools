@@ -1664,7 +1664,11 @@ unsafe extern "system" fn wnd_proc(
                     trigger_save();
                 }
                 ClickOutcome::Cancel => hide(),
-                ClickOutcome::OpenDir(dir) => open_directory_in_explorer(&dir),
+                ClickOutcome::OpenDir(dir) => {
+                    if let Err(err) = open_directory_in_explorer(&dir) {
+                        super::show_info_message(hwnd, "打开配置目录", &err);
+                    }
+                }
                 ClickOutcome::SelectPopup {
                     key,
                     anchor,

@@ -1,0 +1,83 @@
+//! 根据 Shell 选中项和本次触发时复制的路径或网址显示快捷操作。
+mod actions;
+mod popup;
+mod selection;
+mod target;
+
+use crate::app::module::{LaunchContext, SettingSpec, ToolMeta, ToolModule};
+use crate::app::{clipboard, config::ToolConfig};
+
+pub struct MouseActions;
+
+impl ToolModule for MouseActions {
+    fn meta(&self) -> ToolMeta {
+        ToolMeta {
+            id: "mouse_actions",
+            name: "鼠标快捷操作",
+            description: "选中文件快捷操作，复制路径或链接后快速打开",
+            keywords: &[
+                "鼠标",
+                "侧键",
+                "右键",
+                "上下文",
+                "路径",
+                "导航",
+                "剪贴板",
+                "链接",
+                "网址",
+                "url",
+                "mouse",
+                "file",
+            ],
+            supports_quick_launch: false,
+            default_quick_launch: false,
+            default_hotkey: "MouseX2",
+        }
+    }
+
+    fn mouse_scope(&self, config: &ToolConfig) -> Option<fn() -> bool> {
+        fn shell_or_menu() -> bool {
+            popup::is_foreground() || selection::Source::foreground().is_some_and(|s| s.is_shell())
+        }
+        if actions::enabled(config)
+            .iter()
+            .any(|a| a.group == actions::Group::Clipboard)
+        {
+            Some(|| shell_or_menu() || clipboard::has_text())
+        } else {
+            Some(shell_or_menu)
+        }
+    }
+
+    fn setting_specs(&self) -> Vec<SettingSpec> {
+        actions::settings()
+    }
+
+    fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
+        popup::toggle(actions::enabled(ctx.tool_config))
+    }
+}
+
+pub fn close_if_active() {
+    popup::destroy();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{config::*, module::*};
+
+    #[test]
+    fn mouse_actions_have_a_binding_but_no_quick_launch_entry() {
+        let mut registry = ModuleRegistry::new();
+        registry.register(MouseActions);
+        let mut cfg = AppConfig::default();
+        cfg.ensure_tool_defaults(&registry);
+        let tool = &cfg.tools["mouse_actions"];
+        assert_eq!(tool.hotkey, "MouseX2");
+        assert!(registry.quick_launch_items(&cfg, "").is_empty());
+        let specs = tool_setting_specs(&MouseActions.meta(), MouseActions.setting_specs());
+        assert_eq!(specs[1].default, SettingValue::Hotkey(tool.hotkey.clone()));
+        assert_eq!(tool.settings.len(), actions::enabled(tool).len());
+    }
+}

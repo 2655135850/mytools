@@ -1,5 +1,5 @@
 pub(crate) use super::output::Image;
-use super::output::copy_text;
+use crate::app::clipboard::copy_text;
 use crate::app::ui::{module_handle, show_info_message};
 use std::ffi::c_void;
 use std::ptr;

@@ -1,5 +1,6 @@
 pub mod config_window;
 pub mod main_window;
+pub mod popup;
 pub mod quick_launch;
 
 use std::ffi::c_void;
@@ -129,12 +130,15 @@ pub fn position_on_cursor_monitor(hwnd: HWND, width: i32, height: i32, y_ratio: 
     }
 }
 
-/// 使用资源管理器打开配置目录。
-pub fn open_directory_in_explorer(dir: &Path) {
-    let op = to_wide("open");
+/// 只导航到目录，不对普通文件执行默认打开操作。
+pub fn open_directory_in_explorer(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err("目录不存在或已不可用".into());
+    }
+    let op = to_wide("explore");
     let path_w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: 传入标准 NUL 结尾 UTF-16 操作名与路径。
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             op.as_ptr(),
@@ -142,8 +146,12 @@ pub fn open_directory_in_explorer(dir: &Path) {
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
-        );
+        ) as isize
+    };
+    if result <= 32 {
+        return Err("资源管理器无法打开该目录".into());
     }
+    Ok(())
 }
 
 /// 轻量系统提示框（用于启动失败或模块执行异常兜底反馈）。

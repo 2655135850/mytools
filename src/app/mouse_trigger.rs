@@ -28,6 +28,15 @@ const RHOLD_DRAG_TOLERANCE: i32 = 8;
 pub struct MouseBinding {
     pub id: i32,
     pub trigger: ParsedMouseTrigger,
+    pub scope: Option<fn() -> bool>,
+}
+
+impl MouseBinding {
+    fn matches(&self, button: MouseButtonKind, modifiers: u32) -> bool {
+        self.trigger.button == button
+            && self.trigger.modifiers == modifiers
+            && self.scope.is_none_or(|accepts| accepts())
+    }
 }
 
 struct MouseHookState {
@@ -200,9 +209,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         match msg {
             WM_MBUTTONDOWN => {
                 let mods = current_async_modifiers();
-                if let Some(binding) = st.bindings.iter().find(|b| {
-                    b.trigger.button == MouseButtonKind::Middle && b.trigger.modifiers == mods
-                }) {
+                if let Some(binding) = st.bindings.iter().find(|b| b.matches(MouseButtonKind::Middle, mods)) {
                     let id = binding.id;
                     let host = st.host_hwnd;
                     // SAFETY: 异步投递触发消息，绝不在低级钩子中同步执行 UI 逻辑。
@@ -224,7 +231,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 if let Some(binding) = st
                     .bindings
                     .iter()
-                    .find(|b| b.trigger.button == kind && b.trigger.modifiers == mods)
+                    .find(|b| b.matches(kind, mods))
                 {
                     let id = binding.id;
                     let host = st.host_hwnd;
@@ -249,10 +256,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 let matched_id = st
                     .bindings
                     .iter()
-                    .find(|b| {
-                        b.trigger.button == MouseButtonKind::RightLongPress
-                            && b.trigger.modifiers == mods
-                    })
+                    .find(|b| b.matches(MouseButtonKind::RightLongPress, mods))
                     .map(|b| b.id);
                 if let Some(binding_id) = matched_id {
                     st.rhold_active = true;

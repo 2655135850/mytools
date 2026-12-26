@@ -1,0 +1,255 @@
+use std::{os::windows::ffi::OsStrExt, ptr};
+
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems};
+
+use crate::app::clipboard::copy_text;
+use crate::app::config::ToolConfig;
+use crate::app::module::{SettingKind, SettingSpec, SettingValue};
+use crate::app::ui::open_directory_in_explorer;
+
+use super::selection::{Apartment, Item};
+use super::target::Target;
+
+#[derive(Default)]
+pub struct Context {
+    pub items: Vec<Item>,
+    pub copied: Option<Target>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Copy,
+    Navigate,
+    Clipboard,
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Path,
+    Name,
+    Folder,
+    Locate,
+    Web,
+}
+
+pub struct Action {
+    key: &'static str,
+    pub label: &'static str,
+    description: &'static str,
+    pub group: Group,
+    pub icon: Icon,
+    pub available: fn(&Context) -> bool,
+    pub run: fn(HWND, &Context) -> Result<(), String>,
+}
+
+// 注册顺序同时决定配置项和菜单顺序。按适用条件筛选后，窗口只在分组变化时画分隔线。
+const ACTIONS: &[Action] = &[
+    Action {
+        key: "copy_path",
+        label: "复制路径",
+        description: "复制完整路径，多选时每行一项",
+        group: Group::Copy,
+        icon: Icon::Path,
+        available: |ctx| !ctx.items.is_empty(),
+        run: |hwnd, ctx| copy_text(hwnd, &lines(&ctx.items, false)),
+    },
+    Action {
+        key: "copy_name",
+        label: "复制名称",
+        description: "复制文件或文件夹名称，保留扩展名",
+        group: Group::Copy,
+        icon: Icon::Name,
+        available: |ctx| {
+            !ctx.items.is_empty() && ctx.items.iter().all(|i| i.path.file_name().is_some())
+        },
+        run: |hwnd, ctx| copy_text(hwnd, &lines(&ctx.items, true)),
+    },
+    Action {
+        key: "open_folder",
+        label: "打开文件夹",
+        description: "单选文件夹时进入该目录",
+        group: Group::Navigate,
+        icon: Icon::Folder,
+        available: |ctx| matches!(ctx.items.as_slice(), [item] if item.directory),
+        run: |_, ctx| open_directory_in_explorer(&ctx.items[0].path),
+    },
+    Action {
+        key: "reveal",
+        label: "定位到所在目录",
+        description: "单选时打开上级目录并选中该项",
+        group: Group::Navigate,
+        icon: Icon::Locate,
+        available: |ctx| matches!(ctx.items.as_slice(), [item] if item.path.parent().is_some()),
+        run: |_, ctx| reveal(&ctx.items[0]),
+    },
+    Action {
+        key: "clipboard_path",
+        label: "前往文件夹",
+        description: "复制目录后直接进入，复制文件路径后定位文件",
+        group: Group::Clipboard,
+        icon: Icon::Folder,
+        available: |ctx| matches!(ctx.copied, Some(Target::Path(_))),
+        run: |_, ctx| match &ctx.copied {
+            Some(Target::Path(item)) if item.directory => open_directory_in_explorer(&item.path),
+            Some(Target::Path(item)) => reveal(item),
+            _ => Err("未识别到路径".into()),
+        },
+    },
+    Action {
+        key: "open_url",
+        label: "打开链接",
+        description: "使用系统默认浏览器访问复制的网页链接",
+        group: Group::Clipboard,
+        icon: Icon::Web,
+        available: |ctx| matches!(ctx.copied, Some(Target::Web { .. })),
+        run: |_, ctx| ctx.copied.as_ref().ok_or("未识别到链接")?.open_web(),
+    },
+];
+
+pub fn settings() -> Vec<SettingSpec> {
+    ACTIONS
+        .iter()
+        .map(|a| SettingSpec {
+            key: a.key,
+            label: a.label,
+            description: a.description,
+            kind: SettingKind::Toggle,
+            default: SettingValue::Bool(true),
+        })
+        .collect()
+}
+
+pub fn enabled(config: &ToolConfig) -> Vec<&'static Action> {
+    ACTIONS
+        .iter()
+        .filter(|a| {
+            config
+                .settings
+                .get(a.key)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn lines(items: &[Item], names: bool) -> String {
+    let mut text = String::new();
+    for item in items {
+        let path = item.path.as_os_str();
+        let value = if names {
+            item.path.file_name().unwrap_or(path)
+        } else {
+            path
+        };
+        if !text.is_empty() {
+            text.push_str("\r\n");
+        }
+        text.push_str(&value.to_string_lossy());
+    }
+    text
+}
+
+fn reveal(item: &Item) -> Result<(), String> {
+    let _sta = Apartment::enter().ok_or("无法初始化资源管理器接口")?;
+    let path: Vec<u16> = item.path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let pidl = ILCreateFromPathW(path.as_ptr());
+        if pidl.is_null() {
+            return Err("选中项已不存在或无法访问".into());
+        }
+        // cidl = 0 时传入目标的绝对 PIDL，由 Shell 打开父目录并选中目标。
+        let hr = SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0);
+        CoTaskMemFree(pidl.cast());
+        if hr < 0 {
+            return Err("无法在资源管理器中定位选中项".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> [Item; 2] {
+        [
+            Item {
+                path: r"C:\示例\文档 1.txt".into(),
+                directory: false,
+            },
+            Item {
+                path: r"C:\示例\目录".into(),
+                directory: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn clipboard_lines_keep_extensions_and_selection_order() {
+        let items = sample();
+        assert_eq!(lines(&items, true), "文档 1.txt\r\n目录");
+        assert_eq!(
+            lines(&items, false),
+            "C:\\示例\\文档 1.txt\r\nC:\\示例\\目录"
+        );
+    }
+
+    #[test]
+    fn menu_follows_selection_and_toggles() {
+        let items = sample();
+        let keys = |cfg: &ToolConfig, items: &[Item]| {
+            let ctx = Context {
+                items: items.to_vec(),
+                copied: None,
+            };
+            enabled(cfg)
+                .into_iter()
+                .filter(|a| (a.available)(&ctx))
+                .map(|a| a.key)
+                .collect::<Vec<_>>()
+        };
+        let mut cfg = ToolConfig::default();
+        assert!(keys(&cfg, &[]).is_empty());
+        assert_eq!(
+            keys(&cfg, &items[..1]),
+            ["copy_path", "copy_name", "reveal"]
+        );
+        assert_eq!(
+            keys(&cfg, &items[1..]),
+            ["copy_path", "copy_name", "open_folder", "reveal"]
+        );
+        assert_eq!(keys(&cfg, &items), ["copy_path", "copy_name"]);
+        cfg.settings.insert("copy_name".into(), false.into());
+        assert_eq!(keys(&cfg, &items), ["copy_path"]);
+    }
+
+    #[test]
+    fn clipboard_actions_are_independent_of_shell_selection() {
+        let mut ctx = Context {
+            items: vec![],
+            copied: Target::parse("https://example.org/"),
+        };
+        let keys = |cfg: &ToolConfig, ctx: &Context| {
+            enabled(cfg)
+                .into_iter()
+                .filter(|a| (a.available)(ctx))
+                .map(|a| a.key)
+                .collect::<Vec<_>>()
+        };
+        let mut cfg = ToolConfig::default();
+        assert_eq!(keys(&cfg, &ctx), ["open_url"]);
+        cfg.settings.insert("open_url".into(), false.into());
+        assert!(keys(&cfg, &ctx).is_empty());
+        ctx.copied = Some(Target::Path(sample().into_iter().next().unwrap()));
+        assert_eq!(keys(&cfg, &ctx), ["clipboard_path"]);
+        ctx.items = sample().into();
+        assert_eq!(
+            keys(&cfg, &ctx),
+            ["copy_path", "copy_name", "clipboard_path"]
+        );
+        cfg.settings.insert("clipboard_path".into(), false.into());
+        assert_eq!(keys(&cfg, &ctx), ["copy_path", "copy_name"]);
+    }
+}

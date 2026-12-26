@@ -42,8 +42,6 @@ pub struct CoreSettings {
     pub main_window_hotkey: String,
     /// 无选中时呼出内部模块快捷启动菜单的触发方式（支持组合键或鼠标按钮/侧键）。
     pub quick_launch_hotkey: String,
-    /// 鼠标上下文拾取触发方式（支持自定义键盘组合键或鼠标侧键/中键/长按右键）。
-    pub context_trigger: String,
     /// 重复启动程序时是否自动唤醒主设置界面。
     pub show_settings_on_relaunch: bool,
 }
@@ -54,7 +52,6 @@ impl Default for CoreSettings {
             auto_start: false,
             main_window_hotkey: String::new(),
             quick_launch_hotkey: "Alt+Space".to_string(),
-            context_trigger: "RightLongPress".to_string(),
             show_settings_on_relaunch: true,
         }
     }
@@ -86,9 +83,6 @@ impl AppConfig {
     pub fn ensure_tool_defaults(&mut self, registry: &ModuleRegistry) {
         self.version = CONFIG_VERSION;
         // 兼容旧版配置值（如 right_long_press / middle_click / disabled）
-        if let Ok(parsed) = parse_trigger(&self.app.context_trigger) {
-            self.app.context_trigger = parsed.map(|t| t.format_canonical()).unwrap_or_default();
-        }
         if let Ok(parsed) = parse_trigger(&self.app.quick_launch_hotkey) {
             self.app.quick_launch_hotkey = parsed.map(|t| t.format_canonical()).unwrap_or_default();
         }
@@ -101,7 +95,7 @@ impl AppConfig {
             let entry = self.tools.entry(meta.id.to_string()).or_insert_with(|| ToolConfig {
                 enabled: true,
                 quick_launch: meta.supports_quick_launch && meta.default_quick_launch,
-                hotkey: String::new(),
+                hotkey: meta.default_hotkey.into(),
                 settings: BTreeMap::new(),
             });
 
@@ -272,13 +266,6 @@ pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
             default: SettingValue::Hotkey(default.quick_launch_hotkey),
         },
         SettingSpec {
-            key: "context_trigger",
-            label: "上下文工具触发（预留）",
-            description: "可录制鼠标侧键或组合键；当前仅保存绑定",
-            kind: SettingKind::Hotkey { allow_mouse: true },
-            default: SettingValue::Hotkey(default.context_trigger),
-        },
-        SettingSpec {
             key: "show_settings_on_relaunch",
             label: "重复启动时打开设置",
             description: "程序已在后台运行时再次打开 exe 自动唤醒主设置窗口",
@@ -311,10 +298,6 @@ pub fn extract_app_setting_values(
         SettingValue::Hotkey(settings.quick_launch_hotkey.clone()),
     );
     map.insert(
-        "context_trigger".to_string(),
-        SettingValue::Hotkey(settings.context_trigger.clone()),
-    );
-    map.insert(
         "show_settings_on_relaunch".to_string(),
         SettingValue::Bool(settings.show_settings_on_relaunch),
     );
@@ -339,9 +322,6 @@ pub fn apply_app_setting_values(
     if let Some(SettingValue::Hotkey(v)) = values.get("quick_launch_hotkey") {
         settings.quick_launch_hotkey = normalize_trigger_string(v);
     }
-    if let Some(SettingValue::Hotkey(v)) = values.get("context_trigger") {
-        settings.context_trigger = normalize_trigger_string(v);
-    }
     if let Some(SettingValue::Bool(v)) = values.get("show_settings_on_relaunch") {
         settings.show_settings_on_relaunch = *v;
     }
@@ -356,7 +336,11 @@ pub fn tool_setting_specs(
     specs.push(SettingSpec {
         key: "__enabled",
         label: "启用该工具",
-        description: "关闭后不再响应启动快捷键，也不出现在快捷启动菜单中",
+        description: if meta.supports_quick_launch {
+            "关闭后不再响应启动快捷键，也不出现在快捷启动菜单中"
+        } else {
+            "关闭后不再响应该工具的键盘或鼠标触发键"
+        },
         kind: SettingKind::Toggle,
         default: SettingValue::Bool(true),
     });
@@ -376,7 +360,7 @@ pub fn tool_setting_specs(
         label: "启动触发键",
         description: "按组合键或鼠标侧键启动该工具",
         kind: SettingKind::Hotkey { allow_mouse: true },
-        default: SettingValue::Hotkey(String::new()),
+        default: SettingValue::Hotkey(meta.default_hotkey.into()),
     });
 
     specs.extend(extra_specs);
@@ -574,6 +558,7 @@ mod tests {
                 keywords: &["jt"],
                 supports_quick_launch: true,
                 default_quick_launch: true,
+                default_hotkey: "",
             }
         }
 
@@ -608,7 +593,6 @@ mod tests {
         assert!(cfg_path.exists());
         assert!(!dir.join(format!("{CONFIG_FILE_NAME}.tmp")).exists());
         assert_eq!(cfg.app.quick_launch_hotkey, "Alt+Space");
-        assert_eq!(cfg.app.context_trigger, "RightLongPress");
         assert!(cfg.tools.get("screenshot").unwrap().quick_launch);
 
         cfg.app.quick_launch_hotkey = "Ctrl+Alt+Space".to_string();
@@ -650,15 +634,10 @@ mod tests {
             "quick_launch_hotkey".to_string(),
             SettingValue::Hotkey("Ctrl+Space".to_string()),
         );
-        app_vals.insert(
-            "context_trigger".to_string(),
-            SettingValue::Hotkey("MouseX1".to_string()),
-        );
         apply_app_setting_values(&mut core, &app_vals);
         assert!(core.auto_start);
         assert_eq!(core.main_window_hotkey, "MouseX2");
         assert_eq!(core.quick_launch_hotkey, "Ctrl+Space");
-        assert_eq!(core.context_trigger, "MouseX1");
 
         let tool = SampleTool;
         let extra = vec![SettingSpec {
