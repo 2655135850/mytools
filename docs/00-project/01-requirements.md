@@ -2,7 +2,7 @@
 
 本文档记录 `mytools`（Windows 个人一体化极简效率工具）的初始完整需求、界面交互规格、核心能力边界、目录与架构硬性约束，以及 uTools 交互参考，作为后续技术选型与开发实现的权威基准。
 
-> 当前工具模块为 `src/screenshot/` 和 `src/mouse_actions/`。其他工具按用户明确的需求逐项接入，研发约束以[项目规则](../../AGENTS.md)为准。
+> 当前工具见[目录分工](../../AGENTS.md#目录分工)。其他工具按用户明确的需求逐项接入，研发约束以[项目规则](../../AGENTS.md)为准。
 
 ---
 
@@ -178,7 +178,8 @@ mytools/
     ├── mouse_actions/  # 鼠标快捷操作目录
     ├── ai/             # AI 助手目录
     ├── clipboard_history/  # 剪贴板历史目录
-    └── file_search/        # 文件搜索目录
+    ├── file_search/        # 文件搜索目录
+    └── memory_cleaner/     # 内存清理目录
 ```
 
 必须严格遵守以下目录规范：

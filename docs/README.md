@@ -14,3 +14,4 @@
 | `05` | [05-ai](05-ai/00-README.md) | AI 服务商、密钥、文字识别、多语言翻译与原文对照 |
 | `06` | [06-clipboard-history](06-clipboard-history/00-README.md) | 剪贴板历史、容量控制和重新复制 |
 | `07` | [07-file-search](07-file-search/00-README.md) | 文件搜索、索引目录、筛选语法与结果操作 |
+| `08` | [08-memory-cleaner](08-memory-cleaner/00-README.md) | 内存清理、权限范围、各项操作和结果说明 |

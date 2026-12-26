@@ -197,7 +197,24 @@ fn build_registry() -> ModuleRegistry {
     registry.register(crate::ai::Assistant);
     registry.register(crate::clipboard_history::ClipboardHistory);
     registry.register(crate::file_search::FileSearch);
+    registry.register(crate::memory_cleaner::MemoryCleaner);
     registry
+}
+
+#[test]
+fn memory_cleaner_is_searchable_and_respects_launcher_settings() {
+    let registry = build_registry();
+    let mut cfg = config::AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let tool = cfg.tool_config("memory_cleaner");
+    assert!(tool.enabled && tool.quick_launch && tool.hotkey.is_empty());
+    for query in ["内存清理", "Mem Reduct", "ncql"] {
+        let items = build_quick_launch_items(&registry, &cfg, query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "memory_cleaner");
+    }
+    cfg.tools.get_mut("memory_cleaner").unwrap().quick_launch = false;
+    assert!(build_quick_launch_items(&registry, &cfg, "内存清理").is_empty());
 }
 
 #[test]
@@ -667,6 +684,11 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
         crate::file_search::shutdown();
     }
     if result.is_ok()
+        && matches!(&target, ConfigTarget::Tool(id) if id == "memory_cleaner")
+    {
+        crate::memory_cleaner::config_changed();
+    }
+    if result.is_ok()
         && matches!(target, ConfigTarget::Tool(ref id) if id == "clipboard_history")
         && let Some(cfg) = tool_config("clipboard_history")
     {
@@ -714,6 +736,7 @@ fn shutdown_runtime() {
         *slot.borrow_mut() = None;
     });
     HOST_HWND.with(|slot| slot.set(ptr::null_mut()));
+    crate::memory_cleaner::shutdown();
 }
 
 fn dispatch_trigger_id(id: i32, point: Option<(i32, i32)>) {

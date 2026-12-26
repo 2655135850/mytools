@@ -4,6 +4,7 @@ mod ai;
 mod app;
 mod clipboard_history;
 mod file_search;
+mod memory_cleaner;
 mod mouse_actions;
 mod screenshot;
 
