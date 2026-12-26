@@ -12,12 +12,15 @@ use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows_sys::core::{GUID, HRESULT};
+
+use crate::app::theme::scale;
 
 const MIN_ELEMENT_SIDE: i32 = 8;
 const UIA_MAX_DEPTH: usize = 24;
@@ -69,9 +72,10 @@ struct TopWindow {
 /// Z 序顶层窗口（DWM 真实边界） + 子 HWND + 按需缓存的 UI Automation 控件矩形 + 显示器兜底。
 pub struct RectDetector {
     virtual_rect: RECT,
-    monitors: Vec<RECT>,
+    monitors: Vec<(RECT, u32)>,
     windows: Vec<TopWindow>,
     owner: HWND,
+    last_icon: Option<(RECT, RECT)>,
 }
 
 impl RectDetector {
@@ -85,6 +89,7 @@ impl RectDetector {
             monitors,
             windows,
             owner: ptr::null_mut(),
+            last_icon: None,
         }
     }
 
@@ -96,9 +101,51 @@ impl RectDetector {
         self.virtual_rect
     }
 
-    /// 根据物理屏幕坐标 `(x, y)` 返回最贴合的自动识别矩形。
-    pub fn hit_test(&mut self, x: i32, y: i32) -> RECT {
-        // 1. 先按真实从前到后的 Z 序定位最上层可见顶层窗口，防止底层窗口穿透误识。
+    /// 在鼠标所在显示器上按控件层级、冻结画面依次识框。
+    pub fn hit_test(&mut self, data: &[u32], p: POINT) -> RECT {
+        let (monitor, dpi) = self
+            .monitors
+            .iter()
+            .copied()
+            .find(|&(r, _)| contains_point(r, p.x, p.y))
+            .unwrap_or((self.virtual_rect, 96));
+        let (clip, window) = self.window_at(p.x, p.y, dpi).unwrap_or((monitor, monitor));
+        // 同一控件内保留已识别的小图，离开图标或异步返回新控件时立即重算。
+        if let Some((old_clip, icon)) = self.last_icon
+            && rect_eq(old_clip, clip)
+            && contains_point(icon, p.x, p.y)
+        {
+            return icon;
+        }
+        let refine = |bounds| super::visual::refine(data, self.virtual_rect, bounds, p, dpi);
+        let rect = if rect_eq(clip, monitor) || !is_compact_control(clip, dpi) {
+            refine(clip)
+        } else if !is_icon(clip, dpi) {
+            // 横条可能只提供整体节点，保留其中接近条高的独立图标。
+            let inner = refine(clip);
+            if is_icon(inner, dpi) && control_rank(inner, dpi) > control_rank(clip, dpi) {
+                inner
+            } else {
+                clip
+            }
+        } else if !rect_eq(clip, window) {
+            // 有些 UIA 提供方只暴露图标内部的小节点。仅在同一窗口中找到完整外框时扩选。
+            let outer = refine(window);
+            if is_icon(outer, dpi) && surrounds(outer, clip) {
+                outer
+            } else {
+                clip
+            }
+        } else {
+            // 已经选中完整的小控件，避免再按像素收缩到按钮文字或图案。
+            clip
+        };
+        self.last_icon = is_icon(rect, dpi).then_some((clip, rect));
+        rect
+    }
+
+    fn window_at(&mut self, x: i32, y: i32, dpi: u32) -> Option<(RECT, RECT)> {
+        // 按真实从前到后的 Z 序定位最上层可见顶层窗口，防止底层窗口穿透误识。
         let top_idx = self
             .windows
             .iter()
@@ -153,32 +200,60 @@ impl RectDetector {
             let candidates = std::iter::once(top.rect)
                 .chain(children.iter().copied())
                 .chain(top.uia_rects.iter().copied());
-            if let Some(best) = smallest_containing(candidates, x, y) {
-                return best;
-            }
-            return top.rect;
+            let clip = preferred_containing(candidates, x, y, dpi).unwrap_or(top.rect);
+            return Some((clip, top.rect));
         }
-
-        // 2. 桌面空白区域回落到鼠标所在显示器矩形。
-        for &mon in &self.monitors {
-            if contains_point(mon, x, y) {
-                return mon;
-            }
-        }
-
-        self.virtual_rect
+        None
     }
 }
 
-/// 从候选矩形集合中选出包含 `(x, y)` 且面积最小的有效矩形。
-fn smallest_containing(candidates: impl Iterator<Item = RECT>, x: i32, y: i32) -> Option<RECT> {
-    candidates
+pub(super) fn is_icon(rc: RECT, dpi: u32) -> bool {
+    let (w, h) = (rect_width(rc), rect_height(rc));
+    w.max(h) <= scale(72, dpi) && w.max(h) <= w.min(h) * 2
+}
+
+fn is_compact_control(rc: RECT, dpi: u32) -> bool {
+    let (w, h) = (rect_width(rc), rect_height(rc));
+    is_icon(rc, dpi) || (w <= scale(144, dpi) && h <= scale(48, dpi) && w <= h * 4)
+}
+
+// 图标占横条高度的 3/4 或更多时优先保留单个图标，避免选中整排工具。
+fn control_rank(rc: RECT, dpi: u32) -> (i32, bool, i64) {
+    let icon = is_icon(rc, dpi);
+    let weight = if icon { 4 } else { 3 };
+    (rect_height(rc) * weight, icon, rect_area(rc))
+}
+
+// 四边都留有空间且重心接近，避免将并排的小图或工具栏误作图标的外框。
+pub(super) fn surrounds(outer: RECT, inner: RECT) -> bool {
+    let l = inner.left - outer.left;
+    let r = outer.right - inner.right;
+    let t = inner.top - outer.top;
+    let b = outer.bottom - inner.bottom;
+    l.min(r).min(t).min(b) > 0
+        && (l - r).abs() * 2 <= rect_width(outer)
+        && (t - b).abs() * 2 <= rect_height(outer)
+}
+
+fn preferred_containing(
+    candidates: impl Iterator<Item = RECT> + Clone,
+    x: i32,
+    y: i32,
+    dpi: u32,
+) -> Option<RECT> {
+    let inner = candidates
+        .clone()
         .filter(|&rc| {
             contains_point(rc, x, y)
                 && rect_width(rc) >= MIN_ELEMENT_SIDE
                 && rect_height(rc) >= MIN_ELEMENT_SIDE
         })
-        .min_by_key(|&rc| rect_area(rc))
+        .min_by_key(|&rc| rect_area(rc))?;
+    // 小控件里的文字、图形节点属于控件本身，独立小图仍可单独选中。
+    candidates
+        .filter(|&rc| is_compact_control(rc, dpi) && surrounds(rc, inner))
+        .chain(std::iter::once(inner))
+        .max_by_key(|&rc| control_rank(rc, dpi))
 }
 
 pub fn rect_eq(a: RECT, b: RECT) -> bool {
@@ -218,22 +293,22 @@ pub fn intersect_rect(a: RECT, b: RECT) -> Option<RECT> {
     }
 }
 
-fn collect_monitors() -> Vec<RECT> {
-    let mut monitors: Vec<RECT> = Vec::new();
+fn collect_monitors() -> Vec<(RECT, u32)> {
+    let mut monitors: Vec<(RECT, u32)> = Vec::new();
     // SAFETY: 同步枚举显示器并收集各自物理矩形。
     unsafe {
         EnumDisplayMonitors(
             ptr::null_mut(),
             ptr::null(),
             Some(monitor_enum_proc),
-            &mut monitors as *mut Vec<RECT> as LPARAM,
+            &mut monitors as *mut Vec<(RECT, u32)> as LPARAM,
         );
     }
     monitors
 }
 
 unsafe extern "system" fn monitor_enum_proc(
-    _hmon: HMONITOR,
+    hmon: HMONITOR,
     _hdc: HDC,
     rc: *mut RECT,
     lparam: LPARAM,
@@ -241,8 +316,10 @@ unsafe extern "system" fn monitor_enum_proc(
     if !rc.is_null() && lparam != 0 {
         // SAFETY: 回调在 EnumDisplayMonitors 同步栈帧内执行，指针有效。
         unsafe {
-            let list = &mut *(lparam as *mut Vec<RECT>);
-            list.push(*rc);
+            let list = &mut *(lparam as *mut Vec<(RECT, u32)>);
+            let (mut x, mut y) = (0, 0);
+            let hr = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            list.push((*rc, if hr >= 0 && x > 0 { x } else { 96 }));
         }
     }
     1
@@ -722,19 +799,168 @@ mod tests {
         };
         let candidates = [window_rc, panel_rc, button_rc, tiny_noise];
 
-        let to_tuple = |o: Option<RECT>| o.map(|r| (r.left, r.top, r.right, r.bottom));
-        assert_eq!(
-            to_tuple(smallest_containing(candidates.iter().copied(), 72, 72)),
-            to_tuple(Some(button_rc))
-        );
-        assert_eq!(
-            to_tuple(smallest_containing(candidates.iter().copied(), 300, 300)),
-            to_tuple(Some(panel_rc))
-        );
-        assert_eq!(
-            to_tuple(smallest_containing(candidates.iter().copied(), 800, 600)),
-            to_tuple(Some(window_rc))
-        );
-        assert!(smallest_containing(candidates.iter().copied(), 1200, 900).is_none());
+        let hit = |x, y| preferred_containing(candidates.into_iter(), x, y, 96);
+        assert!(rect_eq(hit(72, 72).unwrap(), button_rc));
+        assert!(rect_eq(hit(300, 300).unwrap(), panel_rc));
+        assert!(rect_eq(hit(800, 600).unwrap(), window_rc));
+        assert!(hit(1200, 900).is_none());
+    }
+
+    #[test]
+    fn keeps_icon_or_button_instead_of_inner_nodes_across_dpi() {
+        for dpi in [96, 144, 192] {
+            let centered = |w, h| RECT {
+                left: -scale(w, dpi),
+                right: scale(w, dpi),
+                top: -scale(h, dpi),
+                bottom: scale(h, dpi),
+            };
+            let panel = centered(170, 120);
+            let glyph = centered(7, 7);
+            for (control, content) in [
+                (centered(24, 24), centered(16, 16)),
+                (centered(56, 20), centered(30, 9)),
+            ] {
+                let candidates = [panel, content, control, glyph];
+                for x in [0, 2, content.right, control.right - 1] {
+                    let hit = preferred_containing(candidates.into_iter(), x, 0, dpi).unwrap();
+                    assert!(rect_eq(hit, control), "{dpi} DPI, x={x}");
+                }
+            }
+            let standalone = preferred_containing([panel, glyph].into_iter(), 0, 0, dpi).unwrap();
+            assert!(rect_eq(standalone, glyph));
+        }
+    }
+
+    #[test]
+    fn stays_on_the_middle_button_of_a_short_toolbar() {
+        for h in [32, 40] {
+            let (mut detector, mut pixels) = icon_scene();
+            let bar = RECT {
+                left: 0,
+                top: 0,
+                right: 3 * h,
+                bottom: h,
+            };
+            let button = RECT {
+                left: h + 4,
+                top: 4,
+                right: 2 * h - 4,
+                bottom: h - 4,
+            };
+            let detail = RECT {
+                left: h + 10,
+                top: 10,
+                right: 2 * h - 10,
+                bottom: h - 10,
+            };
+            for y in button.top..button.bottom {
+                for x in button.left..button.right {
+                    pixels[(y * 320 + x) as usize] = 0x0077cc;
+                }
+            }
+            detector.windows.push(TopWindow {
+                hwnd: ptr::null_mut(),
+                rect: detector.virtual_rect,
+                child_rects: Some(vec![bar]),
+                pending: None,
+                last_probe: None,
+                uia_rects: Vec::new(),
+            });
+            for x in [button.left + 1, 3 * h / 2, button.right - 1] {
+                let hit =
+                    preferred_containing([bar, button, detail].into_iter(), x, h / 2, 96).unwrap();
+                assert!(rect_eq(hit, button), "UIA h={h}, x={x}");
+                assert!(
+                    rect_eq(detector.hit_test(&pixels, POINT { x, y: h / 2 }), button),
+                    "pixels h={h}, x={x}"
+                );
+            }
+        }
+    }
+
+    fn icon_scene() -> (RectDetector, Vec<u32>) {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 180,
+        };
+        let detector = RectDetector {
+            virtual_rect: screen,
+            monitors: vec![(screen, 96)],
+            windows: Vec::new(),
+            owner: ptr::null_mut(),
+            last_icon: None,
+        };
+        let mut pixels = vec![0u32; 320 * 180];
+        for y in 0..180i32 {
+            for x in 0..320i32 {
+                if (x - 72).pow(2) + (y - 80).pow(2) <= 16 * 16
+                    || (x - 112).pow(2) + (y - 80).pow(2) <= 16 * 16
+                {
+                    pixels[(y * 320 + x) as usize] = 0x0099cc;
+                }
+            }
+        }
+        (detector, pixels)
+    }
+
+    #[test]
+    fn keeps_desktop_icon_only_while_cursor_stays_inside_it() {
+        let (mut detector, pixels) = icon_scene();
+        let first = detector.hit_test(&pixels, POINT { x: 72, y: 80 });
+        assert_eq!((first.left, first.right), (56, 89));
+        let edge = detector.hit_test(&pixels, POINT { x: 87, y: 81 });
+        assert!(rect_eq(edge, first));
+        let second = detector.hit_test(&pixels, POINT { x: 112, y: 80 });
+        assert_eq!((second.left, second.right), (96, 129));
+        assert!(rect_eq(
+            detector.hit_test(&pixels, POINT { x: 190, y: 80 }),
+            detector.virtual_rect
+        ));
+    }
+
+    #[test]
+    fn late_uia_detail_keeps_icon_and_late_button_takes_precedence() {
+        for radius in [7, 14, 16] {
+            let (mut detector, mut pixels) = icon_scene();
+            let cursor = POINT { x: 220, y: 80 };
+            let centered = |r| RECT {
+                left: cursor.x - r,
+                top: cursor.y - r,
+                right: cursor.x + r,
+                bottom: cursor.y + r,
+            };
+            let icon = centered(24);
+            let glyph = centered(radius);
+            for y in icon.top..icon.bottom {
+                for x in icon.left..icon.right {
+                    pixels[(y * 320 + x) as usize] = if contains_point(glyph, x, y) {
+                        0xcc4400
+                    } else {
+                        0x0077cc
+                    };
+                }
+            }
+            let (reply, pending) = mpsc::channel();
+            detector.windows.push(TopWindow {
+                hwnd: ptr::null_mut(),
+                rect: detector.virtual_rect,
+                child_rects: Some(Vec::new()),
+                pending: Some(pending),
+                last_probe: None,
+                uia_rects: Vec::new(),
+            });
+            assert!(rect_eq(detector.hit_test(&pixels, cursor), icon));
+            reply.send(vec![glyph]).unwrap();
+            assert!(
+                rect_eq(detector.hit_test(&pixels, cursor), icon),
+                "radius={radius}"
+            );
+            let button = centered(30);
+            detector.windows[0].uia_rects.push(button);
+            assert!(rect_eq(detector.hit_test(&pixels, cursor), button));
+        }
     }
 }

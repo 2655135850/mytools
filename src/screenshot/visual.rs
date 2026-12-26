@@ -1,12 +1,13 @@
 //! 在冻结的 32 位桌面图像上查找没有独立 HWND / UIA 节点的小图片。
 use windows_sys::Win32::Foundation::{POINT, RECT};
 
-use super::detect::{contains_point, rect_area, rect_height, rect_width};
+use super::detect::{contains_point, is_icon, rect_area, rect_height, rect_width, surrounds};
 
 struct Pixels<'a> {
     data: &'a [u32],
     desktop: RECT,
     clip: RECT,
+    dpi: u32,
 }
 
 // 桌面 DIB 的高字节未定义，比较时只看 B、G、R 三个通道。
@@ -100,6 +101,7 @@ impl Pixels<'_> {
             hits >= 9
         };
         let mut best = None;
+        let mut icons = Vec::new();
         for &l in &left {
             for &r in &right {
                 let w = r - l;
@@ -121,22 +123,53 @@ impl Pixels<'_> {
                             right: r,
                             bottom: b,
                         };
-                        if best.is_none_or(|old| rect_area(rect) < rect_area(old))
-                            && strong(l, b, w, false)
-                            && strong(l, t, h, true)
-                            && strong(r, t, h, true)
+                        let closer = best.is_none_or(|old| rect_area(rect) < rect_area(old));
+                        let icon = is_icon(rect, self.dpi);
+                        if (!closer && !icon)
+                            || !strong(l, b, w, false)
+                            || !strong(l, t, h, true)
+                            || !strong(r, t, h, true)
                         {
+                            continue;
+                        }
+                        if closer {
                             best = Some(rect);
+                        }
+                        if icon {
+                            icons.push(rect);
                         }
                     }
                 }
             }
         }
-        best
+        let inner = best?;
+        icons
+            .into_iter()
+            .filter(|&rc| surrounds(rc, inner) && self.continuous_border(rc))
+            .max_by_key(|&rc| rect_area(rc))
+            .or(Some(inner))
+    }
+
+    // 仅对准备扩选的图标逐像素检查四边，分散采样可能正好跳过相邻小图间的窄缝。
+    fn continuous_border(&self, r: RECT) -> bool {
+        (r.left..r.right).all(|x| {
+            contrast(self.get(x, r.top - 1), self.get(x, r.top)) >= 14
+                && contrast(self.get(x, r.bottom - 1), self.get(x, r.bottom)) >= 14
+        }) && (r.top..r.bottom).all(|y| {
+            contrast(self.get(r.left - 1, y), self.get(r.left, y)) >= 14
+                && contrast(self.get(r.right - 1, y), self.get(r.right, y)) >= 14
+        })
+    }
+
+    // 鼠标偏离图标中心时，同色留白可能围住多个图标。贯穿整行或整列的空隙将它们分开。
+    fn has_gap(&self, r: RECT, bg: u32) -> bool {
+        let blank = |x, y| contrast(self.get(x, y), bg) < 14;
+        (r.left..r.right).any(|x| (r.top..r.bottom).all(|y| blank(x, y)))
+            || (r.top..r.bottom).any(|y| (r.left..r.right).all(|x| blank(x, y)))
     }
 
     // 圆头像和不规则图标没有四条直边。寻找完整的同色留白，再裁到前景的紧包围框。
-    fn isolated_image(&self, p: POINT) -> Option<RECT> {
+    fn isolated_image(&self, p: POINT, mut best: Option<RECT>) -> Option<RECT> {
         let r = self.clip;
         let limit = (p.x - r.left)
             .min(r.right - 1 - p.x)
@@ -144,9 +177,14 @@ impl Pixels<'_> {
             .min(r.bottom - 1 - p.y)
             .min(96);
         let center = self.get(p.x, p.y);
+        let mut last_bg = None;
         let mut detail = false;
         for d in (6..=limit).step_by(2) {
             let bg = self.get(p.x - d, p.y - d);
+            // 只在底色变化后继续扩框，避免合并同一背景上的相邻图标。
+            if last_bg.is_some_and(|old| contrast(old, bg) < 14) {
+                continue;
+            }
             let uniform = |i| {
                 [(i, -d), (i, d), (-d, i), (d, i)]
                     .into_iter()
@@ -162,6 +200,8 @@ impl Pixels<'_> {
             if !(-d..=d).all(uniform) {
                 continue;
             }
+            last_bg = Some(bg);
+            detail = true;
             let mut bounds = RECT {
                 left: p.x + d,
                 top: p.y + d,
@@ -187,20 +227,27 @@ impl Pixels<'_> {
                 }
             }
             let (w, h) = (rect_width(bounds), rect_height(bounds));
-            return (w >= 12
+            if w >= 12
                 && h >= 12
                 && w <= h * 3
                 && h <= w * 3
                 && contains_point(bounds, p.x, p.y)
                 && count * 100 >= w * h * 40
-                && (colored * 8 >= count || count * 100 >= w * h * 65))
-                .then_some(bounds);
+                && (colored * 8 >= count || count * 100 >= w * h * 65)
+                && best.is_none_or(|inner| is_icon(bounds, self.dpi) && surrounds(bounds, inner))
+                && !self.has_gap(bounds, bg)
+            {
+                best = Some(bounds);
+                if !is_icon(bounds, self.dpi) {
+                    break;
+                }
+            }
         }
-        None
+        best
     }
 }
 
-pub fn refine(data: &[u32], desktop: RECT, clip: RECT, p: POINT) -> RECT {
+pub fn refine(data: &[u32], desktop: RECT, clip: RECT, p: POINT, dpi: u32) -> RECT {
     if !contains_point(clip, p.x, p.y) || rect_width(clip) < 10 || rect_height(clip) < 10 {
         return clip;
     }
@@ -208,11 +255,15 @@ pub fn refine(data: &[u32], desktop: RECT, clip: RECT, p: POINT) -> RECT {
         data,
         desktop,
         clip,
+        dpi,
     };
-    pixels
-        .boxed_image(p)
-        .or_else(|| pixels.isolated_image(p))
-        .unwrap_or(clip)
+    let boxed = pixels.boxed_image(p);
+    if let Some(rect) = boxed
+        && !is_icon(rect, dpi)
+    {
+        return rect;
+    }
+    pixels.isolated_image(p, boxed).unwrap_or(clip)
 }
 
 #[cfg(test)]
@@ -260,12 +311,80 @@ mod tests {
                 }
             });
             for (x, expected) in [(-105, first), (-80, first), (-60, second)] {
-                let actual = refine(&pixels, SCREEN, SCREEN, POINT { x, y: 3 });
+                let actual = refine(&pixels, SCREEN, SCREEN, POINT { x, y: 3 }, 96);
                 assert!(
                     rect_eq(actual, expected),
                     "x={x}, {}..{}",
                     actual.left,
                     actual.right
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_outer_icon_when_inner_shape_has_its_own_edges_or_whitespace() {
+        let icon = RECT {
+            left: -92,
+            top: -20,
+            right: -51,
+            bottom: 21,
+        };
+        for round_icon in [false, true] {
+            for round_detail in [false, true] {
+                let pixels = scene(|x, y| {
+                    let (dx, dy) = (x + 72, y);
+                    let inside = |radius, round| {
+                        if round {
+                            dx * dx + dy * dy <= radius * radius
+                        } else {
+                            dx.abs().max(dy.abs()) <= radius
+                        }
+                    };
+                    if inside(7, round_detail) {
+                        0xffbb00
+                    } else if inside(20, round_icon) {
+                        0x0088cc
+                    } else {
+                        0xffffff
+                    }
+                });
+                for x in [-72, -71, -69, -66] {
+                    let found = refine(&pixels, SCREEN, SCREEN, POINT { x, y: 0 }, 96);
+                    assert!(
+                        rect_eq(found, icon),
+                        "x={x} round={round_icon}/{round_detail} left={} right={}",
+                        found.left,
+                        found.right
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avoids_joining_a_grid_of_icons_around_the_center_one() {
+        for center in [0x00cc33, 0x0066ff] {
+            let pixels = scene(|x, y| {
+                let (dx, dy) = (x + 72, y);
+                if dx.abs() > 34 || dy.abs() > 34 {
+                    return 0xffffff;
+                }
+                let radius = ((dx + 12).rem_euclid(24) - 12)
+                    .abs()
+                    .max(((dy + 12).rem_euclid(24) - 12).abs());
+                match radius {
+                    0..=5 => center,
+                    6..=10 => 0x0066ff,
+                    _ => 0xffffff,
+                }
+            });
+            for x in [-72, -70, -68, -65] {
+                let found = refine(&pixels, SCREEN, SCREEN, POINT { x, y: 0 }, 96);
+                assert_eq!(
+                    (found.left, found.right, found.top, found.bottom),
+                    (-82, -61, -10, 11),
+                    "x={x}, center={center}"
                 );
             }
         }
@@ -280,7 +399,7 @@ mod tests {
                 0xffffff
             }
         });
-        let actual = refine(&pixels, SCREEN, SCREEN, POINT { x: -70, y: -2 });
+        let actual = refine(&pixels, SCREEN, SCREEN, POINT { x: -70, y: -2 }, 96);
         assert!(rect_eq(
             actual,
             RECT {
@@ -303,7 +422,7 @@ mod tests {
         });
         for (x, y) in [(-80, 0), (-5, 2), (-144, -60), (-1, 59)] {
             assert!(rect_eq(
-                refine(&pixels, SCREEN, SCREEN, POINT { x, y }),
+                refine(&pixels, SCREEN, SCREEN, POINT { x, y }, 96),
                 SCREEN
             ));
         }

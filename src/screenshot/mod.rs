@@ -1,6 +1,7 @@
 mod detect;
 mod geometry;
 mod input;
+mod ocr_image;
 mod output;
 mod overlay;
 mod pin;

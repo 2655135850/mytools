@@ -1,3 +1,4 @@
+use super::ocr_image::TextCrop;
 pub(crate) use super::output::Image;
 use crate::app::clipboard::copy_text;
 use crate::app::ui::{module_handle, show_info_message};
@@ -158,7 +159,18 @@ struct AsyncInfo {
 }
 #[repr(C)]
 struct OcrResult {
-    _inspectable_lines_angle: [usize; 8],
+    _inspectable: [usize; 6],
+    lines: ObjectGetter,
+}
+#[repr(C)]
+struct OcrLines {
+    _inspectable: [usize; 6],
+    at: unsafe extern "system" fn(Raw, u32, *mut Raw) -> Hr,
+    size: unsafe extern "system" fn(Raw, *mut u32) -> Hr,
+}
+#[repr(C)]
+struct OcrLine {
+    _inspectable_words: [usize; 7],
     text: ObjectGetter,
 }
 
@@ -260,108 +272,6 @@ fn bitmap(image: &Image) -> Result<Com<Unknown>, String> {
     })
 }
 
-/// 为小选区估计底色并增强笔画。保留灰度过渡，避免二值化抹掉细笔画。
-struct TextCrop {
-    gray: Vec<i32>,
-    stride: usize,
-    left: usize,
-    top: usize,
-    width: usize,
-    height: usize,
-    single_line: bool,
-}
-
-impl TextCrop {
-    fn from_image(image: &Image) -> Option<Self> {
-        let w = image.width as usize;
-        let h = image.height as usize;
-        let mut gray: Vec<_> = image
-            .pixels
-            .chunks_exact(4)
-            .map(|p| (29 * p[0] as i32 + 150 * p[1] as i32 + 77 * p[2] as i32 + 128) >> 8)
-            .collect();
-        let mut border = Vec::with_capacity(2 * (w + h));
-        border.extend_from_slice(&gray[..w]);
-        border.extend_from_slice(&gray[(h - 1) * w..]);
-        for row in gray.chunks_exact(w) {
-            border.extend([row[0], row[w - 1]]);
-        }
-        let background = *border.select_nth_unstable(w + h).1;
-        let light = *gray.iter().max()? - background;
-        let dark = background - *gray.iter().min()?;
-        let contrast = light.max(dark);
-        if contrast < 5 {
-            return None;
-        }
-        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
-        for (i, value) in gray.iter_mut().enumerate() {
-            let ink = if light > dark {
-                *value - background
-            } else {
-                background - *value
-            };
-            *value = 255 - ink.max(0) * 255 / contrast;
-            if *value < 225 {
-                left = left.min(i % w);
-                right = right.max(i % w + 1);
-                top = top.min(i / w);
-                bottom = bottom.max(i / w + 1);
-            }
-        }
-        let width = right - left;
-        let height = bottom - top;
-        let single_line = (5..=42).contains(&height)
-            && width <= height * 10
-            && !(top..bottom.saturating_sub(2))
-                .any(|row| gray[row * w..(row + 3) * w].iter().all(|&v| v >= 225));
-        left = left.saturating_sub(1);
-        top = top.saturating_sub(1);
-        Some(Self {
-            gray,
-            stride: w,
-            left,
-            top,
-            width: (right + 1).min(w) - left,
-            height: (bottom + 1).min(h) - top,
-            single_line,
-        })
-    }
-
-    fn enlarge(&self, scale: usize, pad: usize) -> Image {
-        let width = self.width * scale + 2 * pad;
-        let height = self.height * scale + 2 * pad;
-        let mut pixels = vec![255; width * height * 4];
-        // 按像素中心做双线性插值。采样限制在原始选区内。
-        let span = 2 * scale;
-        let weights = |pos: usize, len: usize| {
-            let offset = (2 * pos + 1).saturating_sub(scale);
-            let start = offset / span;
-            (start, (start + 1).min(len - 1), (offset % span) as i32)
-        };
-        let denominator = span as i32;
-        let gray = &self.gray[self.top * self.stride + self.left..];
-        for y in 0..self.height * scale {
-            let (a, b, sy) = weights(y, self.height);
-            let row_a = &gray[a * self.stride..];
-            let row_b = &gray[b * self.stride..];
-            for x in 0..self.width * scale {
-                let (l, r, sx) = weights(x, self.width);
-                let top = row_a[l] * (denominator - sx) + row_a[r] * sx;
-                let bottom = row_b[l] * (denominator - sx) + row_b[r] * sx;
-                let shade =
-                    ((top * (denominator - sy) + bottom * sy) / (denominator * denominator)) as u8;
-                let i = ((y + pad) * width + x + pad) * 4;
-                pixels[i..i + 3].fill(shade);
-            }
-        }
-        Image {
-            width: width as i32,
-            height: height as i32,
-            pixels,
-        }
-    }
-}
-
 const LEFT_MARK: &str = "测试";
 const RIGHT_MARK: &str = "内容";
 
@@ -426,17 +336,18 @@ fn marked_line(line: &Image, font_height: i32, max: i32) -> Option<Image> {
 }
 
 fn clean_text(raw: &str) -> String {
-    // 中文引擎在相邻汉字之间加空格，保留英文单词之间的空格。
+    // 中文引擎在汉字和全角标点之间加空格，保留英文单词之间的空格。
     let han = |c: char| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}');
     let mut output = String::with_capacity(raw.len());
     let mut chars = raw.trim().chars().peekable();
-    let mut last_han = false;
+    let chinese = |c: char| han(c) || "，。、！？：；（）《》“”".contains(c);
+    let mut previous = false;
     while let Some(c) = chars.next() {
-        if c == ' ' && last_han && chars.peek().copied().is_some_and(han) {
+        if c == ' ' && previous && chars.peek().copied().is_some_and(chinese) {
             continue;
         }
         output.push(c);
-        last_han = han(c);
+        previous = chinese(c);
     }
     output
 }
@@ -449,56 +360,193 @@ fn between_markers(raw: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
-fn read_selection(engine: &Com<Ocr>, image: &Image, max: i32) -> Result<String, String> {
-    // 正常尺寸先保留原图的版面和颜色。限制重采样面积以控制长截图的内存占用。
-    let try_original = image.width >= 32 && image.height >= 32;
-    let small = image.pixels.len() <= 4 * 1024 * 256;
-    if try_original || !small {
-        let original = read_bitmap(engine, image)?;
-        if !original.is_empty() || !small {
-            return Ok(original);
+fn read_line(
+    engine: &Com<Ocr>,
+    image: &Image,
+    font_height: i32,
+    max: i32,
+) -> Result<String, String> {
+    if let Some(marked) = marked_line(image, font_height, max) {
+        let raw = read_bitmap(engine, &marked)?;
+        if let Some(text) = between_markers(&raw) {
+            return Ok(text.to_owned());
         }
+    }
+    read_bitmap(engine, image)
+}
+
+fn read_selection(engine: &Com<Ocr>, image: &Image, max: i32) -> Result<String, String> {
+    // 限制重采样的尺寸和像素数，过大的画面直接交给系统。
+    if image.pixels.len() > 4 * 2048 * 1024 {
+        return read_bitmap(engine, image);
     }
     let Some(crop) = TextCrop::from_image(image) else {
         return Ok(String::new());
     };
+    recognize_crop(engine, image, &crop, max)
+}
+
+fn recognize_crop(
+    engine: &Com<Ocr>,
+    image: &Image,
+    crop: &TextCrop,
+    max: i32,
+) -> Result<String, String> {
     let available = (max as usize).saturating_sub(48) / crop.width.max(crop.height);
-    if available == 0 {
+    if available == 0 || !(5..=42).contains(&crop.line_height) {
         return read_bitmap(engine, image);
     }
-    let scale = match crop.height {
-        0..=18 => 3,
-        19..=64 => 2,
+    let mut scale = match crop.line_height {
+        5..=17 => 3,
+        18..=26 => 2,
         _ => 1,
     }
     .min(available);
-    if crop.single_line {
-        let mut best = String::new();
-        // 若行宽明显大于已识别的字数，换一个倍率重试一次，减少短词漏字。
-        for factor in (scale.saturating_sub(1).max(1)..=scale).rev() {
-            let line = crop.enlarge(factor, factor * 3);
-            let font_height = ((crop.height - 1) * factor) as i32;
-            let Some(marked) = marked_line(&line, font_height, max) else {
-                continue;
-            };
-            let text = read_bitmap(engine, &marked)?;
-            let Some(result) = between_markers(&text) else {
-                continue;
-            };
-            let count = result.chars().count();
-            if count > best.chars().count() {
-                best = result.to_owned();
-            }
-            if (count + 1) * crop.height > crop.width {
-                break;
-            }
+    while scale > 1 && crop.width * crop.height * scale * scale > 4 * 1024 * 1024 {
+        scale -= 1;
+    }
+    let order = (scale == 3).then(|| crop.subpixel_order(image)).flatten();
+    if order.is_none() && crop.line_height >= 11 {
+        scale = scale.min(2);
+    }
+    let recognize = |factor: usize, channels: Option<[usize; 3]>| {
+        let pad = if crop.single_line { factor * 3 } else { 24 };
+        let enhanced = match channels {
+            Some(order) => crop.subpixels(image, order, pad),
+            None => crop.enlarge(factor, pad),
+        };
+        if crop.single_line {
+            read_line(engine, &enhanced, ((crop.height - 1) * factor) as i32, max)
+        } else {
+            read_bitmap(engine, &enhanced)
         }
-        if !best.is_empty() {
-            return Ok(best);
+    };
+
+    let mut best = recognize(scale, order)?;
+    if !crop.single_line {
+        return read_block(engine, image, crop, max, best);
+    }
+    if crop.width > 600 || crop.line_height > 24 {
+        return if best.is_empty() {
+            read_bitmap(engine, image)
+        } else {
+            Ok(best)
+        };
+    }
+    // 仅在界面短行上核对字形。其他字体即使无法复现，也不按字数盲目偏向较长的一次。
+    if crop.ui_match(&best) {
+        return Ok(best);
+    }
+    // 识别器偶尔将紧邻的数字断开，仅在合并后的整行与像素吻合时去掉空格。
+    if best
+        .as_bytes()
+        .windows(3)
+        .any(|v| v[0].is_ascii_digit() && v[1] == b' ' && v[2].is_ascii_digit())
+    {
+        let bytes = best.as_bytes();
+        let joined: String = best
+            .char_indices()
+            .filter_map(|(i, c)| {
+                let gap = c == ' '
+                    && i > 0
+                    && bytes[i - 1].is_ascii_digit()
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+                (!gap).then_some(c)
+            })
+            .collect();
+        if crop.ui_match(&joined) {
+            return Ok(joined);
         }
     }
-    let enhanced = crop.enlarge(scale, 24);
-    read_bitmap(engine, &enhanced)
+    let retry = if scale == 3 {
+        2
+    } else if scale == 2 && available >= 3 {
+        3
+    } else {
+        1
+    };
+    let other = recognize(retry, None)?;
+    if other != best && crop.ui_match(&other) {
+        return Ok(other);
+    }
+    if best.is_empty() {
+        best = other;
+    }
+    if best.is_empty() && scale > 1 && retry != 1 {
+        best = recognize(1, None)?;
+    }
+    if best.chars().any(|c| c.is_ascii_alphanumeric()) && available >= 2 {
+        // 中文定位字对英文和数字有时反而造成干扰，使用纯灰度行交叉核对。
+        let plain = read_bitmap(engine, &crop.enlarge(2, 24))?;
+        if plain != best && crop.ui_match(&plain) {
+            return Ok(plain);
+        }
+    }
+    if image.width >= 32 && image.height >= 32 {
+        let plain = read_bitmap(engine, image)?;
+        if best.is_empty() || (plain != best && crop.ui_match(&plain)) {
+            return Ok(plain);
+        }
+    }
+    Ok(crop.numeric_tail(&best).unwrap_or(best))
+}
+
+fn read_block(
+    engine: &Com<Ocr>,
+    image: &Image,
+    crop: &TextCrop,
+    max: i32,
+    best: String,
+) -> Result<String, String> {
+    let count = crop.bands.len();
+    let short = (2..=5).contains(&count)
+        && image.width <= 640
+        && crop.bands.iter().all(|r| (5..=24).contains(&r.len()));
+    let enhanced: Vec<_> = best.lines().collect();
+    let incomplete = enhanced.len() < count;
+    if !incomplete && (!short || crop.line_height < 14) {
+        return Ok(best);
+    }
+    let original = read_bitmap(engine, image)?;
+    let raw: Vec<_> = original.lines().collect();
+    // 简短列表可能只返回其中一行。按原图的空行拆分，全部有结果才替换整段。
+    if short && (incomplete || (original != best && raw.len() == count && enhanced.len() == count))
+    {
+        let stride = image.width as usize * 4;
+        let mut lines = Vec::with_capacity(count);
+        for (i, band) in crop.bands.iter().enumerate() {
+            let top = band.start.saturating_sub(2);
+            let bottom = (band.end + 2).min(image.height as usize);
+            let row = Image {
+                width: image.width,
+                height: (bottom - top) as i32,
+                pixels: image.pixels[top * stride..bottom * stride].to_vec(),
+            };
+            let Some(line) = TextCrop::from_image(&row).filter(|c| c.single_line) else {
+                break;
+            };
+            let word = if raw.len() == count && line.ui_match(raw[i]) {
+                raw[i].to_owned()
+            } else if incomplete {
+                // 已确认只剩一个文字带，不会再次分行。
+                recognize_crop(engine, &row, &line, max)?
+            } else {
+                enhanced[i].to_owned()
+            };
+            if word.is_empty() {
+                break;
+            }
+            lines.push(word);
+        }
+        if lines.len() == count {
+            return Ok(lines.join("\r\n"));
+        }
+    }
+    Ok(if raw.len() > enhanced.len() {
+        original
+    } else {
+        best
+    })
 }
 
 impl ImageRecognizer for WindowsOcr {
@@ -566,18 +614,37 @@ fn read_bitmap(engine: &Com<Ocr>, image: &Image) -> Result<String, String> {
         let result = Com::<OcrResult>::receive("读取识别结果失败", |out| {
             (operation.vt().results)(operation.raw(), out)
         })?;
-        let mut text = HString(ptr::null_mut());
-        check(
-            (result.vt().text)(result.raw(), &mut text.0),
-            "读取识别文字失败",
-        )?;
-        let mut length = 0;
-        let chars = WindowsGetStringRawBuffer(text.0, &mut length);
-        if length == 0 || chars.is_null() {
-            return Ok(String::new());
+        // OcrResult.Text 会把相邻行连在一起，逐行读取以保留段落边界。
+        let lines = Com::<OcrLines>::receive("读取文字行失败", |out| {
+            (result.vt().lines)(result.raw(), out)
+        })?;
+        let mut count = 0;
+        check((lines.vt().size)(lines.raw(), &mut count), "读取行数失败")?;
+        let mut output = String::new();
+        for i in 0..count {
+            let line = Com::<OcrLine>::receive("读取文字行失败", |out| {
+                (lines.vt().at)(lines.raw(), i, out)
+            })?;
+            let mut text = HString(ptr::null_mut());
+            check(
+                (line.vt().text)(line.raw(), &mut text.0),
+                "读取识别文字失败",
+            )?;
+            let mut length = 0;
+            let chars = WindowsGetStringRawBuffer(text.0, &mut length);
+            if length == 0 || chars.is_null() {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(std::slice::from_raw_parts(chars, length as usize));
+            let cleaned = clean_text(&raw);
+            if !cleaned.is_empty() {
+                if !output.is_empty() {
+                    output.push_str("\r\n");
+                }
+                output.push_str(&cleaned);
+            }
         }
-        let text = String::from_utf16_lossy(std::slice::from_raw_parts(chars, length as usize));
-        Ok(clean_text(&text))
+        Ok(output)
     }
 }
 
@@ -630,6 +697,57 @@ mod tests {
                 height,
                 pixels,
             }
+        }
+    }
+
+    #[test]
+    fn light_and_dark_ui_text_are_checked_against_the_actual_glyphs() {
+        for dark in [false, true] {
+            let img = sample("复制路径", 112, dark);
+            let crop = TextCrop::from_image(&img).unwrap();
+            assert!(crop.ui_match("复制路径"));
+            assert!(!crop.ui_match("复制名称"));
+            assert!(!crop.ui_match("复制径"));
+        }
+        assert_eq!(clean_text(" 文 件 ， 保 存 ！ "), "文件，保存！");
+        assert_eq!(
+            clean_text("版本 1.2 和 Hello World"),
+            "版本 1.2 和 Hello World"
+        );
+    }
+
+    #[test]
+    #[ignore = "实调简体中文 Windows OCR，需安装简体中文语言包"]
+    fn windows_ocr_restores_low_contrast_small_lines_and_line_breaks() {
+        for (dpi, dark, low) in [(96, true, true), (112, false, false)] {
+            let words = ["快捷启动", "文件搜索", "复制路径"];
+            let lines = words.map(|text| sample(text, dpi, dark));
+            let width = lines.iter().map(|line| line.width).max().unwrap() + 32;
+            let height = lines.iter().map(|line| line.height).sum::<i32>() + 32;
+            let mut pixels = lines[0].pixels[..4].repeat((width * height) as usize);
+            let mut y = 16;
+            for line in lines {
+                for row in line.pixels.chunks_exact((line.width * 4) as usize) {
+                    let start = ((y * width + 16) * 4) as usize;
+                    pixels[start..start + row.len()].copy_from_slice(row);
+                    y += 1;
+                }
+            }
+            if low {
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    for v in &mut px[..3] {
+                        *v = 88 + *v / 4;
+                    }
+                }
+            }
+            let img = Image {
+                width,
+                height,
+                pixels,
+            };
+            let crop = TextCrop::from_image(&img).unwrap();
+            assert_eq!(crop.bands.len(), 3);
+            assert_eq!(WindowsOcr.recognize(&img).unwrap(), words.join("\r\n"));
         }
     }
 

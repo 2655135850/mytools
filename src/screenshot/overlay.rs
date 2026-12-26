@@ -192,12 +192,11 @@ impl ScreenBuffers {
         }
     }
     fn detect(&self, detector: &mut RectDetector, pt: POINT) -> RECT {
-        let clip = detector.hit_test(pt.x, pt.y);
         // 原图是自顶向下的 BGRA DIB，BitBlt 后已同步，整个冻结期间只读，随 self 释放。
         let data = unsafe {
             std::slice::from_raw_parts(self.orig_bits, self.width as usize * self.height as usize)
         };
-        super::visual::refine(data, detector.virtual_rect(), clip, pt)
+        detector.hit_test(data, pt)
     }
 }
 
