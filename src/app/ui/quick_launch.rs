@@ -452,7 +452,10 @@ thread_local! {
     static QUICK_STATE: RefCell<Option<QuickLaunchState>> = const { RefCell::new(None) };
 }
 
-pub fn create() -> Result<HWND, String> {
+pub fn ensure_created() -> Result<(), String> {
+    if QUICK_STATE.with(|slot| slot.borrow().is_some()) {
+        return Ok(());
+    }
     let class_w = to_wide(CLASS_NAME);
     let hinstance = module_handle();
 
@@ -521,7 +524,7 @@ pub fn create() -> Result<HWND, String> {
             *slot.borrow_mut() = Some(state);
         });
 
-        Ok(hwnd)
+        Ok(())
     }
 }
 
@@ -627,10 +630,11 @@ pub fn hide() {
     }
 }
 
-pub fn destroy_state() {
-    QUICK_STATE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub fn destroy() {
+    let state = QUICK_STATE.with(|slot| slot.borrow_mut().take());
+    if let Some(state) = state {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+    }
 }
 
 fn trigger_launch_at(idx: usize) {

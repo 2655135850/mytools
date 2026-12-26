@@ -46,8 +46,8 @@
 
 ### 仓库与当前状态
 
-- 项目根目录为独立 Git 仓库（默认分支 `master`），已初始化单 crate Rust 工程（`Cargo.toml`、`edition = "2024"`），目标工具链为 `x86_64-pc-windows-gnu`。
-- 主体程序（`src/app/`）核心闭环与全自定义键盘/鼠标（含侧键）触发体系已实现；截图模块（`src/screenshot/`）已实现首个核心动作（自动识别窗口/控件矩形框 + 点击长按手动拖拽框选，`Esc` 退出任意模式；暂不添加保存/复制/标注等后续功能）。
+- 项目为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 `mytools` 单二进制 crate，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
+- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。截图模块支持自动识框、手动框选、可编辑矩形标注、PNG 保存、复制、贴图、可调速长截图与系统离线 OCR。在线识别与图片翻译保留接口，详见[截图模块设计](docs/03-screenshot/01-capture.md)。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
 ### 目录分工
@@ -57,24 +57,30 @@
 | `Cargo.toml`、`.cargo/config.toml` | Rust 单 `.exe` 工程清单与 `windows-gnu` 自包含链接配置 | 已初始化 |
 | `src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [src/main.rs](src/main.rs) · `main` |
 | `src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [src/app/mod.rs](src/app/mod.rs) · `run`, `build_registry` |
-| `src/screenshot/` | 截图工具模块（与 `app` 同级；已实现设置入口、启用开关、组合键启动、自动识框与手动拖拽选区，`Esc` 退出） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
+| `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
+
+截图模块实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对 `ScreenshotTool` 及 `close_if_active` 的调用。
 
 ### 硬性开发约束
 
+- **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。除非用户明确要求，无需保留旧接口、适配旧配置或旧数据，也无需编写迁移逻辑或旧版本兼容性测试。
 - **技术栈与形态**：使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能；目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
 - **严格模块目录管理**：严格遵守“一个模块一个目录”。主体程序位于 `src/app/`，其余工具模块统一与 `app` 同级放在 `src/<模块名>/`。除单 crate 必需的 `src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
-- **范围边界**：当前阶段工具目录仅预留 `src/screenshot/`；未经用户明确要求，不得擅自规划、预设或新建其他后续工具目录与代码骨架。
+- **范围边界**。当前唯一的工具模块是 `src/screenshot/`。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
 - **极简配置与界面**：用户区只允许存在唯一规范配置文件 `%APPDATA%\mytools\config.json`，严禁在其他位置产生垃圾配置；本体设置界面与各工具配置界面共用同一套统一配置窗口引擎（`src/app/ui/config_window.rs`）。
 
 ### 构建与验证
 
 所有命令均在项目根目录（`c:\Users\SGKJ\Desktop\Pan_Work\Temp\mytools`）执行；`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
 
-- 类型检查：`cargo check`
-- 单元测试：`cargo test`
-- 调试构建：`cargo build`（生成 `target/debug/mytools.exe`；若后台已运行 `mytools.exe`，重新构建前需先从托盘退出）
-- 单文件发布构建（仅用户明确要求时执行，默认不打包）：`cargo build --release`
+本机在当前 PowerShell 会话先设置 `$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'`，再按顺序验证。
+
+1. 运行 `cargo check` 检查类型。
+2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
+3. 运行 `cargo build` 构建调试版，产物为构建目录内的 `debug\mytools.exe`。重新链接正在运行的版本前从托盘退出。
+
+默认不打包。只有用户明确要求发布构建时才执行 `cargo build --release`。
 
 ## 技能索引
 

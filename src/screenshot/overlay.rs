@@ -1,28 +1,40 @@
+use super::geometry::{
+    ResizeHandle, apply_move, apply_resize, handle_points, hit_test_handle, rect_from_points,
+};
+use super::toolbar::{self, Action, Ink, InkView, Toolbar};
+use super::{output, pin, recognition, scroll};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::ptr;
+use std::time::Duration;
+use windows_sys::Win32::Graphics::Gdi::{BLACKNESS, BLENDFUNCTION, GdiAlphaBlend, PatBlt};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDC_HAND, SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED,
+};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleDC,
     CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, EndPaint, GetDC, HBITMAP, HDC, InvalidateRect, PAINTSTRUCT,
-    PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
+    DT_VCENTER, DeleteDC, DeleteObject, EndPaint, GdiFlush, GetDC, HBITMAP, HDC, InvalidateRect,
+    PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GetCursorPos, HHOOK, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, KBDLLHOOKSTRUCT, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOW,
-    SetCursor, SetForegroundWindow, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, GetCursorPos, HHOOK, IDC_CROSS, IDC_SIZEALL, KBDLLHOOKSTRUCT, LoadCursorW,
+    PostMessageW, RegisterClassExW, SW_SHOW, SetCursor, SetForegroundWindow, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
-use crate::app::theme::{
-    FontSet, draw_text, fill_round_rect, measure_text_width, rgb, scale,
-};
+use crate::app::theme::{FontSet, draw_text, fill_round_rect, measure_text_width, rgb, scale};
 use crate::app::ui::{module_handle, to_wide, window_dpi};
 use crate::screenshot::detect::{RectDetector, contains_point, rect_eq, rect_height, rect_width};
 
@@ -34,18 +46,6 @@ const ACCENT_BORDER: u32 = rgb(14, 165, 233); // 高对比天蓝，明暗背景�
 const HUD_BG: u32 = rgb(24, 24, 27);
 const HUD_TEXT: u32 = rgb(250, 250, 250);
 const HANDLE_FILL: u32 = rgb(255, 255, 255);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResizeHandle {
-    NorthWest,
-    North,
-    NorthEast,
-    East,
-    SouthEast,
-    South,
-    SouthWest,
-    West,
-}
 
 #[derive(Clone, Copy)]
 enum CaptureMode {
@@ -94,6 +94,7 @@ struct ScreenBuffers {
     width: i32,
     height: i32,
     orig_dc: HDC,
+    orig_bits: *const u32,
     orig_bmp: HBITMAP,
     orig_old: *mut core::ffi::c_void,
     dim_dc: HDC,
@@ -134,29 +135,32 @@ impl ScreenBuffers {
                 vrect.top,
                 SRCCOPY | CAPTUREBLT,
             );
-            if blit_ok == 0 {
+            if blit_ok == 0 || GdiFlush() == 0 {
                 cleanup_surface(orig_dc, orig_bmp, orig_old);
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return Err("抓取屏幕图像失败".to_string());
             }
 
-            let Some((dim_dc, dim_bmp, dim_old, dim_bits)) =
-                create_dib_surface(screen_dc, width, height)
+            let Some((dim_dc, dim_bmp, dim_old, _)) = create_dib_surface(screen_dc, width, height)
             else {
                 cleanup_surface(orig_dc, orig_bmp, orig_old);
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return Err("创建截图遮罩缓冲失败".to_string());
             };
 
-            // 单遍极速暗化所有像素（约 55% 亮度），避免依赖 msimg32 AlphaBlend。
-            let pixel_count = (width as usize) * (height as usize);
-            let src = std::slice::from_raw_parts(orig_bits as *const u32, pixel_count);
-            let dst = std::slice::from_raw_parts_mut(dim_bits as *mut u32, pixel_count);
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                let b = ((s & 0xFF) * 140) >> 8;
-                let g = (((s >> 8) & 0xFF) * 140) >> 8;
-                let r = (((s >> 16) & 0xFF) * 140) >> 8;
-                *d = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            // 在黑底上混合冻结画面，避免调试构建在 UI 线程逐像素计算暗化。
+            PatBlt(dim_dc, 0, 0, width, height, BLACKNESS);
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 140,
+                AlphaFormat: 0,
+            };
+            if GdiAlphaBlend(
+                dim_dc, 0, 0, width, height, orig_dc, 0, 0, width, height, blend,
+            ) == 0
+            {
+                BitBlt(dim_dc, 0, 0, width, height, orig_dc, 0, 0, SRCCOPY);
             }
 
             let Some((back_dc, back_bmp, back_old, _)) =
@@ -175,6 +179,7 @@ impl ScreenBuffers {
                 width,
                 height,
                 orig_dc,
+                orig_bits: orig_bits.cast(),
                 orig_bmp,
                 orig_old,
                 dim_dc,
@@ -185,6 +190,14 @@ impl ScreenBuffers {
                 back_old,
             })
         }
+    }
+    fn detect(&self, detector: &mut RectDetector, pt: POINT) -> RECT {
+        let clip = detector.hit_test(pt.x, pt.y);
+        // 原图是自顶向下的 BGRA DIB，BitBlt 后已同步，整个冻结期间只读，随 self 释放。
+        let data = unsafe {
+            std::slice::from_raw_parts(self.orig_bits, self.width as usize * self.height as usize)
+        };
+        super::visual::refine(data, detector.virtual_rect(), clip, pt)
     }
 }
 
@@ -199,7 +212,7 @@ impl Drop for ScreenBuffers {
     }
 }
 
-unsafe fn create_dib_surface(
+pub(super) unsafe fn create_dib_surface(
     ref_dc: HDC,
     width: i32,
     height: i32,
@@ -237,7 +250,7 @@ unsafe fn create_dib_surface(
     }
 }
 
-unsafe fn cleanup_surface(dc: HDC, bmp: HBITMAP, old: *mut core::ffi::c_void) {
+pub(super) unsafe fn cleanup_surface(dc: HDC, bmp: HBITMAP, old: *mut core::ffi::c_void) {
     unsafe {
         if !dc.is_null() {
             SelectObject(dc, old);
@@ -259,9 +272,20 @@ struct OverlayState {
     detector: RectDetector,
     mode: CaptureMode,
     esc_hook: HHOOK,
+    save_folder: Option<PathBuf>,
+    scroll_interval: Duration,
+    ink: Ink,
+    pressed: Option<Action>,
+    scroll: Option<scroll::Session>,
+    long_image: Option<output::Image>,
+    notice: Option<String>,
 }
 
 impl OverlayState {
+    fn detect_at(&mut self, pt: POINT) -> RECT {
+        self.buffers.detect(&mut self.detector, pt)
+    }
+
     fn to_local_rect(&self, screen_rc: RECT) -> RECT {
         RECT {
             left: screen_rc.left - self.vrect.left,
@@ -283,6 +307,62 @@ impl OverlayState {
             x: pt.x.clamp(self.vrect.left, self.vrect.right),
             y: pt.y.clamp(self.vrect.top, self.vrect.bottom),
         }
+    }
+
+    fn monitor(&self) -> RECT {
+        toolbar::monitor_bounds(self.mode.active_rect(), self.vrect)
+    }
+
+    fn toolbar(&self) -> Option<Toolbar> {
+        if !matches!(self.mode, CaptureMode::Selected { .. }) {
+            return None;
+        }
+        Some(Toolbar::new(
+            self.to_local_rect(self.mode.active_rect()),
+            self.to_local_rect(self.monitor()),
+            self.dpi,
+        ))
+    }
+
+    fn fixed_selection(&self) -> bool {
+        self.long_image.is_some() || self.ink.tool.is_some() || self.ink.marked()
+    }
+
+    fn image_size(&self) -> (i32, i32) {
+        let rect = self.mode.active_rect();
+        self.long_image
+            .as_ref()
+            .map(|img| (img.width, img.height))
+            .unwrap_or((rect_width(rect), rect_height(rect)))
+    }
+
+    fn ink_view(&self) -> InkView {
+        let (width, height) = self.image_size();
+        InkView {
+            rect: self.mode.active_rect(),
+            width,
+            height,
+            dpi: self.dpi,
+        }
+    }
+
+    fn export(&self, action: Action) -> Result<output::Image, String> {
+        let rc = self.to_local_rect(self.mode.active_rect());
+        let mut image = if let Some(image) = &self.long_image {
+            image.clone()
+        } else {
+            output::from_dc(
+                self.buffers.orig_dc,
+                rc.left,
+                rc.top,
+                rect_width(rc),
+                rect_height(rc),
+            )?
+        };
+        if action != Action::Pin {
+            self.ink.apply(&mut image);
+        }
+        Ok(image)
     }
 
     fn paint(&self, paint_hdc: HDC) {
@@ -313,6 +393,18 @@ impl OverlayState {
                     SRCCOPY,
                 );
 
+                if let Some(image) = &self.long_image {
+                    image.paint(dc, sel.left, sel.top, sel_w, sel_h);
+                }
+                let (iw, ih) = self.image_size();
+                self.ink.paint(
+                    dc,
+                    InkView {
+                        rect: sel,
+                        ..self.ink_view()
+                    },
+                );
+
                 // 3. 绘制 2px 清晰边框（满屏矩形内缩 1px，避免贴边时半像素裁切）
                 let border_w = scale(2, self.dpi).max(2);
                 let pen = CreatePen(PS_SOLID as i32, border_w, ACCENT_BORDER);
@@ -331,7 +423,7 @@ impl OverlayState {
                 DeleteObject(pen as _);
 
                 // 4. 在选区确认/调整状态下绘制 8 个极简微调手柄
-                if self.mode.show_handles() {
+                if self.mode.show_handles() && !self.fixed_selection() {
                     let hs = scale(4, self.dpi).max(3);
                     let hpen = CreatePen(PS_SOLID as i32, 1, ACCENT_BORDER);
                     let hbrush = CreateSolidBrush(HANDLE_FILL);
@@ -346,17 +438,29 @@ impl OverlayState {
                     DeleteObject(hpen as _);
                 }
 
-                // 5. 极简尺寸与状态小标牌（不含保存/复制/标注等未要求功能）
+                // 尺寸按导出图像的实际像素显示。
                 let mode_tag = match self.mode {
                     CaptureMode::AutoDetect { .. } | CaptureMode::PressPending { .. } => {
-                        "自动识框 · 点击确认或拖拽框选 · Esc 退出"
+                        "单击选中 · 双击贴图 · 拖拽框选 · Esc 退出"
                     }
                     CaptureMode::Dragging { .. } => "拖拽框选 · 松开确认 · Esc 退出",
+                    CaptureMode::Selected { .. } if self.notice.is_some() => {
+                        self.notice.as_deref().unwrap_or_default()
+                    }
+                    CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Box) => {
+                        "拖动矩形移动 · 拖动控制点缩放 · Ctrl+Z 撤销"
+                    }
+                    CaptureMode::Selected { .. } if self.ink.tool.is_some() => {
+                        "拖动绘制 · Ctrl+Z 撤销"
+                    }
+                    CaptureMode::Selected { .. } if self.fixed_selection() => {
+                        "双击贴图 · Enter 复制 · Ctrl+S 保存 · 右键重选"
+                    }
                     CaptureMode::Selected { .. }
                     | CaptureMode::Moving { .. }
-                    | CaptureMode::Resizing { .. } => "已选区 · 拖拽可微调 · 右键重选 · Esc 退出",
+                    | CaptureMode::Resizing { .. } => "双击贴图 · 拖拽微调 · 右键重选 · Esc 退出",
                 };
-                let label = format!("{sel_w} × {sel_h}  |  {mode_tag}");
+                let label = format!("{iw} × {ih}  |  {mode_tag}");
                 let pad_x = scale(9, self.dpi);
                 let hud_h = scale(24, self.dpi);
                 let hud_w = measure_text_width(dc, &label, self.fonts.caption) + pad_x * 2;
@@ -385,6 +489,16 @@ impl OverlayState {
                 );
             }
 
+            if let Some(bar) = self.toolbar() {
+                bar.paint(
+                    dc,
+                    &self.fonts,
+                    self.dpi,
+                    &self.ink,
+                    self.long_image.is_some(),
+                );
+            }
+
             // 6. 整帧拷贝到窗口 DC
             BitBlt(paint_hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
         }
@@ -409,10 +523,20 @@ thread_local! {
 }
 
 /// 启动截图选区动作（自动识框 + 点击长按手动拖拽；Esc 随时退出任意模式）。
-pub fn start_capture() -> Result<(), String> {
+pub fn start_capture(
+    save_folder: Option<PathBuf>,
+    scroll_interval: Duration,
+) -> Result<(), String> {
     // 若已在截图模式中，直接聚焦已有覆盖层，避免重复堆叠。
     let already_open = ACTIVE_OVERLAY_HWND.with(|h| *h.borrow());
     if !already_open.is_null() {
+        if OVERLAY_STATE.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .is_none_or(|s| s.as_ref().is_some_and(|s| s.scroll.is_some()))
+        }) {
+            return Ok(());
+        }
         unsafe {
             SetForegroundWindow(already_open);
             SetFocus(already_open);
@@ -429,11 +553,14 @@ pub fn start_capture() -> Result<(), String> {
     let vrect = detector.virtual_rect();
     let buffers = ScreenBuffers::capture(vrect)?;
 
-    let mut cursor = POINT { x: vrect.left, y: vrect.top };
+    let mut cursor = POINT {
+        x: vrect.left,
+        y: vrect.top,
+    };
     unsafe {
         GetCursorPos(&mut cursor);
     }
-    let initial_rect = detector.hit_test(cursor.x, cursor.y);
+    let initial_rect = buffers.detect(&mut detector, cursor);
 
     // 2. 创建跨全虚拟屏幕的顶层无边框覆盖层。
     let class_w = to_wide(OVERLAY_CLASS_NAME);
@@ -443,7 +570,7 @@ pub fn start_capture() -> Result<(), String> {
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(overlay_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -476,10 +603,12 @@ pub fn start_capture() -> Result<(), String> {
         }
 
         let dpi = window_dpi(hwnd);
-        // 仅在截图覆盖层存活期间安装轻量级键盘钩子，确保任意状态按 Esc 都能 100% 退出。
+        // 钩子随截图会话释放，长截图隐藏覆盖层时也能响应 Esc。
         let esc_hook =
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(esc_keyboard_hook_proc), hinstance, 0);
 
+        detector.attach(hwnd);
+        PostMessageW(hwnd, super::detect::WM_DETECTION_READY, 0, 0);
         let state = OverlayState {
             dpi,
             fonts: FontSet::new(dpi),
@@ -488,6 +617,13 @@ pub fn start_capture() -> Result<(), String> {
             detector,
             mode: CaptureMode::AutoDetect { rect: initial_rect },
             esc_hook,
+            save_folder,
+            scroll_interval,
+            ink: Ink::default(),
+            pressed: None,
+            scroll: None,
+            long_image: None,
+            notice: None,
         };
 
         OVERLAY_STATE.with(|slot| {
@@ -518,111 +654,9 @@ pub fn close_capture() {
     }
 }
 
-fn rect_from_points(a: POINT, b: POINT) -> RECT {
-    RECT {
-        left: a.x.min(b.x),
-        top: a.y.min(b.y),
-        right: a.x.max(b.x),
-        bottom: a.y.max(b.y),
-    }
-}
-
-fn handle_points(rc: RECT) -> [(ResizeHandle, POINT); 8] {
-    let mx = (rc.left + rc.right) / 2;
-    let my = (rc.top + rc.bottom) / 2;
-    [
-        (ResizeHandle::NorthWest, POINT { x: rc.left, y: rc.top }),
-        (ResizeHandle::North, POINT { x: mx, y: rc.top }),
-        (ResizeHandle::NorthEast, POINT { x: rc.right, y: rc.top }),
-        (ResizeHandle::East, POINT { x: rc.right, y: my }),
-        (ResizeHandle::SouthEast, POINT { x: rc.right, y: rc.bottom }),
-        (ResizeHandle::South, POINT { x: mx, y: rc.bottom }),
-        (ResizeHandle::SouthWest, POINT { x: rc.left, y: rc.bottom }),
-        (ResizeHandle::West, POINT { x: rc.left, y: my }),
-    ]
-}
-
-fn hit_test_handle(rc: RECT, pt: POINT, radius: i32) -> Option<ResizeHandle> {
-    for (handle, hp) in handle_points(rc) {
-        if (pt.x - hp.x).abs() <= radius && (pt.y - hp.y).abs() <= radius {
-            return Some(handle);
-        }
-    }
-    None
-}
-
-fn apply_resize(orig: RECT, handle: ResizeHandle, pt: POINT, bounds: RECT) -> RECT {
-    let px = pt.x.clamp(bounds.left, bounds.right);
-    let py = pt.y.clamp(bounds.top, bounds.bottom);
-    let mut left = orig.left;
-    let mut top = orig.top;
-    let mut right = orig.right;
-    let mut bottom = orig.bottom;
-
-    match handle {
-        ResizeHandle::NorthWest => {
-            left = px;
-            top = py;
-        }
-        ResizeHandle::North => {
-            top = py;
-        }
-        ResizeHandle::NorthEast => {
-            right = px;
-            top = py;
-        }
-        ResizeHandle::East => {
-            right = px;
-        }
-        ResizeHandle::SouthEast => {
-            right = px;
-            bottom = py;
-        }
-        ResizeHandle::South => {
-            bottom = py;
-        }
-        ResizeHandle::SouthWest => {
-            left = px;
-            bottom = py;
-        }
-        ResizeHandle::West => {
-            left = px;
-        }
-    }
-
-    RECT {
-        left: left.min(right),
-        top: top.min(bottom),
-        right: left.max(right),
-        bottom: top.max(bottom),
-    }
-}
-
-fn apply_move(orig: RECT, down_pt: POINT, cur_pt: POINT, bounds: RECT) -> RECT {
-    let w = rect_width(orig);
-    let h = rect_height(orig);
-    let dx = cur_pt.x - down_pt.x;
-    let dy = cur_pt.y - down_pt.y;
-    let max_left = (bounds.right - w).max(bounds.left);
-    let max_top = (bounds.bottom - h).max(bounds.top);
-    let left = (orig.left + dx).clamp(bounds.left, max_left);
-    let top = (orig.top + dy).clamp(bounds.top, max_top);
-    RECT {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
-    }
-}
-
 fn cursor_for_selected_point(rc: RECT, pt: POINT, radius: i32) -> *const u16 {
     if let Some(handle) = hit_test_handle(rc, pt, radius) {
-        return match handle {
-            ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
-            ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
-            ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
-            ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
-        };
+        return handle.cursor();
     }
     if contains_point(rc, pt.x, pt.y) {
         IDC_SIZEALL
@@ -654,6 +688,138 @@ unsafe extern "system" fn esc_keyboard_hook_proc(
     unsafe { CallNextHookEx(ptr::null_mut(), n_code, wparam, lparam) }
 }
 
+fn redraw(hwnd: HWND) {
+    unsafe {
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+fn run_action(hwnd: HWND, action: Action) -> Result<(), String> {
+    let payload = OVERLAY_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if !matches!(state.mode, CaptureMode::Selected { .. })
+            || state.scroll.is_some()
+            || state.ink.drawing()
+        {
+            return None;
+        }
+        state.notice = None;
+        match action {
+            Action::Pen | Action::Box => {
+                state
+                    .ink
+                    .set_tool((state.ink.tool != Some(action)).then_some(action));
+                None
+            }
+            Action::Undo => {
+                state.ink.undo();
+                None
+            }
+            Action::Scroll if state.long_image.is_some() || state.ink.marked() => {
+                state.notice = Some("请在涂鸦前开始长截图，右键可重选".into());
+                None
+            }
+            _ => Some((
+                state.export(action),
+                state.mode.active_rect(),
+                state.save_folder.clone(),
+                state.scroll_interval,
+                if action == Action::Pin {
+                    state.ink.for_pin()
+                } else {
+                    Ink::default()
+                },
+            )),
+        }
+    });
+    redraw(hwnd);
+    let Some((image, rect, folder, scroll_interval, pin_ink)) = payload else {
+        return Ok(());
+    };
+    let image = image?;
+    match action {
+        Action::Save => {
+            output::save_to_folder(&image, folder.as_deref())?;
+        }
+        Action::Copy => output::copy(hwnd, &image)?,
+        Action::Pin => pin::show(image, rect.left, rect.top, folder, pin_ink)?,
+        Action::Ocr => recognition::copy_text_async(image)?,
+        Action::Scroll => {
+            let session = scroll::Session::start(hwnd, rect, image, scroll_interval)?;
+            OVERLAY_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.scroll = Some(session);
+                }
+            });
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
+    close_capture();
+    Ok(())
+}
+
+fn activate(hwnd: HWND, action: Action) {
+    if let Err(err) = run_action(hwnd, action) {
+        OVERLAY_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.notice = Some(err);
+            }
+        });
+        redraw(hwnd);
+    }
+}
+
+fn finish_scroll(hwnd: HWND, copy: bool) {
+    let session =
+        OVERLAY_STATE.with(|slot| slot.borrow_mut().as_mut().and_then(|s| s.scroll.take()));
+    let Some(session) = session else {
+        return;
+    };
+    let image = session.finish();
+    // 直接复制原尺寸拼接结果。剪贴板被占用时保留长图，让用户可在编辑界面重试。
+    let notice = if copy {
+        match output::copy(hwnd, &image) {
+            Ok(()) => {
+                close_capture();
+                return;
+            }
+            Err(message) => Some(message),
+        }
+    } else {
+        None
+    };
+    OVERLAY_STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            let bounds = state.monitor();
+            let pad = scale(48, state.dpi)
+                .min(rect_height(bounds) / 4)
+                .min(rect_width(bounds) / 4);
+            let area = RECT {
+                left: bounds.left + pad,
+                right: bounds.right - pad,
+                top: bounds.top + pad,
+                bottom: bounds.bottom - pad,
+            };
+            let rect = toolbar::fit_image(area, image.width, image.height);
+            state.mode = CaptureMode::Selected { rect };
+            state.ink = Ink::default();
+            state.long_image = Some(image);
+            state.notice = notice;
+        }
+    });
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+    redraw(hwnd);
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -661,6 +827,35 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        super::detect::WM_DETECTION_READY => {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            let changed = OVERLAY_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(state) = guard.as_mut()
+                    && let CaptureMode::AutoDetect { rect } = state.mode
+                {
+                    let next = state.detect_at(pt);
+                    state.mode = CaptureMode::AutoDetect { rect: next };
+                    return !rect_eq(next, rect);
+                }
+                false
+            });
+            if changed {
+                redraw(hwnd);
+            }
+            0
+        }
+        scroll::WM_SCROLL_DONE | scroll::WM_SCROLL_COPY => {
+            finish_scroll(hwnd, msg == scroll::WM_SCROLL_COPY);
+            0
+        }
+        scroll::WM_SCROLL_CANCEL => {
+            close_capture();
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             unsafe {
@@ -680,6 +875,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                 close_capture();
                 return 0;
             }
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            let action = match (wparam as u16, ctrl) {
+                (VK_RETURN, _) | (0x43, true) => Some(Action::Copy),
+                (0x53, true) => Some(Action::Save),
+                (0x5a, true) => Some(Action::Undo),
+                _ => None,
+            };
+            if let Some(action) = action {
+                activate(hwnd, action);
+                return 0;
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETCURSOR => {
@@ -694,16 +900,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                         unsafe {
                             GetCursorPos(&mut pt);
                         }
+                        let local = POINT {
+                            x: pt.x - state.vrect.left,
+                            y: pt.y - state.vrect.top,
+                        };
+                        if state.toolbar().is_some_and(|bar| bar.contains(local)) {
+                            return IDC_HAND;
+                        }
+                        if state.fixed_selection() {
+                            return state.ink.cursor(pt, state.ink_view());
+                        }
                         let radius = scale(HANDLE_HIT_RADIUS, state.dpi);
                         cursor_for_selected_point(rect, pt, radius)
                     }
                     CaptureMode::Moving { .. } => IDC_SIZEALL,
-                    CaptureMode::Resizing { handle, .. } => match handle {
-                        ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
-                        ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
-                        ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
-                        ResizeHandle::East | ResizeHandle::West => IDC_SIZEWE,
-                    },
+                    CaptureMode::Resizing { handle, .. } => handle.cursor(),
                     _ => IDC_CROSS,
                 }
             });
@@ -712,15 +923,44 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             1
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if msg == WM_LBUTTONDBLCLK && OVERLAY_STATE.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|state| {
+                    let pt = state.client_to_screen(x, y);
+                    matches!(state.mode, CaptureMode::Selected { rect } if contains_point(rect, pt.x, pt.y))
+                        && state.ink.tool.is_none()
+                        && !state.toolbar().is_some_and(|bar| bar.contains(POINT { x, y }))
+                })
+            }) {
+                activate(hwnd, Action::Pin);
+                return 0;
+            }
             let need_capture = OVERLAY_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let Some(state) = guard.as_mut() else {
                     return false;
                 };
                 let pt = state.clamp_screen_point(state.client_to_screen(x, y));
+                if let Some(bar) = state.toolbar() {
+                    let local = POINT { x, y };
+                    if bar.contains(local) {
+                        state.pressed = bar.hit(local);
+                        return state.pressed.is_some();
+                    }
+                }
+                state.notice = None;
+                if state.fixed_selection() {
+                    if contains_point(state.mode.active_rect(), pt.x, pt.y) {
+                        let started = state.ink.begin(pt, state.ink_view());
+                        if !started {
+                            redraw(hwnd);
+                        }
+                        return started;
+                    }
+                    return false;
+                }
                 let radius = scale(HANDLE_HIT_RADIUS, state.dpi);
 
                 state.mode = match state.mode {
@@ -772,9 +1012,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return false;
                 };
                 let pt = state.clamp_screen_point(state.client_to_screen(x, y));
+                if state.ink.drawing() {
+                    state.ink.extend(pt, state.ink_view());
+                    return true;
+                }
                 match state.mode {
                     CaptureMode::AutoDetect { rect: prev } => {
-                        let next = state.detector.hit_test(pt.x, pt.y);
+                        let next = state.detect_at(pt);
                         if !rect_eq(next, prev) {
                             state.mode = CaptureMode::AutoDetect { rect: next };
                             true
@@ -837,8 +1081,38 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (pressed, clicked, drawn) = OVERLAY_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return (None, None, false);
+                };
+                let pressed = state.pressed.take();
+                let clicked = if pressed.is_some() {
+                    state.toolbar().and_then(|bar| bar.hit(POINT { x, y }))
+                } else {
+                    None
+                };
+                let drawn = state.ink.drawing();
+                if drawn {
+                    state
+                        .ink
+                        .extend(state.client_to_screen(x, y), state.ink_view());
+                    state.ink.finish();
+                }
+                (pressed, clicked, drawn)
+            });
             unsafe {
                 ReleaseCapture();
+            }
+            if let Some(action) = pressed {
+                if clicked == Some(action) {
+                    activate(hwnd, action);
+                }
+                return 0;
+            }
+            if drawn {
+                redraw(hwnd);
+                return 0;
             }
             let redraw = OVERLAY_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
@@ -851,7 +1125,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         if rect_width(auto_rect) >= 4 && rect_height(auto_rect) >= 4 {
                             state.mode = CaptureMode::Selected { rect: auto_rect };
                         } else {
-                            let detected = state.detector.hit_test(pt.x, pt.y);
+                            let detected = state.detect_at(pt);
                             state.mode = CaptureMode::AutoDetect { rect: detected };
                         }
                         true
@@ -861,7 +1135,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         if rect_width(rc) >= 4 && rect_height(rc) >= 4 {
                             state.mode = CaptureMode::Selected { rect: rc };
                         } else {
-                            let detected = state.detector.hit_test(pt.x, pt.y);
+                            let detected = state.detect_at(pt);
                             state.mode = CaptureMode::AutoDetect { rect: detected };
                         }
                         true
@@ -874,7 +1148,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         if rect_width(current_rect) >= 4 && rect_height(current_rect) >= 4 {
                             state.mode = CaptureMode::Selected { rect: current_rect };
                         } else {
-                            let detected = state.detector.hit_test(pt.x, pt.y);
+                            let detected = state.detect_at(pt);
                             state.mode = CaptureMode::AutoDetect { rect: detected };
                         }
                         true
@@ -889,6 +1163,18 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             0
         }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            OVERLAY_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.ink.drawing() {
+                        state.ink.cancel_drag();
+                        redraw(hwnd);
+                    }
+                    state.pressed = None;
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_RBUTTONUP => {
             // 右键行为：在已选区状态取消当前选区并回到自动识框；在自动识框状态直接退出截图。
             let should_close = OVERLAY_STATE.with(|slot| {
@@ -899,11 +1185,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                 match state.mode {
                     CaptureMode::AutoDetect { .. } => true,
                     _ => {
+                        state.ink = Ink::default();
+                        state.long_image = None;
+                        state.pressed = None;
+                        state.notice = None;
                         let mut pt = POINT { x: 0, y: 0 };
                         unsafe {
                             GetCursorPos(&mut pt);
                         }
-                        let detected = state.detector.hit_test(pt.x, pt.y);
+                        let detected = state.detect_at(pt);
                         state.mode = CaptureMode::AutoDetect { rect: detected };
                         false
                     }
@@ -929,9 +1219,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     *h.borrow_mut() = ptr::null_mut();
                 }
             });
-            OVERLAY_STATE.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
+            drop(OVERLAY_STATE.with(|slot| slot.borrow_mut().take()));
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -958,14 +1246,24 @@ mod tests {
         };
 
         // 平移不越出虚拟屏幕右/下边界
-        let moved = apply_move(orig, POINT { x: 150, y: 150 }, POINT { x: 2500, y: 1500 }, bounds);
+        let moved = apply_move(
+            orig,
+            POINT { x: 150, y: 150 },
+            POINT { x: 2500, y: 1500 },
+            bounds,
+        );
         assert_eq!(moved.left, 1720);
         assert_eq!(moved.right, 1920);
         assert_eq!(moved.top, 930);
         assert_eq!(moved.bottom, 1080);
 
         // 反向拖过对边自动翻转规范化
-        let flipped = apply_resize(orig, ResizeHandle::SouthEast, POINT { x: 40, y: 50 }, bounds);
+        let flipped = apply_resize(
+            orig,
+            ResizeHandle::SouthEast,
+            POINT { x: 40, y: 50 },
+            bounds,
+        );
         assert_eq!(
             (flipped.left, flipped.top, flipped.right, flipped.bottom),
             (40, 50, 100, 100)

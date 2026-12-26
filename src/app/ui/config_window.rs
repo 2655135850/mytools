@@ -882,7 +882,10 @@ thread_local! {
     static CONFIG_STATE: RefCell<Option<ConfigWindowState>> = const { RefCell::new(None) };
 }
 
-pub fn create(icon: HICON) -> Result<HWND, String> {
+pub fn ensure_created(icon: HICON) -> Result<(), String> {
+    if CONFIG_STATE.with(|slot| slot.borrow().is_some()) {
+        return Ok(());
+    }
     let class_w = to_wide(CLASS_NAME);
     let title_w = to_wide("设置");
     let hinstance = module_handle();
@@ -940,7 +943,7 @@ pub fn create(icon: HICON) -> Result<HWND, String> {
             *slot.borrow_mut() = Some(ConfigWindowState::new(hwnd, dpi));
         });
 
-        Ok(hwnd)
+        Ok(())
     }
 }
 
@@ -1028,10 +1031,11 @@ pub fn hide() {
     }
 }
 
-pub fn destroy_state() {
-    CONFIG_STATE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub fn destroy() {
+    let state = CONFIG_STATE.with(|slot| slot.borrow_mut().take());
+    if let Some(state) = state {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+    }
 }
 
 fn show_select_popup(hwnd: HWND, anchor_rc: RECT, options: &[SelectOption], current: &str) -> Option<String> {

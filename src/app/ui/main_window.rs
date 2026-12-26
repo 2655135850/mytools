@@ -624,7 +624,10 @@ thread_local! {
     static MAIN_STATE: RefCell<Option<MainWindowState>> = const { RefCell::new(None) };
 }
 
-pub fn create(icon: HICON) -> Result<HWND, String> {
+pub fn ensure_created(icon: HICON) -> Result<(), String> {
+    if MAIN_STATE.with(|slot| slot.borrow().is_some()) {
+        return Ok(());
+    }
     let class_w = to_wide(CLASS_NAME);
     let title_w = to_wide("mytools");
     let hinstance = module_handle();
@@ -706,7 +709,7 @@ pub fn create(icon: HICON) -> Result<HWND, String> {
             *slot.borrow_mut() = Some(state);
         });
 
-        Ok(hwnd)
+        Ok(())
     }
 }
 
@@ -794,10 +797,11 @@ pub fn hwnd() -> HWND {
     })
 }
 
-pub fn destroy_state() {
-    MAIN_STATE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub fn destroy() {
+    let state = MAIN_STATE.with(|slot| slot.borrow_mut().take());
+    if let Some(state) = state {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+    }
 }
 
 unsafe extern "system" fn wnd_proc(

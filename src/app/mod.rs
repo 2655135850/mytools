@@ -28,10 +28,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::app::config::{
     AppConfig, apply_app_setting_values, apply_tool_setting_values, app_setting_specs,
     extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_config_dir,
-    resolve_config_path, save_atomic, sync_auto_start, tool_setting_specs,
+    CONFIG_FILE_NAME, save_atomic, sync_auto_start, tool_setting_specs,
 };
 use crate::app::hotkey::{
-    HotkeyAction, HotkeyManager, format_trigger_for_display, parse_hotkey, parse_trigger,
+    HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
 };
 use crate::app::module::{LaunchContext, ModuleRegistry, SettingValue};
 use crate::app::mouse_trigger::{
@@ -72,14 +72,12 @@ pub enum AppAction {
 
 struct AppRuntime {
     host_hwnd: HWND,
-    main_hwnd: HWND,
-    config_hwnd: HWND,
-    quick_hwnd: HWND,
     icon: HICON,
     tray: TrayIcon,
     config_dir: PathBuf,
     config_path: PathBuf,
     config: AppConfig,
+    load_warning: Option<String>,
     hotkeys: HotkeyManager,
     taskbar_created_msg: u32,
     wakeup_msg: u32,
@@ -105,7 +103,7 @@ pub fn post_action(action: AppAction) {
     }
 }
 
-/// 主体程序启动入口：单实例检查 -> 后台托盘驻留 -> 全局热键与三套极简窗口就绪。
+/// 启动时检查单实例、建立托盘宿主并注册触发器，交互窗口在首次打开时创建。
 pub fn run() {
     enable_per_monitor_dpi();
 
@@ -115,9 +113,15 @@ pub fn run() {
     };
 
     let registry = build_registry();
-    let config_dir = resolve_config_dir();
-    let config_path = resolve_config_path();
-    let (config, _load_warning) = load_or_init(&config_path, &registry);
+    let config_dir = match resolve_config_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            show_info_message(ptr::null_mut(), "mytools 配置目录", &err);
+            return;
+        }
+    };
+    let config_path = config_dir.join(CONFIG_FILE_NAME);
+    let (config, load_warning) = load_or_init(&config_path, &registry);
 
     let icon = create_app_icon();
     let host_hwnd = match create_host_window() {
@@ -130,49 +134,19 @@ pub fn run() {
     };
     HOST_HWND.with(|slot| slot.set(host_hwnd));
 
-    let main_hwnd = match main_window::create(icon) {
-        Ok(h) => h,
-        Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 启动失败", &err);
-            cleanup_partial(host_hwnd, icon);
-            return;
-        }
-    };
-    let config_hwnd = match config_window::create(icon) {
-        Ok(h) => h,
-        Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 启动失败", &err);
-            cleanup_partial(host_hwnd, icon);
-            return;
-        }
-    };
-    let quick_hwnd = match quick_launch::create() {
-        Ok(h) => h,
-        Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 启动失败", &err);
-            cleanup_partial(host_hwnd, icon);
-            return;
-        }
-    };
-
     let tray = TrayIcon::new(host_hwnd, icon);
     let mut hotkeys = HotkeyManager::new();
-    let _hotkey_warnings = hotkeys.reload(host_hwnd, &config, &registry);
+    hotkeys.reload(host_hwnd, &config, &registry);
     let taskbar_created_msg = register_window_msg("TaskbarCreated");
-
-    let (items, filtered) = build_main_window_items(&registry, &config, "");
-    main_window::refresh_items(items, filtered);
 
     let runtime = AppRuntime {
         host_hwnd,
-        main_hwnd,
-        config_hwnd,
-        quick_hwnd,
         icon,
         tray,
         config_dir,
         config_path,
         config,
+        load_warning,
         hotkeys,
         taskbar_created_msg,
         wakeup_msg,
@@ -354,7 +328,34 @@ fn drain_actions() {
     }
 }
 
+/// 启动时只建托盘宿主，实际打开界面时才分配该窗口及其字体和控件。
+fn prepare_action_window(action: &AppAction) -> Result<(), String> {
+    let icon = || RUNTIME.with(|slot| slot.borrow().as_ref().map_or(ptr::null_mut(), |rt| rt.icon));
+    // 先取图标再创建窗口，避免持有运行态借用时触发同步 Win32 回调。
+    match action {
+        AppAction::ShowMainWindow => main_window::ensure_created(icon()),
+        AppAction::OpenAppConfig | AppAction::OpenToolConfig(_) => config_window::ensure_created(icon()),
+        AppAction::ShowQuickLaunch => quick_launch::ensure_created(),
+        _ => Ok(()),
+    }
+}
+
+fn show_config_warning(tool_id: Option<&str>) {
+    let warning = RUNTIME.with(|slot| {
+        let guard = slot.borrow();
+        let rt = guard.as_ref()?;
+        rt.load_warning.clone().or_else(|| rt.hotkeys.registration_error(tool_id).map(str::to_owned))
+    });
+    if let Some(warning) = warning {
+        config_window::set_status(Some((warning, true)));
+    }
+}
+
 fn execute_action(action: AppAction) {
+    if let Err(err) = prepare_action_window(&action) {
+        show_info_message(ptr::null_mut(), "mytools 窗口", &err);
+        return;
+    }
     match action {
         AppAction::ShowMainWindow => {
             refresh_main_window();
@@ -380,6 +381,7 @@ fn execute_action(action: AppAction) {
                     specs,
                     values,
                 );
+                show_config_warning(None);
             }
         }
         AppAction::OpenToolConfig(tool_id) => {
@@ -408,6 +410,7 @@ fn execute_action(action: AppAction) {
                     specs,
                     values,
                 );
+                show_config_warning(Some(meta.id));
             }
         }
         AppAction::ToggleQuickLaunch => {
@@ -493,7 +496,7 @@ fn execute_action(action: AppAction) {
                     if let Some(registry) = reg_slot.borrow().as_ref() {
                         RUNTIME.with(|slot| {
                             if let Some(rt) = slot.borrow_mut().as_mut() {
-                                let _ = rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
+                                rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
                             }
                         });
                     }
@@ -546,19 +549,12 @@ fn refresh_main_window() {
 }
 
 fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValue>) {
-    // 1. 先按目标类型校验热键/触发键合法性（App 本体支持鼠标触发，工具启动快捷键要求组合键）
-    let allow_mouse = matches!(target, ConfigTarget::AppCore);
     for value in values.values() {
-        if let SettingValue::Hotkey(hk) = value {
-            let check = if allow_mouse {
-                parse_trigger(hk).map(|_| ())
-            } else {
-                parse_hotkey(hk).map(|_| ())
-            };
-            if let Err(err) = check {
-                config_window::set_status(Some((err, true)));
-                return;
-            }
+        if let SettingValue::Hotkey(trigger) = value
+            && let Err(err) = parse_trigger(trigger)
+        {
+            config_window::set_status(Some((err, true)));
+            return;
         }
     }
 
@@ -594,40 +590,38 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
                 }
             }
 
-            if let Some(auto_start) = need_sync_auto_start {
-                sync_auto_start(auto_start)?;
-            }
-
             save_atomic(&rt.config_path, &next_config)?;
+            if let Some(auto_start) = need_sync_auto_start
+                && let Err(err) = sync_auto_start(auto_start)
+            {
+                save_atomic(&rt.config_path, &rt.config)
+                    .map_err(|rollback| format!("{err}。恢复配置失败：{rollback}"))?;
+                return Err(err);
+            }
             rt.config = next_config;
-            let warnings = rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
-            Ok(warnings)
+            rt.load_warning = None;
+            rt.hotkeys.reload(rt.host_hwnd, &rt.config, registry);
+            let tool_id = match &target {
+                ConfigTarget::AppCore => None,
+                ConfigTarget::Tool(id) => Some(id.as_str()),
+            };
+            Ok(rt.hotkeys.registration_error(tool_id).map(str::to_owned))
         })
     });
 
     refresh_main_window();
 
     match result {
-        Ok(warnings) if warnings.is_empty() => {
+        Ok(None) => {
             config_window::hide();
         }
-        Ok(warnings) => {
-            config_window::set_status(Some((format!("已保存，但{}", warnings[0]), true)));
+        Ok(Some(error)) => {
+            config_window::set_status(Some((format!("已保存，但{error}"), true)));
         }
         Err(err) => {
             config_window::set_status(Some((err, true)));
         }
     }
-}
-
-fn cleanup_partial(host_hwnd: HWND, icon: HICON) {
-    // SAFETY: 启动中途失败时释放已创建的宿主窗口与图标。
-    unsafe {
-        if !host_hwnd.is_null() {
-            DestroyWindow(host_hwnd);
-        }
-    }
-    destroy_icon_safe(icon);
 }
 
 fn destroy_icon_safe(icon: HICON) {
@@ -645,24 +639,10 @@ fn shutdown_runtime() {
     if let Some(mut rt) = rt_opt {
         rt.hotkeys.unregister_all(rt.host_hwnd);
         rt.tray.remove();
-        // SAFETY: 销毁所有子窗口及隐藏宿主窗口并释放程序图标。
-        unsafe {
-            if !rt.quick_hwnd.is_null() {
-                DestroyWindow(rt.quick_hwnd);
-            }
-            if !rt.config_hwnd.is_null() {
-                DestroyWindow(rt.config_hwnd);
-            }
-            if !rt.main_hwnd.is_null() {
-                DestroyWindow(rt.main_hwnd);
-            }
-            if !rt.host_hwnd.is_null() {
-                DestroyWindow(rt.host_hwnd);
-            }
-        }
-        quick_launch::destroy_state();
-        config_window::destroy_state();
-        main_window::destroy_state();
+        quick_launch::destroy();
+        config_window::destroy();
+        main_window::destroy();
+        unsafe { DestroyWindow(rt.host_hwnd) };
         destroy_icon_safe(rt.icon);
     }
     REGISTRY.with(|slot| {

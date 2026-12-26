@@ -4,40 +4,48 @@
 
 ## 目录结构
 
+项目根目录是 Git 仓库，也是 `mytools` 单 crate 的构建目录。
+
 | 路径 | 用途 | 状态 |
 | --- | --- | --- |
 | `Cargo.toml`、`.cargo/config.toml` | Rust 工程配置与 `windows-gnu` 自包含链接配置 | 已就绪 |
 | `src/main.rs` | 极简程序根入口（仅挂接模块并启动 `app::run()`） | 已实现 |
 | `src/app/` | 主体程序模块（单实例、后台托盘、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | 已实现 |
-| `src/screenshot/` | 截图工具模块（与 `app` 同级；启用开关、快捷启动入口、组合键启动、自动识框与手动拖拽框选，`Esc` 退出） | 第一阶段已实现 |
+| `src/screenshot/` | 自动识框、可编辑矩形和涂鸦、PNG 保存、贴图、复制、离线文字识别和可调速长截图 | 已实现 |
 | `docs/` | 项目文档目录（PanKit 两级索引） | 已维护 |
 | `AGENTS.md` | PanKit 开发规范与项目硬性约束 | 已维护 |
 
 ## 技术栈与环境要求
 
 - **目标平台**：Windows 10 / 11（后台托盘常驻）
-- **工具链**：Rust（已核实 `rustc 1.100.1`、`stable-x86_64-pc-windows-gnu`）
-- **界面与系统能力**：纯 `windows-sys` 原生 Win32 + 双缓冲自绘极简界面 + ClearType 原生中文渲染
+- **工具链**：Rust 2024 edition（本机已核实 `rustc 1.100.1`、`stable-x86_64-pc-windows-gnu`）
+- **直接依赖**：`windows-sys` 0.59 提供原生 Win32 API，`serde` 和 `serde_json` 用于配置读写
+- **界面**：Win32 双缓冲自绘与 ClearType 原生中文渲染
 - **配置目录**：用户区唯一规范配置文件 `%APPDATA%\mytools\config.json`
 
 ## 编译与运行
 
-在项目根目录执行（详细说明见 [构建与验证](docs/01-development/01-build.md)）：
+在项目根目录的 PowerShell 中执行。本机使用独立调试目录，以便托盘程序能够写入当前用户的配置文件。详见[构建与验证](docs/01-development/01-build.md)。
 
 ```powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'
 cargo check
 cargo test
 cargo build
 ```
 
+如果调试版正在托盘运行，重新构建前先在托盘菜单选择「退出 mytools」，以便 Cargo 覆盖可执行文件。
+
 运行调试版程序：
 
 ```powershell
-.\target\debug\mytools.exe
+& (Join-Path $env:USERPROFILE 'source\mytools-build\debug\mytools.exe')
 ```
 
 - 启动后静默驻留系统托盘；**双击托盘图标**打开极简主设置界面，**右键托盘**可打开菜单或彻底退出。
 - 默认按 **`Alt + Space`** 呼出无选中内部模块快捷启动菜单（可在「App 本体设置」中修改）。
+
+在「App 本体设置」中可开启随 Windows 登录启动，也可以把快捷启动入口录制为鼠标侧键。双击工具列表中的「截图工具」可设置截图触发键、长截图自动滚动速度和保存文件夹。锁定选区后按 `Enter` 复制，按 `Ctrl+S` 保存 PNG，或双击选区贴图。详见[截图工具操作说明](docs/03-screenshot/01-capture.md)。
 
 ## 文档入口
 

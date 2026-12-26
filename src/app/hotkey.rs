@@ -125,15 +125,6 @@ pub enum HotkeyAction {
     LaunchTool(String),
 }
 
-/// 仅解析键盘组合键（空字符串返回 `Ok(None)` 表示不绑定）。
-pub fn parse_hotkey(input: &str) -> Result<Option<ParsedHotkey>, String> {
-    match parse_trigger(input)? {
-        None => Ok(None),
-        Some(ParsedTrigger::Keyboard(k)) => Ok(Some(k)),
-        Some(ParsedTrigger::Mouse(_)) => Err("此处仅支持键盘组合键，请使用组合键绑定".to_string()),
-    }
-}
-
 /// 解析通用触发器文本（支持键盘组合键、鼠标中键/侧键/长按右键，并兼容旧配置字段值）。
 pub fn parse_trigger(input: &str) -> Result<Option<ParsedTrigger>, String> {
     let trimmed = input.trim();
@@ -343,6 +334,7 @@ fn name_to_vk(name_lower: &str) -> Option<u32> {
 pub struct HotkeyManager {
     registered_kbd: HashMap<i32, HotkeyAction>,
     registered_mouse: HashMap<i32, HotkeyAction>,
+    registration_errors: Vec<(HotkeyAction, String)>,
 }
 
 impl HotkeyManager {
@@ -350,6 +342,7 @@ impl HotkeyManager {
         Self {
             registered_kbd: HashMap::new(),
             registered_mouse: HashMap::new(),
+            registration_errors: Vec::new(),
         }
     }
 
@@ -362,6 +355,7 @@ impl HotkeyManager {
         }
         self.registered_kbd.clear();
         self.registered_mouse.clear();
+        self.registration_errors.clear();
         mouse_trigger::clear_bindings(hwnd);
     }
 
@@ -371,9 +365,8 @@ impl HotkeyManager {
         hwnd: HWND,
         config: &AppConfig,
         registry: &ModuleRegistry,
-    ) -> Vec<String> {
+    ) {
         self.unregister_all(hwnd);
-        let mut warnings = Vec::new();
         let mut mouse_bindings: Vec<MouseBinding> = Vec::new();
 
         // 1. 快捷启动入口触发器
@@ -384,7 +377,6 @@ impl HotkeyManager {
             &config.app.quick_launch_hotkey,
             HotkeyAction::QuickLaunch,
             &mut mouse_bindings,
-            &mut warnings,
         );
 
         // 2. 呼出主界面触发器
@@ -395,7 +387,6 @@ impl HotkeyManager {
             &config.app.main_window_hotkey,
             HotkeyAction::ShowMainWindow,
             &mut mouse_bindings,
-            &mut warnings,
         );
 
         // 3. 各启用工具的独立启动快捷键
@@ -414,15 +405,25 @@ impl HotkeyManager {
                 &tool_cfg.hotkey,
                 HotkeyAction::LaunchTool(meta.id.to_string()),
                 &mut mouse_bindings,
-                &mut warnings,
             );
         }
 
         if let Err(err) = mouse_trigger::set_bindings(hwnd, mouse_bindings) {
-            warnings.push(err);
+            for (_, action) in self.registered_mouse.drain() {
+                self.registration_errors.push((action, err.clone()));
+            }
         }
+    }
 
-        warnings
+    /// 重载会注册全部触发器，配置窗只显示属于当前页面的失败项。
+    pub fn registration_error(&self, tool_id: Option<&str>) -> Option<&str> {
+        self.registration_errors.iter().find_map(|(action, error)| {
+            let owner = match action {
+                HotkeyAction::LaunchTool(id) => Some(id.as_str()),
+                HotkeyAction::QuickLaunch | HotkeyAction::ShowMainWindow => None,
+            };
+            (owner == tool_id).then_some(error.as_str())
+        })
     }
 
     pub fn resolve(&self, id: i32) -> Option<&HotkeyAction> {
@@ -431,7 +432,6 @@ impl HotkeyManager {
             .or_else(|| self.registered_mouse.get(&id))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn register_trigger(
         &mut self,
         hwnd: HWND,
@@ -440,47 +440,32 @@ impl HotkeyManager {
         raw: &str,
         action: HotkeyAction,
         mouse_bindings: &mut Vec<MouseBinding>,
-        warnings: &mut Vec<String>,
     ) {
         match parse_trigger(raw) {
             Ok(Some(ParsedTrigger::Keyboard(hk))) => {
-                if !self.try_register_kbd(hwnd, id, hk, action) {
-                    warnings.push(format!(
+                // SAFETY: 宿主窗口由 UI 线程持有，按键已通过解析校验。
+                let ok = unsafe { RegisterHotKey(hwnd, id, hk.modifiers | MOD_NOREPEAT, hk.vk) };
+                if ok != 0 {
+                    self.registered_kbd.insert(id, action);
+                } else {
+                    let message = format!(
                         "{label} {} 注册失败（可能已被其他程序占用）",
                         hk.format_canonical()
-                    ));
+                    );
+                    self.registration_errors.push((action, message));
                 }
             }
             Ok(Some(ParsedTrigger::Mouse(mt))) => {
                 if mouse_bindings.iter().any(|b| b.trigger == mt) {
-                    warnings.push(format!(
-                        "{label} {} 与其他触发器重复",
-                        mt.format_display()
-                    ));
+                    let message = format!("{label} {} 与其他触发器重复", mt.format_display());
+                    self.registration_errors.push((action, message));
                 } else {
                     self.registered_mouse.insert(id, action);
                     mouse_bindings.push(MouseBinding { id, trigger: mt });
                 }
             }
             Ok(None) => {}
-            Err(err) => warnings.push(format!("{label}无效：{err}")),
-        }
-    }
-
-    fn try_register_kbd(
-        &mut self,
-        hwnd: HWND,
-        id: i32,
-        hk: ParsedHotkey,
-        action: HotkeyAction,
-    ) -> bool {
-        // SAFETY: 传入有效宿主窗口句柄与标准 Windows 虚拟键码、修饰标志。
-        let ok = unsafe { RegisterHotKey(hwnd, id, hk.modifiers | MOD_NOREPEAT, hk.vk) };
-        if ok != 0 {
-            self.registered_kbd.insert(id, action);
-            true
-        } else {
-            false
+            Err(err) => self.registration_errors.push((action, format!("{label}无效：{err}"))),
         }
     }
 }
@@ -490,20 +475,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_errors_belong_to_their_settings_page() {
+        let mut manager = HotkeyManager::new();
+        manager.registration_errors.push((HotkeyAction::QuickLaunch, "Alt+Space".into()));
+        assert_eq!(manager.registration_error(Some("screenshot")), None);
+        manager.registration_errors.push((
+            HotkeyAction::LaunchTool("screenshot".into()),
+            "Ctrl+Q".into(),
+        ));
+        assert_eq!(manager.registration_error(Some("screenshot")), Some("Ctrl+Q"));
+        assert_eq!(manager.registration_error(None), Some("Alt+Space"));
+    }
+
+    #[test]
     fn parses_and_normalizes_hotkeys_and_mouse_triggers() {
-        let hk = parse_hotkey("alt + space").unwrap().unwrap();
+        let hk = parse_trigger("alt + space").unwrap().unwrap();
         assert_eq!(hk.format_canonical(), "Alt+Space");
 
-        let hk2 = parse_hotkey("shift+ctrl+a").unwrap().unwrap();
+        let hk2 = parse_trigger("shift+ctrl+a").unwrap().unwrap();
         assert_eq!(hk2.format_canonical(), "Ctrl+Shift+A");
 
-        let hk3 = parse_hotkey("F9").unwrap().unwrap();
+        let hk3 = parse_trigger("F9").unwrap().unwrap();
         assert_eq!(hk3.format_canonical(), "F9");
 
-        assert!(parse_hotkey("").unwrap().is_none());
-        assert!(parse_hotkey("A").is_err());
-        assert!(parse_hotkey("Ctrl+Alt").is_err());
-        assert!(parse_hotkey("MouseX1").is_err());
+        assert!(parse_trigger("").unwrap().is_none());
+        assert!(parse_trigger("A").is_err());
+        assert!(parse_trigger("Ctrl+Alt").is_err());
 
         // 鼠标侧键、中键、长按右键及旧配置兼容
         let x1 = parse_trigger("MouseX1").unwrap().unwrap();

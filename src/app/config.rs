@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::app::hotkey::{parse_hotkey, parse_trigger};
+use crate::app::hotkey::parse_trigger;
 use crate::app::module::{ModuleRegistry, SettingKind, SettingSpec, SettingValue};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -123,61 +124,71 @@ impl AppConfig {
 }
 
 /// 计算用户区唯一配置目录：`%APPDATA%\mytools`。
-pub fn resolve_config_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA")
-        && !appdata.is_empty()
-    {
-        return PathBuf::from(appdata).join(CONFIG_DIR_NAME);
+pub fn resolve_config_dir() -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    };
+
+    // 读取当前用户的漫游目录，支持 Windows 文件夹重定向及从其他进程继承的陈旧环境变量。
+    let mut raw = ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_RoamingAppData,
+            KF_FLAG_DONT_VERIFY as u32,
+            ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let mut path = None;
+    if !raw.is_null() {
+        if hr >= 0 {
+            // 成功返回的缓冲区是 NUL 结尾的宽字符串，由调用者释放。
+            let mut len = 0;
+            unsafe {
+                while *raw.add(len) != 0 {
+                    len += 1;
+                }
+                let wide = std::slice::from_raw_parts(raw, len);
+                path = Some(PathBuf::from(OsString::from_wide(wide)));
+            }
+        }
+        unsafe { CoTaskMemFree(raw.cast()) };
     }
-
-    if let Some(profile) = std::env::var_os("USERPROFILE")
-        && !profile.is_empty()
-    {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Roaming")
-            .join(CONFIG_DIR_NAME);
-    }
-
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(CONFIG_DIR_NAME)
-}
-
-pub fn resolve_config_path() -> PathBuf {
-    resolve_config_dir().join(CONFIG_FILE_NAME)
+    path.filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+        })
+        .map(|dir| dir.join(CONFIG_DIR_NAME))
+        .ok_or_else(|| format!("无法定位当前用户的漫游配置目录（HRESULT 0x{hr:08X}）"))
 }
 
 /// 读取配置；若不存在则自动创建默认配置并落盘，确保目录与配置文件命名唯一且规范。
 pub fn load_or_init(path: &Path, registry: &ModuleRegistry) -> (AppConfig, Option<String>) {
     let mut warning = None;
-    let mut config = if path.exists() {
-        match fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    warning = Some(format!("配置文件解析失败，已回退默认配置：{err}"));
-                    AppConfig::default()
-                }
-            },
-            Err(err) => {
-                warning = Some(format!("配置文件读取失败，已回退默认配置：{err}"));
-                AppConfig::default()
+    let mut missing = false;
+    let mut config = match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_else(|err| {
+            warning = Some(format!("配置文件 {} 无法解析：{err}", path.display()));
+            AppConfig::default()
+        }),
+        Err(err) => {
+            missing = err.kind() == io::ErrorKind::NotFound;
+            if !missing {
+                warning = Some(format!("无法读取 {}：{err}", path.display()));
             }
+            AppConfig::default()
         }
-    } else {
-        AppConfig::default()
     };
-
     config.ensure_tool_defaults(registry);
-
-    // 仅在文件尚未存在或解析正常时写回，避免解析失败时覆盖用户手改文件。
-    if !path.exists() {
-        if let Err(err) = save_atomic(path, &config) {
-            warning = Some(format!("初始化配置文件失败：{err}"));
-        }
+    if missing && let Err(err) = save_atomic(path, &config) {
+        warning = Some(err);
     }
-
     (config, warning)
 }
 
@@ -186,18 +197,22 @@ pub fn save_atomic(path: &Path, config: &AppConfig) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "无效的配置文件路径".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
-
-    let content =
-        serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败：{e}"))?;
+    fs::create_dir_all(parent).map_err(|err| format!("无法创建配置目录 {}：{err}", parent.display()))?;
+    let mut content =
+        serde_json::to_vec_pretty(config).map_err(|err| format!("序列化配置失败：{err}"))?;
+    content.push(b'\n');
     let tmp_path = parent.join(format!("{CONFIG_FILE_NAME}.tmp"));
-    fs::write(&tmp_path, format!("{content}\n")).map_err(|e| format!("写入临时配置失败：{e}"))?;
-
-    if let Err(err) = replace_file(&tmp_path, path) {
+    let mut file = fs::File::create(&tmp_path)
+        .map_err(|err| format!("无法写入配置目录 {}：{err}", parent.display()))?;
+    let written = file.write_all(&content).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written
+        .map_err(|err| format!("写入配置 {} 失败：{err}", path.display()))
+        .and_then(|_| replace_file(&tmp_path, path));
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-
     Ok(())
 }
 
@@ -221,7 +236,7 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
-        return Err(format!("替换配置文件失败：{err}"));
+        return Err(format!("替换配置文件 {} 失败：{err}", dst.display()));
     }
     Ok(())
 }
@@ -258,8 +273,8 @@ pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
         },
         SettingSpec {
             key: "context_trigger",
-            label: "鼠标上下文拾取触发",
-            description: "支持自定义组合键、鼠标侧键、中键或长按右键（供拾取模块复用）",
+            label: "上下文工具触发（预留）",
+            description: "可录制鼠标侧键或组合键；当前仅保存绑定",
             kind: SettingKind::Hotkey { allow_mouse: true },
             default: SettingValue::Hotkey(default.context_trigger),
         },
@@ -319,13 +334,13 @@ pub fn apply_app_setting_values(
         settings.auto_start = *v;
     }
     if let Some(SettingValue::Hotkey(v)) = values.get("main_window_hotkey") {
-        settings.main_window_hotkey = normalize_trigger_string(v, true);
+        settings.main_window_hotkey = normalize_trigger_string(v);
     }
     if let Some(SettingValue::Hotkey(v)) = values.get("quick_launch_hotkey") {
-        settings.quick_launch_hotkey = normalize_trigger_string(v, true);
+        settings.quick_launch_hotkey = normalize_trigger_string(v);
     }
     if let Some(SettingValue::Hotkey(v)) = values.get("context_trigger") {
-        settings.context_trigger = normalize_trigger_string(v, true);
+        settings.context_trigger = normalize_trigger_string(v);
     }
     if let Some(SettingValue::Bool(v)) = values.get("show_settings_on_relaunch") {
         settings.show_settings_on_relaunch = *v;
@@ -358,9 +373,9 @@ pub fn tool_setting_specs(
 
     specs.push(SettingSpec {
         key: "__hotkey",
-        label: "启动快捷键",
-        description: "组合键全局启动该工具（例如 Ctrl+Shift+A 或 Alt+Q）",
-        kind: SettingKind::Hotkey { allow_mouse: false },
+        label: "启动触发键",
+        description: "按组合键或鼠标侧键启动该工具",
+        kind: SettingKind::Hotkey { allow_mouse: true },
         default: SettingValue::Hotkey(String::new()),
     });
 
@@ -410,7 +425,7 @@ pub fn apply_tool_setting_values(
             }
             "__hotkey" => {
                 if let SettingValue::Hotkey(v) = value {
-                    cfg.hotkey = normalize_trigger_string(v, false);
+                    cfg.hotkey = normalize_trigger_string(v);
                 }
             }
             custom => {
@@ -421,19 +436,11 @@ pub fn apply_tool_setting_values(
     }
 }
 
-fn normalize_trigger_string(raw: &str, allow_mouse: bool) -> String {
-    if allow_mouse {
-        match parse_trigger(raw) {
-            Ok(Some(t)) => t.format_canonical(),
-            Ok(None) => String::new(),
-            Err(_) => raw.trim().to_string(),
-        }
-    } else {
-        match parse_hotkey(raw) {
-            Ok(Some(k)) => k.format_canonical(),
-            Ok(None) => String::new(),
-            Err(_) => raw.trim().to_string(),
-        }
+fn normalize_trigger_string(raw: &str) -> String {
+    match parse_trigger(raw) {
+        Ok(Some(t)) => t.format_canonical(),
+        Ok(None) => String::new(),
+        Err(_) => raw.trim().to_string(),
     }
 }
 
@@ -472,8 +479,8 @@ pub fn sync_auto_start(enabled: bool) -> Result<(), String> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
 
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
@@ -482,16 +489,20 @@ pub fn sync_auto_start(enabled: bool) -> Result<(), String> {
     let value_name: Vec<u16> = "mytools\0".encode_utf16().collect();
 
     let mut hkey: HKEY = ptr::null_mut();
-    // SAFETY: 打开当前用户自启注册表键，结束后通过 RegCloseKey 释放。
-    let open_res = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
+    // 首次启用时 Run 键可能尚不存在；关闭自启时无须创建空键。
+    let open_res = if enabled {
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER, subkey.as_ptr(), 0, ptr::null(), REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE, ptr::null(), &mut hkey, ptr::null_mut(),
+            )
+        }
+    } else {
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) }
     };
+    if !enabled && open_res == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
     if open_res != ERROR_SUCCESS {
         return Err(format!("无法打开开机自启注册表项（错误码 {open_res}）"));
     }
@@ -571,16 +582,25 @@ mod tests {
         }
     }
 
+    fn test_directory(case: &str) -> PathBuf {
+        let executable = std::env::current_exe().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = executable.parent().unwrap().join(format!(
+            "mytools-config-{case}-{}-{nonce}", std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn atomic_save_and_reload_roundtrip_leaves_no_temp_file() {
         let mut reg = ModuleRegistry::new();
         reg.register(SampleTool);
 
-        let dir = std::env::temp_dir().join(format!(
-            "mytools_cfg_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = test_directory("roundtrip");
         let cfg_path = dir.join(CONFIG_FILE_NAME);
 
         let (mut cfg, warn) = load_or_init(&cfg_path, &reg);
@@ -600,7 +620,20 @@ mod tests {
         assert!(warn2.is_none());
         assert_eq!(reloaded, cfg);
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_file(&cfg_path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_replace_identifies_config_and_removes_temp_file() {
+        let dir = test_directory("failed-replace");
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::create_dir_all(&path).unwrap();
+        let err = save_atomic(&path, &AppConfig::default()).unwrap_err();
+        assert!(err.contains(&path.display().to_string()));
+        assert!(!dir.join(format!("{CONFIG_FILE_NAME}.tmp")).exists());
+        fs::remove_dir(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -651,6 +684,9 @@ mod tests {
         );
         apply_tool_setting_values(&mut tool_cfg, &tool_vals, true);
         assert!(tool_cfg.quick_launch);
+        tool_vals.insert("__hotkey".into(), SettingValue::Hotkey("mouse4".into()));
+        apply_tool_setting_values(&mut tool_cfg, &tool_vals, true);
+        assert_eq!(tool_cfg.hotkey, "MouseX1");
         assert_eq!(
             tool_cfg.settings.get("save_dir").and_then(|v| v.as_str()),
             Some(r"D:\Captures")

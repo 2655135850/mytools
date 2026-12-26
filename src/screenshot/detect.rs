@@ -1,27 +1,28 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows_sys::core::{GUID, HRESULT};
 
 const MIN_ELEMENT_SIDE: i32 = 8;
-const UIA_MAX_DEPTH: usize = 4;
+const UIA_MAX_DEPTH: usize = 24;
 const UIA_MAX_NODES: usize = 240;
-const UIA_BUDGET: Duration = Duration::from_millis(25);
+const UIA_BUDGET: Duration = Duration::from_millis(90);
 
 // 经本地 Windows SDK uiautomationclient.h 核实的 COM GUID 与 vtable 槽位。
 const CLSID_CUI_AUTOMATION: GUID = GUID {
@@ -58,8 +59,10 @@ pub fn virtual_screen_rect() -> RECT {
 struct TopWindow {
     hwnd: HWND,
     rect: RECT,
-    child_rects: Vec<RECT>,
-    uia_rects: Option<Vec<RECT>>,
+    child_rects: Option<Vec<RECT>>,
+    pending: Option<Receiver<Vec<RECT>>>,
+    last_probe: Option<POINT>,
+    uia_rects: Vec<RECT>,
 }
 
 /// 截图会话内的多层矩形自动识别器：
@@ -68,7 +71,7 @@ pub struct RectDetector {
     virtual_rect: RECT,
     monitors: Vec<RECT>,
     windows: Vec<TopWindow>,
-    uia: Option<UiaSession>,
+    owner: HWND,
 }
 
 impl RectDetector {
@@ -77,13 +80,16 @@ impl RectDetector {
         let virtual_rect = virtual_screen_rect();
         let monitors = collect_monitors();
         let windows = collect_top_windows(virtual_rect);
-        let uia = UiaSession::new();
         Self {
             virtual_rect,
             monitors,
             windows,
-            uia,
+            owner: ptr::null_mut(),
         }
+    }
+
+    pub fn attach(&mut self, owner: HWND) {
+        self.owner = owner;
     }
 
     pub fn virtual_rect(&self) -> RECT {
@@ -99,29 +105,55 @@ impl RectDetector {
             .position(|w| contains_point(w.rect, x, y));
 
         if let Some(idx) = top_idx {
-            // 首次悬停到该顶层窗口时按需采集一次 UIA 控件树并缓存。
-            if self.windows[idx].uia_rects.is_none() {
-                let hwnd = self.windows[idx].hwnd;
-                let clip = self.windows[idx].rect;
-                let rects = self
-                    .uia
-                    .as_ref()
-                    .map(|u| u.collect_window_rects(hwnd, clip))
-                    .unwrap_or_default();
-                self.windows[idx].uia_rects = Some(rects);
+            let top = &mut self.windows[idx];
+            let children = top
+                .child_rects
+                .get_or_insert_with(|| collect_child_rects(top.hwnd, top.rect));
+            if let Some(pending) = &top.pending {
+                match pending.try_recv() {
+                    Ok(rects) => {
+                        // 只缓存本次截图中的有限数量矩形，避免在相邻小图之间移动时反复闪回大窗口。
+                        if top.uia_rects.len() + rects.len() > UIA_MAX_NODES * 4 {
+                            top.uia_rects.clear();
+                        }
+                        for rect in rects {
+                            if !top.uia_rects.iter().any(|&r| rect_eq(r, rect)) {
+                                top.uia_rects.push(rect);
+                            }
+                        }
+                        top.pending = None;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        top.pending = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
             }
-
-            let top = &self.windows[idx];
-            let mut candidates: Vec<RECT> = Vec::with_capacity(
-                1 + top.child_rects.len() + top.uia_rects.as_ref().map_or(0, Vec::len),
-            );
-            candidates.push(top.rect);
-            candidates.extend_from_slice(&top.child_rects);
-            if let Some(uia_rects) = &top.uia_rects {
-                candidates.extend_from_slice(uia_rects);
+            if top
+                .last_probe
+                .is_none_or(|p| x.abs_diff(p.x) >= 6 || y.abs_diff(p.y) >= 6)
+                && top.pending.is_none()
+                && !self.owner.is_null()
+                && let Some(worker) = uia_worker()
+            {
+                let (tx, rx) = mpsc::channel();
+                let job = Probe {
+                    target: top.hwnd as isize,
+                    owner: self.owner as isize,
+                    clip: top.rect,
+                    cursor: POINT { x, y },
+                    reply: tx,
+                };
+                if worker.try_send(job).is_ok() {
+                    top.pending = Some(rx);
+                    top.last_probe = Some(POINT { x, y });
+                }
             }
-
-            if let Some(best) = pick_smallest_containing(&candidates, x, y) {
+            // 先呈现 HWND 结果，异步 UIA 返回后仅细化当前鼠标下的识别框。
+            let candidates = std::iter::once(top.rect)
+                .chain(children.iter().copied())
+                .chain(top.uia_rects.iter().copied());
+            if let Some(best) = smallest_containing(candidates, x, y) {
                 return best;
             }
             return top.rect;
@@ -139,12 +171,12 @@ impl RectDetector {
 }
 
 /// 从候选矩形集合中选出包含 `(x, y)` 且面积最小的有效矩形。
-pub fn pick_smallest_containing(candidates: &[RECT], x: i32, y: i32) -> Option<RECT> {
+fn smallest_containing(candidates: impl Iterator<Item = RECT>, x: i32, y: i32) -> Option<RECT> {
     candidates
-        .iter()
-        .copied()
         .filter(|&rc| {
-            contains_point(rc, x, y) && rect_width(rc) >= MIN_ELEMENT_SIDE && rect_height(rc) >= MIN_ELEMENT_SIDE
+            contains_point(rc, x, y)
+                && rect_width(rc) >= MIN_ELEMENT_SIDE
+                && rect_height(rc) >= MIN_ELEMENT_SIDE
         })
         .min_by_key(|&rc| rect_area(rc))
 }
@@ -228,7 +260,10 @@ fn collect_top_windows(virtual_rect: RECT) -> Vec<TopWindow> {
     };
     // SAFETY: EnumWindows 按屏幕 Z 序同步枚举全部顶层窗口。
     unsafe {
-        EnumWindows(Some(top_window_enum_proc), &mut ctx as *mut EnumTopCtx as LPARAM);
+        EnumWindows(
+            Some(top_window_enum_proc),
+            &mut ctx as *mut EnumTopCtx as LPARAM,
+        );
     }
     ctx.results
 }
@@ -295,12 +330,13 @@ unsafe extern "system" fn top_window_enum_proc(hwnd: HWND, lparam: LPARAM) -> i3
             return 1;
         }
 
-        let child_rects = collect_child_rects(hwnd, clipped);
         ctx.results.push(TopWindow {
             hwnd,
             rect: clipped,
-            child_rects,
-            uia_rects: None,
+            child_rects: None,
+            pending: None,
+            last_probe: None,
+            uia_rects: Vec::new(),
         });
     }
     1
@@ -361,6 +397,46 @@ fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
+pub const WM_DETECTION_READY: u32 = WM_APP + 97;
+
+struct Probe {
+    target: isize,
+    owner: isize,
+    clip: RECT,
+    cursor: POINT,
+    reply: mpsc::Sender<Vec<RECT>>,
+}
+
+// UIA 可等待其他应用的无障碍提供方。整个进程只使用一个后台工作线程和一个待处理位置。
+fn uia_worker() -> Option<&'static SyncSender<Probe>> {
+    static WORKER: OnceLock<Option<SyncSender<Probe>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<Probe>(1);
+            std::thread::Builder::new()
+                .name("screenshot-uia".into())
+                .spawn(move || {
+                    let session = UiaSession::new();
+                    for job in receiver {
+                        let rects = session
+                            .as_ref()
+                            .map(|s| {
+                                s.collect_window_rects(job.target as HWND, job.clip, job.cursor)
+                            })
+                            .unwrap_or_default();
+                        if job.reply.send(rects).is_ok() {
+                            unsafe {
+                                PostMessageW(job.owner as HWND, WM_DETECTION_READY, 0, 0);
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+}
+
 /// 轻量 COM UI Automation 会话封装，用于识别浏览器/VS Code/Electron/WinUI 内部面板与控件矩形。
 struct UiaSession {
     com_initialized: bool,
@@ -370,9 +446,9 @@ struct UiaSession {
 
 impl UiaSession {
     fn new() -> Option<Self> {
-        // SAFETY: 在当前 UI 线程按 STA 模式初始化 COM 并创建 CUIAutomation 实例。
+        // SAFETY: 在专用工作线程按 MTA 模式初始化 COM 并创建 CUIAutomation 实例。
         unsafe {
-            let init_hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let init_hr = CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
             // S_OK (0) 或 S_FALSE (1) 需要配对 CoUninitialize；RPC_E_CHANGED_MODE 表示线程已以其他模式初始化。
             let com_initialized = init_hr == 0 || init_hr == 1;
             if init_hr < 0 && init_hr != -2147417850 {
@@ -395,7 +471,7 @@ impl UiaSession {
             }
 
             let mut walker: *mut c_void = ptr::null_mut();
-            let walker_hr = uia_get_control_view_walker(automation, &mut walker);
+            let walker_hr = uia_get_raw_view_walker(automation, &mut walker);
             if walker_hr < 0 || walker.is_null() {
                 com_release(automation);
                 if com_initialized {
@@ -412,20 +488,24 @@ impl UiaSession {
         }
     }
 
-    fn collect_window_rects(&self, hwnd: HWND, clip: RECT) -> Vec<RECT> {
-        let mut out = Vec::new();
-        let deadline = Instant::now() + UIA_BUDGET;
+    fn collect_window_rects(&self, hwnd: HWND, clip: RECT, cursor: POINT) -> Vec<RECT> {
+        let mut search = Search {
+            cursor,
+            visited: 0,
+            deadline: Instant::now() + UIA_BUDGET,
+            rects: Vec::new(),
+        };
 
         // SAFETY: 所有获取到的 COM 指针都在函数返回前配对 Release。
         unsafe {
             let mut root: *mut c_void = ptr::null_mut();
             if uia_element_from_handle(self.automation, hwnd, &mut root) < 0 || root.is_null() {
-                return out;
+                return Vec::new();
             }
-            self.walk_children(root, clip, 0, deadline, &mut out);
+            self.walk_children(root, clip, 0, &mut search);
             com_release(root);
         }
-        out
+        search.rects
     }
 
     unsafe fn walk_children(
@@ -433,10 +513,9 @@ impl UiaSession {
         parent: *mut c_void,
         clip: RECT,
         depth: usize,
-        deadline: Instant,
-        out: &mut Vec<RECT>,
+        search: &mut Search,
     ) {
-        if depth >= UIA_MAX_DEPTH || out.len() >= UIA_MAX_NODES || Instant::now() >= deadline {
+        if depth >= UIA_MAX_DEPTH || search.exhausted() {
             return;
         }
 
@@ -448,27 +527,34 @@ impl UiaSession {
         }
 
         while !child.is_null() {
-            if out.len() >= UIA_MAX_NODES || Instant::now() >= deadline {
+            if search.exhausted() {
                 unsafe {
                     com_release(child);
                 }
                 break;
             }
 
-            let mut offscreen: i32 = 0;
-            let _ = unsafe { elem_get_is_offscreen(child, &mut offscreen) };
+            search.visited += 1;
             let mut raw_rc: RECT = unsafe { std::mem::zeroed() };
             let got_rc = unsafe { elem_get_bounding_rect(child, &mut raw_rc) } >= 0;
 
-            if offscreen == 0
-                && got_rc
+            // 原始视图保留图片、图标及无独立边界的布局节点，优先走鼠标所在的分支。
+            if !got_rc || rect_area(raw_rc) == 0 {
+                unsafe {
+                    self.walk_children(child, clip, depth + 1, search);
+                }
+            } else if contains_point(raw_rc, search.cursor.x, search.cursor.y)
                 && let Some(clipped) = intersect_rect(raw_rc, clip)
                 && rect_width(clipped) >= MIN_ELEMENT_SIDE
                 && rect_height(clipped) >= MIN_ELEMENT_SIDE
             {
-                out.push(clipped);
-                unsafe {
-                    self.walk_children(child, clipped, depth + 1, deadline, out);
+                let mut offscreen: i32 = 0;
+                let _ = unsafe { elem_get_is_offscreen(child, &mut offscreen) };
+                if offscreen == 0 {
+                    search.rects.push(clipped);
+                    unsafe {
+                        self.walk_children(child, clipped, depth + 1, search);
+                    }
                 }
             }
 
@@ -482,6 +568,19 @@ impl UiaSession {
             }
             child = next;
         }
+    }
+}
+
+struct Search {
+    cursor: POINT,
+    visited: usize,
+    deadline: Instant,
+    rects: Vec<RECT>,
+}
+
+impl Search {
+    fn exhausted(&self) -> bool {
+        self.visited >= UIA_MAX_NODES || Instant::now() >= self.deadline
     }
 }
 
@@ -535,14 +634,14 @@ unsafe fn uia_element_from_handle(
     }
 }
 
-unsafe fn uia_get_control_view_walker(
+unsafe fn uia_get_raw_view_walker(
     automation: *mut c_void,
     out_walker: *mut *mut c_void,
 ) -> HRESULT {
-    // SAFETY: IUIAutomation::get_ControlViewWalker 位于 vtable 槽位 14。
+    // SAFETY: IUIAutomation::get_RawViewWalker 位于 vtable 槽位 16。
     unsafe {
         let f: extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
-            std::mem::transmute(vtbl_slot(automation, 14));
+            std::mem::transmute(vtbl_slot(automation, 16));
         f(automation, out_walker)
     }
 }
@@ -624,9 +723,18 @@ mod tests {
         let candidates = [window_rc, panel_rc, button_rc, tiny_noise];
 
         let to_tuple = |o: Option<RECT>| o.map(|r| (r.left, r.top, r.right, r.bottom));
-        assert_eq!(to_tuple(pick_smallest_containing(&candidates, 72, 72)), to_tuple(Some(button_rc)));
-        assert_eq!(to_tuple(pick_smallest_containing(&candidates, 300, 300)), to_tuple(Some(panel_rc)));
-        assert_eq!(to_tuple(pick_smallest_containing(&candidates, 800, 600)), to_tuple(Some(window_rc)));
-        assert!(pick_smallest_containing(&candidates, 1200, 900).is_none());
+        assert_eq!(
+            to_tuple(smallest_containing(candidates.iter().copied(), 72, 72)),
+            to_tuple(Some(button_rc))
+        );
+        assert_eq!(
+            to_tuple(smallest_containing(candidates.iter().copied(), 300, 300)),
+            to_tuple(Some(panel_rc))
+        );
+        assert_eq!(
+            to_tuple(smallest_containing(candidates.iter().copied(), 800, 600)),
+            to_tuple(Some(window_rc))
+        );
+        assert!(smallest_containing(candidates.iter().copied(), 1200, 900).is_none());
     }
 }
