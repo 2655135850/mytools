@@ -87,7 +87,9 @@
         "copy_path": true,
         "open_folder": true,
         "open_url": true,
-        "reveal": true
+        "reveal": true,
+        "search_folder": true,
+        "search_clipboard_folder": true
       }
     },
     "screenshot": {

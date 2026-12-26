@@ -1,12 +1,14 @@
 //! 文件搜索使用独立的窗口图标。标题栏与剪贴板沿用同一套字号、边距和浅色分隔线。
 use crate::app::theme::*;
+use std::path::Path;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC},
+    Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, HDC},
     UI::WindowsAndMessaging::*,
 };
 
 pub(super) const HEIGHT: i32 = 48;
+pub(super) const CLEAR_FOLDER: u32 = 1;
 const COMMANDS: [u32; 3] = [SC_MINIMIZE, SC_MAXIMIZE, SC_CLOSE];
 
 // 以 32 为设计尺寸，在每个目标像素内采样 4×4 次，边缘按预乘透明度写入图标。
@@ -53,32 +55,70 @@ fn icon(size: i32) -> HICON {
     icon_from_pixels(size as usize, &pixels)
 }
 
-pub(super) struct Caption {
-    icons: [HICON; 3],
-    dpi: u32,
-    pub hot: Option<u32>,
-    pub pressed: Option<u32>,
+pub(crate) struct SearchIcon {
+    handle: HICON,
+    size: i32,
 }
 
-impl Drop for Caption {
+impl SearchIcon {
+    pub fn new(size: i32) -> Self {
+        Self {
+            handle: icon(size),
+            size,
+        }
+    }
+
+    pub fn draw(&self, dc: HDC, x: i32, y: i32) {
+        unsafe {
+            DrawIconEx(
+                dc,
+                x,
+                y,
+                self.handle,
+                self.size,
+                self.size,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            );
+        }
+    }
+}
+
+impl Drop for SearchIcon {
     fn drop(&mut self) {
-        for icon in self.icons {
-            if !icon.is_null() {
-                unsafe {
-                    DestroyIcon(icon);
-                }
+        if !self.handle.is_null() {
+            unsafe {
+                DestroyIcon(self.handle);
             }
         }
     }
 }
 
+pub(super) struct Caption {
+    icons: [SearchIcon; 3],
+    dpi: u32,
+    pub hot: Option<u32>,
+    pub pressed: Option<u32>,
+}
+
 impl Caption {
     pub fn attach(hwnd: HWND, dpi: u32) -> Self {
-        let icons = [16, 24, 32].map(|size| icon(scale(size, dpi)));
+        let icons = [16, 24, 32].map(|size| SearchIcon::new(scale(size, dpi)));
         // 使用窗口级图标，重建窗口或跨屏时不会留下指向过期句柄的窗口类。
         unsafe {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icons[0] as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icons[2] as isize);
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                ICON_SMALL as usize,
+                icons[0].handle as isize,
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                ICON_BIG as usize,
+                icons[2].handle as isize,
+            );
         }
         Self {
             dpi,
@@ -88,30 +128,50 @@ impl Caption {
         }
     }
 
-    fn buttons(&self, w: i32) -> [(u32, RECT); 3] {
+    fn folder_tag(&self, w: i32) -> RECT {
         let s = |n| scale(n, self.dpi);
-        std::array::from_fn(|i| {
-            let right = w - s(10 + (2 - i as i32) * 39);
-            (
-                COMMANDS[i],
-                RECT {
-                    left: right - s(36),
-                    right,
-                    top: s(9),
-                    bottom: s(39),
-                },
-            )
-        })
+        RECT {
+            left: s(232),
+            right: (w - s(146)).min(s(740)),
+            top: s(9),
+            bottom: s(39),
+        }
     }
 
-    pub fn button(&self, w: i32, pt: POINT) -> Option<u32> {
-        self.buttons(w)
+    fn buttons(&self, w: i32, scoped: bool) -> impl Iterator<Item = (u32, RECT)> + '_ {
+        let s = |n| scale(n, self.dpi);
+        let tag = self.folder_tag(w);
+        COMMANDS
             .into_iter()
+            .enumerate()
+            .map(move |(i, cmd)| {
+                let right = w - s(10 + (2 - i as i32) * 39);
+                (
+                    cmd,
+                    RECT {
+                        left: right - s(36),
+                        right,
+                        top: s(9),
+                        bottom: s(39),
+                    },
+                )
+            })
+            .chain(scoped.then_some((
+                CLEAR_FOLDER,
+                RECT {
+                    left: tag.right - s(30),
+                    ..tag
+                },
+            )))
+    }
+
+    pub fn button(&self, w: i32, pt: POINT, scoped: bool) -> Option<u32> {
+        self.buttons(w, scoped)
             .find(|(_, r)| pt_in_rect(*r, pt.x, pt.y))
             .map(|(cmd, _)| cmd)
     }
 
-    pub fn hit(&self, area: RECT, pt: POINT, maximized: bool) -> u32 {
+    pub fn hit(&self, area: RECT, pt: POINT, maximized: bool, scoped: bool) -> u32 {
         if !maximized {
             let edge = scale(5, self.dpi);
             let left = pt.x < edge;
@@ -141,30 +201,25 @@ impl Caption {
                 return HTRIGHT;
             }
         }
-        if pt.y < scale(HEIGHT, self.dpi) && self.button(area.right, pt).is_none() {
+        if pt.y < scale(HEIGHT, self.dpi) && self.button(area.right, pt, scoped).is_none() {
             HTCAPTION
         } else {
             HTCLIENT
         }
     }
 
-    pub fn draw(&self, dc: HDC, w: i32, fonts: &FontSet, count: Option<usize>, maximized: bool) {
+    pub fn draw(
+        &self,
+        dc: HDC,
+        w: i32,
+        fonts: &FontSet,
+        count: Option<usize>,
+        folder: Option<&Path>,
+        maximized: bool,
+    ) {
         let s = |n| scale(n, self.dpi);
         let h = s(HEIGHT);
-        let size = s(24);
-        unsafe {
-            DrawIconEx(
-                dc,
-                s(16),
-                (h - size) / 2,
-                self.icons[1],
-                size,
-                size,
-                0,
-                std::ptr::null_mut(),
-                DI_NORMAL,
-            );
-        }
+        self.icons[1].draw(dc, s(16), (h - self.icons[1].size) / 2);
         let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
         let title = RECT {
             left: s(48),
@@ -183,7 +238,7 @@ impl Caption {
                 &format!("{number} 项"),
                 RECT {
                     left: s(125),
-                    right: w - s(138),
+                    right: if folder.is_some() { s(228) } else { w - s(138) },
                     ..title
                 },
                 fonts.caption,
@@ -191,7 +246,35 @@ impl Caption {
                 flags,
             );
         }
-        for (cmd, r) in self.buttons(w) {
+        if let Some(path) = folder {
+            let r = self.folder_tag(w);
+            fill_round_rect(dc, r, s(7), rgb(232, 241, 255), None);
+            let ink = rgb(27, 72, 143);
+            draw_text(
+                dc,
+                "范围",
+                RECT {
+                    left: r.left + s(10),
+                    ..r
+                },
+                fonts.caption,
+                ink,
+                flags,
+            );
+            draw_text(
+                dc,
+                &path.to_string_lossy(),
+                RECT {
+                    left: r.left + s(44),
+                    right: r.right - s(32),
+                    ..r
+                },
+                fonts.caption,
+                ink,
+                flags | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS,
+            );
+        }
+        for (cmd, r) in self.buttons(w, folder.is_some()) {
             let hover = self.hot == Some(cmd);
             if hover {
                 let bg = if cmd == SC_CLOSE {
@@ -219,7 +302,7 @@ impl Caption {
                 line(x - d, y + d, x - d, y - d);
             };
             match cmd {
-                SC_CLOSE => {
+                SC_CLOSE | CLEAR_FOLDER => {
                     line(x - d, y - d, x + d + 1, y + d + 1);
                     line(x - d, y + d, x + d + 1, y - d - 1);
                 }
@@ -244,7 +327,10 @@ mod tests {
             let s = |n| scale(n, dpi);
             let caption = Caption {
                 dpi,
-                icons: [std::ptr::null_mut(); 3],
+                icons: std::array::from_fn(|_| SearchIcon {
+                    handle: std::ptr::null_mut(),
+                    size: 0,
+                }),
                 hot: None,
                 pressed: None,
             };
@@ -254,19 +340,38 @@ mod tests {
                 right: s(710),
                 bottom: s(335),
             };
-            let hit = |x, y, max| caption.hit(area, POINT { x: s(x), y: s(y) }, max);
+            let hit = |x, y, max| caption.hit(area, POINT { x: s(x), y: s(y) }, max, false);
             assert_eq!(hit(320, 22, false), HTCAPTION);
             assert_eq!(hit(320, 60, false), HTCLIENT);
             assert_eq!(hit(1, 1, false), HTTOPLEFT);
             assert_eq!(hit(709, 334, false), HTBOTTOMRIGHT);
             assert_eq!(hit(709, 334, true), HTCLIENT);
-            for (cmd, r) in caption.buttons(area.right) {
+            let tag = caption.folder_tag(area.right);
+            let x = POINT {
+                x: tag.right - s(15),
+                y: s(24),
+            };
+            assert_eq!(caption.hit(area, x, false, false), HTCAPTION);
+            assert_eq!(caption.button(area.right, x, true), Some(CLEAR_FOLDER));
+            assert_eq!(
+                caption.hit(
+                    area,
+                    POINT {
+                        x: tag.left + s(12),
+                        y: x.y
+                    },
+                    false,
+                    true
+                ),
+                HTCAPTION
+            );
+            for (cmd, r) in caption.buttons(area.right, true) {
                 let pt = POINT {
                     x: (r.left + r.right) / 2,
                     y: (r.top + r.bottom) / 2,
                 };
-                assert_eq!(caption.hit(area, pt, false), HTCLIENT);
-                assert_eq!(caption.button(area.right, pt), Some(cmd));
+                assert_eq!(caption.hit(area, pt, false, true), HTCLIENT);
+                assert_eq!(caption.button(area.right, pt, true), Some(cmd));
             }
         }
     }

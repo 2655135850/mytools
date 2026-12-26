@@ -5,7 +5,12 @@ use super::{
     query::{Column, Input, Kind},
 };
 use crate::app::{clipboard, theme::*, ui::*};
-use std::{cell::RefCell, mem, path::PathBuf, ptr};
+use std::{
+    cell::RefCell,
+    mem,
+    path::{Path, PathBuf},
+    ptr,
+};
 use windows_sys::Win32::{
     Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
@@ -99,6 +104,39 @@ impl Layout {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) enum Scope {
+    Configured(Vec<PathBuf>),
+    Folder(PathBuf),
+}
+
+struct Search {
+    scope: Scope,
+    engine: Engine,
+    input: Input,
+}
+
+impl Search {
+    fn new(hwnd: HWND, scope: Scope) -> Result<Self, String> {
+        let roots = match &scope {
+            Scope::Configured(roots) => roots.clone(),
+            Scope::Folder(path) => vec![path.clone()],
+        };
+        Ok(Self {
+            scope,
+            engine: Engine::new(hwnd, roots)?,
+            input: Input::default(),
+        })
+    }
+
+    fn folder(&self) -> Option<&Path> {
+        match &self.scope {
+            Scope::Folder(path) => Some(path),
+            Scope::Configured(_) => None,
+        }
+    }
+}
+
 struct Window {
     hwnd: HWND,
     edit: HWND,
@@ -107,8 +145,8 @@ struct Window {
     grip: Option<i32>,
     loaded: bool,
     dpi: u32,
-    engine: Engine,
-    input: Input,
+    current: Search,
+    regular: Option<Search>,
     version: u64,
     first: usize,
     selected: Option<usize>,
@@ -132,7 +170,10 @@ impl Window {
     }
     fn request(&mut self, reset: bool) {
         self.loaded = false;
-        self.version = self.engine.request(Some(self.input.clone()), reset);
+        self.version = self
+            .current
+            .engine
+            .request(Some(self.current.input.clone()), reset);
         self.first = 0;
         self.selected = None;
         self.rows.clear();
@@ -150,7 +191,7 @@ impl Window {
     }
     fn update(&mut self, keep_selection: bool) {
         let page = self.layout().page();
-        let view = self.engine.view();
+        let view = self.current.engine.view();
         if self.version != 0 && self.version == view.version {
             self.loaded = true;
             let first_results = self.count == 0;
@@ -242,6 +283,7 @@ impl Window {
             w,
             &self.fonts,
             self.loaded.then_some(self.count),
+            self.current.folder(),
             unsafe { IsZoomed(self.hwnd) != 0 },
         );
         fill_round_rect(dc, m.search, s(8), BG_SURFACE, Some(BORDER_STRONG));
@@ -261,7 +303,7 @@ impl Window {
             Some(BORDER_LIGHT),
         );
         for (i, &(kind, label)) in TYPES.iter().enumerate() {
-            let on = kind == self.input.kind;
+            let on = kind == self.current.input.kind;
             let r = m.types[i];
             if on {
                 fill_round_rect(dc, r, s(8), light, Some(rgb(196, 216, 246)));
@@ -275,7 +317,7 @@ impl Window {
             );
         }
         for (r, label, on) in [
-            (m.paths, "匹配路径", self.input.paths),
+            (m.paths, "匹配路径", self.current.input.paths),
             (m.refresh, "刷新", false),
         ] {
             fill_round_rect(
@@ -307,7 +349,7 @@ impl Window {
             let mut r = m.columns[i];
             r.left += s(6);
             r.right -= s(10);
-            let arrow = match self.input.order {
+            let arrow = match self.current.input.order {
                 Some((c, d)) if c == col => {
                     if d {
                         " ↓"
@@ -526,17 +568,29 @@ fn request(reset: bool) {
         unsafe {
             KillTimer(p.hwnd, DELAY);
         }
-        p.input.text = input;
+        p.current.input.text = input;
         p.request(reset);
     });
     update(false);
 }
 fn hide() {
-    if let Some(hwnd) = with(|p| {
-        p.version = p.engine.request(None, false);
+    // 不让临时目录在关闭后继续占用索引和监听句柄。
+    if with(|p| p.current.folder().is_some() && p.regular.is_none()) == Some(true) {
+        shutdown();
+        return;
+    }
+    if let Some((hwnd, edit, text)) = with(|p| {
+        let text = p.regular.take().map(|regular| {
+            p.current = regular;
+            p.current.input.text.clone()
+        });
+        p.version = p.current.engine.request(None, false);
         p.rows.clear();
-        p.hwnd
+        (p.hwnd, p.edit, text)
     }) {
+        if let Some(text) = text {
+            set_window_text(edit, &text);
+        }
         unsafe {
             KillTimer(hwnd, DELAY);
             ShowWindow(hwnd, SW_HIDE);
@@ -680,17 +734,17 @@ fn click(hwnd: HWND, msg: u32, pt: POINT) {
         return;
     }
     if let Some(i) = m.types.iter().position(|r| inside(*r)) {
-        with(|p| p.input.kind = TYPES[i].0);
+        with(|p| p.current.input.kind = TYPES[i].0);
     } else if inside(m.paths) {
-        with(|p| p.input.paths = !p.input.paths);
+        with(|p| p.current.input.paths = !p.current.input.paths);
     } else if let Some(i) = m.columns.iter().position(|r| inside(*r)) {
         with(|p| {
             let col = HEADERS[i].0;
-            let desc = match p.input.order {
+            let desc = match p.current.input.order {
                 Some((c, d)) if c == col => !d,
                 _ => matches!(col, Column::Modified | Column::Size),
             };
-            p.input.order = Some((col, desc));
+            p.current.input.order = Some((col, desc));
         });
     } else {
         return;
@@ -795,7 +849,9 @@ fn pointer(hwnd: HWND, msg: u32, pt: POINT) {
     let mut command = None;
     with(|p| {
         let m = p.layout();
-        let button = p.caption.button(m.area.right, pt);
+        let button = p
+            .caption
+            .button(m.area.right, pt, p.current.folder().is_some());
         match msg {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 if let Some(cmd) = button {
@@ -880,7 +936,9 @@ fn pointer(hwnd: HWND, msg: u32, pt: POINT) {
         } else if redraw {
             InvalidateRect(hwnd, ptr::null(), 0);
         }
-        if let Some(mut cmd) = command {
+        if command == Some(caption::CLEAR_FOLDER) {
+            crate::app::post_action(crate::app::AppAction::LaunchTool("file_search".into()));
+        } else if let Some(mut cmd) = command {
             if cmd == SC_MAXIMIZE && IsZoomed(hwnd) != 0 {
                 cmd = SC_RESTORE;
             }
@@ -908,8 +966,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_NCHITTEST => {
                 let mut pt = position(lp);
                 ScreenToClient(hwnd, &mut pt);
-                return with(|p| p.caption.hit(p.layout().area, pt, IsZoomed(hwnd) != 0))
-                    .unwrap_or(HTCLIENT) as LRESULT;
+                return with(|p| {
+                    p.caption.hit(
+                        p.layout().area,
+                        pt,
+                        IsZoomed(hwnd) != 0,
+                        p.current.folder().is_some(),
+                    )
+                })
+                .unwrap_or(HTCLIENT) as LRESULT;
             }
             WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
             WM_CLOSE => hide(),
@@ -989,7 +1054,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     0
 }
 
-fn create(roots: Vec<PathBuf>) -> Result<(), String> {
+fn create(scope: Scope) -> Result<(), String> {
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -1064,7 +1129,7 @@ fn create(roots: Vec<PathBuf>) -> Result<(), String> {
             edit,
             "搜索文件名或路径    例如  *.pdf   或   项目 ext:docx;xlsx",
         );
-        let engine = match Engine::new(hwnd, roots) {
+        let current = match Search::new(hwnd, scope) {
             Ok(s) => s,
             Err(e) => {
                 DestroyWindow(hwnd);
@@ -1079,8 +1144,8 @@ fn create(roots: Vec<PathBuf>) -> Result<(), String> {
             caption: Caption::attach(hwnd, dpi),
             grip: None,
             loaded: false,
-            engine,
-            input: Input::default(),
+            current,
+            regular: None,
             version: 0,
             rows: Vec::new(),
             selected: None,
@@ -1094,15 +1159,52 @@ fn create(roots: Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn show(roots: Vec<PathBuf>) -> Result<(), String> {
-    if !WINDOW.with_borrow(Option::is_some) {
-        create(roots)?
+fn prepare(scope: Scope) -> Result<(), String> {
+    let Some((hwnd, edit)) = with(|p| (p.hwnd, p.edit)) else {
+        create(scope)?;
+        request(false);
+        return Ok(());
+    };
+    let text = get_window_text(edit);
+    let next_text = with(|p| -> Result<_, String> {
+        if p.current.scope == scope {
+            if p.current.folder().is_none() {
+                return Ok(None);
+            }
+            p.current.input = Input::default();
+        } else {
+            let next = if p.regular.as_ref().is_some_and(|s| s.scope == scope) {
+                p.regular.take().unwrap()
+            } else {
+                Search::new(hwnd, scope)?
+            };
+            // 普通搜索只保留一份。目录间切换直接释放旧的临时索引。
+            let mut old = mem::replace(&mut p.current, next);
+            if p.current.folder().is_none() {
+                p.regular = None;
+            } else if old.folder().is_none() {
+                old.engine.request(None, false);
+                old.input.text = text;
+                p.regular = Some(old);
+            }
+        }
+        Ok(Some(p.current.input.text.clone()))
+    })
+    .unwrap()?;
+    if let Some(text) = next_text {
+        // 设置文本同步触发 EN_CHANGE，须在释放窗口借用后进行。
+        set_window_text(edit, &text);
+        request(false);
+    } else if unsafe { IsWindowVisible(hwnd) } == 0 {
+        request(false);
     }
+    Ok(())
+}
+
+pub(super) fn show(scope: Scope) -> Result<(), String> {
+    prepare(scope)?;
     let (hwnd, edit) = with(|p| (p.hwnd, p.edit)).unwrap();
     unsafe {
-        if IsWindowVisible(hwnd) == 0 {
-            request(false)
-        }
         ShowWindow(
             hwnd,
             if IsIconic(hwnd) != 0 {
@@ -1146,29 +1248,86 @@ mod tests {
         assert_eq!(file_size(1536), "1.5 KB");
     }
 
+    fn wait_for_search() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        loop {
+            update(true);
+            if with(|p| {
+                let v = p.current.engine.view();
+                p.loaded && v.version == p.version && !v.building
+            })
+            .unwrap()
+            {
+                break;
+            }
+            assert!(now.elapsed() < Duration::from_secs(6));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn temporary_scope_limits_results_and_preserves_regular_search() {
+        let root = std::env::current_dir().unwrap();
+        let configured = || Scope::Configured(vec![root.join("src/file_search")]);
+        let app = root.join("src/app");
+        let docs = root.join("docs/07-file-search");
+        prepare(configured()).unwrap();
+        let edit = with(|p| p.edit).unwrap();
+        with(|p| p.current.input.kind = Kind::File);
+        // 输入尚在防抖期间时，通过侧键进入另一个未列入普通索引的目录。
+        set_window_text(edit, "window.rs");
+        prepare(Scope::Folder(app.clone())).unwrap();
+        wait_for_search();
+        assert_eq!(get_window_text(edit), "");
+        assert_eq!(with(|p| p.current.input.kind), Some(Kind::All));
+        assert!(
+            with(|p| {
+                let view = p.current.engine.view();
+                view.rows.iter().all(|h| h.parent().starts_with(&app))
+                    && view
+                        .rows
+                        .iter()
+                        .any(|h| h.path() == app.join("ui/main_window.rs"))
+            })
+            .unwrap()
+        );
+        set_window_text(edit, "main_window.rs");
+        assert!(handle_key(edit, VK_F5));
+        wait_for_search();
+        assert_eq!(with(|p| p.count), Some(1));
+        prepare(Scope::Folder(docs.clone())).unwrap();
+        wait_for_search();
+        assert!(with(|p| p.count > 0 && p.rows.iter().all(|h| h.parent() == docs)).unwrap());
+        prepare(configured()).unwrap();
+        wait_for_search();
+        assert_eq!(get_window_text(edit), "window.rs");
+        assert_eq!(with(|p| p.current.input.kind), Some(Kind::File));
+        assert_eq!(
+            with(|p| p.selected().unwrap().path()),
+            Some(root.join("src/file_search/window.rs"))
+        );
+        prepare(Scope::Folder(app.clone())).unwrap();
+        assert!(handle_key(edit, VK_ESCAPE));
+        assert_eq!(get_window_text(edit), "window.rs");
+        assert!(with(|p| p.current.scope == configured() && p.regular.is_none()).unwrap());
+        shutdown();
+
+        // 第一次就从目录入口启动时，关闭不会顺带创建一个全盘索引。
+        prepare(Scope::Folder(app)).unwrap();
+        hide();
+        assert!(WINDOW.with_borrow(Option::is_none));
+    }
+
     #[test]
     fn hidden_window_updates_results_and_keeps_stale_rows_inactive() {
-        use std::time::{Duration, Instant};
-        create(vec![std::env::current_dir().unwrap().join("src")]).unwrap();
+        create(Scope::Configured(vec![
+            std::env::current_dir().unwrap().join("src"),
+        ]))
+        .unwrap();
         let (hwnd, edit) = with(|p| (p.hwnd, p.edit)).unwrap();
-        let wait = || {
-            let now = Instant::now();
-            loop {
-                update(true);
-                if with(|p| {
-                    let v = p.engine.view();
-                    v.version == p.version && !v.building
-                })
-                .unwrap()
-                {
-                    break;
-                }
-                assert!(now.elapsed() < Duration::from_secs(6));
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
         request(false);
-        wait();
+        wait_for_search();
         assert!(with(|p| p.count > p.rows.len() && !p.rows.is_empty()).unwrap());
         unsafe {
             for kind in [ICON_SMALL, ICON_BIG] {
@@ -1198,7 +1357,7 @@ mod tests {
         set_window_text(edit, "main.rs");
         assert!(with(|p| p.selected().is_none()).unwrap());
         request(false);
-        wait();
+        wait_for_search();
         assert!(with(|p| p.selected().unwrap().path().ends_with("src/main.rs")).unwrap());
         let r = with(|p| p.layout().types[2]).unwrap();
         click(
@@ -1209,7 +1368,7 @@ mod tests {
                 y: r.top + 1,
             },
         );
-        wait();
+        wait_for_search();
         assert_eq!(with(|p| p.count), Some(0));
         shutdown();
     }

@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, GetLogicalDrives,
 };
 
+pub(crate) use caption::SearchIcon;
 pub(crate) use window::{handle_key, shutdown};
 pub struct FileSearch;
 
@@ -56,7 +57,7 @@ impl ToolModule for FileSearch {
         Ok(())
     }
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
-        window::show(roots(ctx.tool_config)?)
+        window::show(window::Scope::Configured(roots(ctx.tool_config)?))
     }
 }
 
@@ -89,6 +90,21 @@ fn local_folder(path: &Path) -> bool {
             })
 }
 
+pub(crate) fn can_search_folder(path: &Path) -> bool {
+    !path.components().any(|c| c == Component::ParentDir) && local_folder(path)
+}
+
+pub(crate) fn open_folder(path: &Path) -> Result<(), String> {
+    if !crate::app::tool_enabled("file_search") {
+        return Err("文件搜索已停用".into());
+    }
+    // 菜单展示后目录可能已被移动或替换。单个路径中的分号是目录名的一部分。
+    if !can_search_folder(path) || path.read_dir().is_err() {
+        return Err("无法读取该文件夹，请检查目录位置和访问权限".into());
+    }
+    window::show(window::Scope::Folder(path.components().collect()))
+}
+
 fn roots(cfg: &ToolConfig) -> Result<Vec<PathBuf>, String> {
     let raw = cfg
         .settings
@@ -110,7 +126,7 @@ fn roots(cfg: &ToolConfig) -> Result<Vec<PathBuf>, String> {
     } else {
         for value in raw.split(';').map(str::trim).filter(|v| !v.is_empty()) {
             let path = PathBuf::from(value.trim_matches('"'));
-            if path.components().any(|c| c == Component::ParentDir) || !local_folder(&path) {
+            if !can_search_folder(&path) {
                 return Err("请填写本机固定盘上的有效目录，不支持链接目录".into());
             }
             let path: PathBuf = path.components().collect();
@@ -131,6 +147,22 @@ fn roots(cfg: &ToolConfig) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_folder_validates_one_literal_local_directory() {
+        let here = std::env::current_dir().unwrap();
+        let path = here
+            .join(".dev")
+            .join(format!("搜索 目录;{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let valid = can_search_folder(&path);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(valid);
+        assert!(!can_search_folder(&path));
+        assert!(!can_search_folder(&here.join("Cargo.toml")));
+        assert!(!can_search_folder(&here.join("src/../docs")));
+        assert!(!can_search_folder(Path::new(r"\\host\share")));
+    }
+
     #[test]
     fn scope_collapses_nested_paths_and_rejects_network_and_relative_paths() {
         let here = std::env::current_dir().unwrap();

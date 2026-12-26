@@ -64,8 +64,12 @@ pub fn has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(TEXT) != 0 }
 }
 
+pub(crate) fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(FILES) != 0 }
+}
+
 pub(crate) fn may_have_image() -> bool {
-    has_image() || unsafe { IsClipboardFormatAvailable(FILES) != 0 }
+    has_image() || has_files()
 }
 
 fn has_image() -> bool {
@@ -133,7 +137,7 @@ pub(crate) fn history_block(limit: usize) -> Option<(u32, Vec<u8>)> {
 pub(crate) enum Content {
     Text(String),
     Image(u32, Vec<u8>),
-    ImageFile(std::path::PathBuf),
+    File(std::path::PathBuf),
 }
 
 fn copied_file() -> Option<std::path::PathBuf> {
@@ -155,8 +159,8 @@ fn copied_file() -> Option<std::path::PathBuf> {
     }
 }
 
-pub(crate) fn snapshot(text: bool, image: bool) -> Option<Content> {
-    if !(text && has_text() || image && may_have_image()) {
+pub(crate) fn snapshot(text: bool, image: bool, folder: bool) -> Option<Content> {
+    if !(text && has_text() || image && may_have_image() || folder && has_files()) {
         return None;
     }
     read(|| {
@@ -166,11 +170,11 @@ pub(crate) fn snapshot(text: bool, image: bool) -> Option<Content> {
             return block(&[png, mime, DIB, DIBV5], 96 * 1024 * 1024 + 124)
                 .map(|(format, bytes)| Content::Image(format, bytes));
         }
-        if image
-            && unsafe { IsClipboardFormatAvailable(FILES) != 0 }
+        if (image || folder)
+            && has_files()
             && let Some(file) = copied_file()
         {
-            return Some(Content::ImageFile(file));
+            return Some(Content::File(file));
         }
         if text && has_text() {
             return unsafe { read_unicode_block(GetClipboardData(TEXT)) }.map(Content::Text);

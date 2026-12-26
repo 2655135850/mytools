@@ -27,6 +27,7 @@ impl ToolModule for MouseActions {
                 "上下文",
                 "路径",
                 "导航",
+                "文件夹内搜索",
                 "剪贴板",
                 "链接",
                 "网址",
@@ -56,6 +57,9 @@ impl ToolModule for MouseActions {
             (true, true) => {
                 Some(|| shell_or_menu() || clipboard::has_text() || clipboard::may_have_image())
             }
+            (true, false) if actions.iter().any(|a| a.searches_clipboard_folder()) => {
+                Some(|| shell_or_menu() || clipboard::has_text() || clipboard::has_files())
+            }
             (true, false) => Some(|| shell_or_menu() || clipboard::has_text()),
             (false, true) => Some(|| shell_or_menu() || clipboard::may_have_image()),
             _ => Some(shell_or_menu),
@@ -70,6 +74,9 @@ impl ToolModule for MouseActions {
         let mut actions = actions::enabled(ctx.tool_config);
         if !crate::ai::enabled() {
             actions.retain(|a| !a.online());
+        }
+        if !crate::app::tool_enabled("file_search") {
+            actions.retain(|a| !a.searches_folder() && !a.searches_clipboard_folder());
         }
         popup::toggle(actions)
     }

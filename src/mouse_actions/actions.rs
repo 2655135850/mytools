@@ -1,4 +1,4 @@
-use std::{os::windows::ffi::OsStrExt, ptr};
+use std::{os::windows::ffi::OsStrExt, path::PathBuf, ptr};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -8,6 +8,7 @@ use crate::app::clipboard::copy_text;
 use crate::app::config::ToolConfig;
 use crate::app::module::{SettingKind, SettingSpec, SettingValue};
 use crate::app::ui::open_directory_in_explorer;
+use crate::file_search;
 use crate::screenshot::{self, recognition::Image};
 
 use super::selection::{Apartment, Item};
@@ -20,6 +21,43 @@ pub struct Context {
     pub selected: Option<String>,
     pub copied_text: Option<String>,
     pub image: Option<Image>,
+    pub search_folder: bool,
+    pub search_clipboard_folder: bool,
+}
+
+impl Context {
+    // 只在拾取线程检查目录。复制的路径与当前选择相同时，优先保留已启用的选中项操作。
+    pub fn check_folders(&mut self, selected: bool, copied: bool, file: Option<PathBuf>) {
+        let selected = match self.items.as_slice() {
+            [item] if selected && item.directory && file_search::can_search_folder(&item.path) => {
+                Some(&item.path)
+            }
+            _ => None,
+        };
+        self.search_folder = selected.is_some();
+        self.search_clipboard_folder = false;
+        if !copied {
+            return;
+        }
+        let path = match (&file, &self.copied) {
+            (Some(path), _) => path,
+            (None, Some(Target::Path(item))) if item.directory => &item.path,
+            _ => return,
+        };
+        let lower = |p: &PathBuf| PathBuf::from(p.to_string_lossy().to_lowercase());
+        if selected.is_some_and(|p| lower(p) == lower(path))
+            || !file_search::can_search_folder(path)
+        {
+            return;
+        }
+        if let Some(path) = file {
+            self.copied = Some(Target::Path(Item {
+                path,
+                directory: true,
+            }));
+        }
+        self.search_clipboard_folder = true;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +80,7 @@ pub enum Icon {
     Path,
     Name,
     Folder,
+    Search,
     Locate,
     Web,
 }
@@ -117,6 +156,15 @@ const ACTIONS: &[Action] = &[
         run: |_, ctx| open_directory_in_explorer(&ctx.items[0].path),
     },
     Action {
+        key: "search_folder",
+        label: "在文件夹内搜索",
+        description: "在选中的本机文件夹及其子目录中搜索",
+        group: Group::Navigate,
+        icon: Icon::Search,
+        available: |ctx| ctx.search_folder,
+        run: |_, ctx| file_search::open_folder(&ctx.items[0].path),
+    },
+    Action {
         key: "reveal",
         label: "定位到所在目录",
         description: "单选时打开上级目录并选中该项",
@@ -190,6 +238,18 @@ const ACTIONS: &[Action] = &[
         },
     },
     Action {
+        key: "search_clipboard_folder",
+        label: "在已复制的文件夹内搜索",
+        description: "复制本机文件夹或目录路径后，在该目录内搜索",
+        group: Group::Clipboard,
+        icon: Icon::Search,
+        available: |ctx| ctx.search_clipboard_folder,
+        run: |_, ctx| match &ctx.copied {
+            Some(Target::Path(item)) if item.directory => file_search::open_folder(&item.path),
+            _ => Err("未识别到文件夹".into()),
+        },
+    },
+    Action {
         key: "open_url",
         label: "打开链接",
         description: "使用系统默认浏览器访问复制的网页链接",
@@ -215,6 +275,14 @@ impl Action {
 
     pub fn reads_text(&self) -> bool {
         self.group == Group::Clipboard || self.key == "translate_clipboard"
+    }
+
+    pub fn searches_folder(&self) -> bool {
+        self.key == "search_folder"
+    }
+
+    pub fn searches_clipboard_folder(&self) -> bool {
+        self.key == "search_clipboard_folder"
     }
 }
 
@@ -384,6 +452,76 @@ mod tests {
         assert_eq!(keys(&cfg, &items), ["copy_path", "copy_name"]);
         cfg.settings.insert("copy_name".into(), false.into());
         assert_eq!(keys(&cfg, &items), ["copy_path"]);
+    }
+
+    #[test]
+    fn folder_search_respects_both_toggles_and_prefers_the_selection_for_duplicates() {
+        let root = std::env::current_dir().unwrap();
+        let mut ctx = Context {
+            items: vec![Item {
+                path: root.clone(),
+                directory: true,
+            }],
+            copied: Target::parse(&format!(
+                "\"{}\\\"",
+                root.display().to_string().to_uppercase()
+            )),
+            ..Default::default()
+        };
+        let searches = |cfg: &ToolConfig, ctx: &mut Context| {
+            let actions = enabled(cfg);
+            ctx.check_folders(
+                actions.iter().any(|a| a.searches_folder()),
+                actions.iter().any(|a| a.searches_clipboard_folder()),
+                None,
+            );
+            actions
+                .into_iter()
+                .filter(|a| {
+                    (a.searches_folder() || a.searches_clipboard_folder()) && (a.available)(ctx)
+                })
+                .map(|a| a.key)
+                .collect::<Vec<_>>()
+        };
+        let mut cfg = ToolConfig::default();
+        assert_eq!(searches(&cfg, &mut ctx), ["search_folder"]);
+        cfg.settings.insert("search_folder".into(), false.into());
+        assert_eq!(searches(&cfg, &mut ctx), ["search_clipboard_folder"]);
+        cfg.settings
+            .insert("search_clipboard_folder".into(), false.into());
+        assert!(searches(&cfg, &mut ctx).is_empty());
+    }
+
+    #[test]
+    fn copied_shell_folder_is_searchable_but_files_links_and_multi_selection_are_not() {
+        let root = std::env::current_dir().unwrap();
+        let mut ctx = Context::default();
+        ctx.check_folders(false, true, Some(root.clone()));
+        assert!(ctx.search_clipboard_folder);
+        assert!(matches!(ctx.copied, Some(Target::Path(i)) if i.path == root && i.directory));
+
+        let file = root.join("Cargo.toml");
+        let mut ctx = Context {
+            items: vec![
+                Item {
+                    path: root,
+                    directory: true,
+                },
+                Item {
+                    path: file.clone(),
+                    directory: false,
+                },
+            ],
+            ..Default::default()
+        };
+        ctx.check_folders(true, true, Some(file.clone()));
+        assert!(!ctx.search_folder && !ctx.search_clipboard_folder && ctx.copied.is_none());
+        ctx.items.remove(0);
+        for text in [file.to_str().unwrap(), "https://example.org", "普通文字"] {
+            ctx.copied = Target::parse(text);
+            ctx.check_folders(true, true, None);
+            assert!(!ctx.search_folder && !ctx.search_clipboard_folder);
+        }
     }
 
     #[test]

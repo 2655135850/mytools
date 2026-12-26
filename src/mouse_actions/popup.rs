@@ -32,6 +32,7 @@ use crate::app::theme::{
 use crate::app::ui::{
     apply_dwm_rounded_corners, module_handle, popup, show_info_message, window_dpi,
 };
+use crate::file_search::SearchIcon;
 use crate::screenshot::recognition::Image;
 
 const WM_READY: u32 = WM_APP + 31;
@@ -60,6 +61,7 @@ struct Row {
     action: &'static Action,
     rect: RECT,
     separator: bool,
+    preview: Option<String>,
 }
 
 struct Menu {
@@ -69,6 +71,7 @@ struct Menu {
     context: Context,
     rows: Vec<Row>,
     image_header: Option<i32>,
+    search_icon: Option<SearchIcon>,
     width: i32,
     height: i32,
     selected: Option<usize>,
@@ -98,6 +101,8 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     let read_text = actions.iter().any(|a| a.group == Group::Text);
     let read_clipboard = actions.iter().any(|a| a.reads_text());
     let read_image = actions.iter().any(|a| a.uses_image());
+    let search_folder = actions.iter().any(|a| a.searches_folder());
+    let search_clipboard = actions.iter().any(|a| a.searches_clipboard_folder());
     let read_items = actions
         .iter()
         .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
@@ -105,8 +110,9 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     thread::Builder::new()
         .name("mouse-context".into())
         .spawn(move || {
-            let snapshot = clipboard::snapshot(read_clipboard, read_image);
+            let snapshot = clipboard::snapshot(read_clipboard, read_image, search_clipboard);
             let mut ctx = Context::default();
+            let mut file = None;
             if read_text {
                 ctx.selected = source.selected_text();
             }
@@ -114,8 +120,13 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
                 ctx.items = source.read().unwrap_or_default();
             }
             match snapshot {
-                Some(clipboard::Content::ImageFile(path)) => {
-                    ctx.image = Image::copied_file(&path);
+                Some(clipboard::Content::File(path)) => {
+                    if read_image {
+                        ctx.image = Image::copied_file(&path);
+                    }
+                    if ctx.image.is_none() {
+                        file = Some(path);
+                    }
                 }
                 Some(clipboard::Content::Image(format, bytes)) => {
                     ctx.image = Image::from_clipboard(format, &bytes);
@@ -132,6 +143,7 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
                 }
                 None => {}
             }
+            ctx.check_folders(search_folder, search_clipboard, file);
             if tx.send(ctx).is_ok() {
                 unsafe { PostMessageW(target as HWND, WM_READY, 0, 0) };
             }
@@ -336,20 +348,32 @@ impl Menu {
                     s(22)
                 });
             }
+            // 同一组只预览一次。两个目录同时可搜索时，分别标注来源。
+            let preview = if action.group == Group::Clipboard && previous != Some(Group::Clipboard)
+            {
+                context.copied.as_ref().map(|target| {
+                    let mut text = target.preview();
+                    if separator {
+                        text.insert_str(0, "剪贴板 · ");
+                    }
+                    text
+                })
+            } else if action.searches_folder() && context.search_clipboard_folder {
+                Some(format!("已选 · {}", items[0].path.display()))
+            } else {
+                None
+            };
             let rect = RECT {
                 left: s(6),
                 right: width - s(6),
                 top: y,
-                bottom: y + s(if action.group == Group::Clipboard {
-                    51
-                } else {
-                    35
-                }),
+                bottom: y + s(if preview.is_some() { 51 } else { 35 }),
             };
             rows.push(Row {
                 action,
                 rect,
                 separator,
+                preview,
             });
             y = rect.bottom;
             previous = Some(action.group);
@@ -359,6 +383,10 @@ impl Menu {
             fonts: FontSet::new(dpi),
             title,
             context,
+            search_icon: rows
+                .iter()
+                .any(|row| matches!(row.action.icon, Icon::Search))
+                .then(|| SearchIcon::new(s(24))),
             rows,
             image_header,
             width,
@@ -453,27 +481,23 @@ impl Menu {
             let mut label = row.action.label;
             let mut icon = row.action.icon;
             let mut label_rect = RECT { left: s(44), ..r };
-            if row.action.group == Group::Clipboard
-                && let Some(target) = &self.context.copied
-            {
-                if matches!(target, Target::Path(item) if !item.directory) {
+            if let Some(preview) = &row.preview {
+                if row.action.group == Group::Clipboard
+                    && matches!(&self.context.copied, Some(Target::Path(item)) if !item.directory)
+                {
                     label = "定位文件";
                     icon = Icon::Locate;
                 }
                 label_rect.top += s(4);
                 label_rect.bottom = r.top + s(26);
-                let mut preview = target.preview();
-                if row.separator {
-                    preview.insert_str(0, "剪贴板 · ");
-                }
-                let ellipsis = if matches!(target, Target::Path(_)) {
+                let ellipsis = if matches!(&self.context.copied, Some(Target::Path(_))) {
                     DT_PATH_ELLIPSIS
                 } else {
                     DT_END_ELLIPSIS
                 };
                 draw_text(
                     dc,
-                    &preview,
+                    preview,
                     RECT {
                         left: s(44),
                         top: r.top + s(25),
@@ -557,6 +581,11 @@ impl Menu {
             Icon::Folder => {
                 fill_round_rect(dc, rect(14, -8, 24, 0), s(2), rgb(234, 162, 62), None);
                 fill_round_rect(dc, rect(14, -5, 35, 8), s(3), rgb(251, 194, 86), None);
+            }
+            Icon::Search => {
+                if let Some(icon) = &self.search_icon {
+                    icon.draw(dc, s(13), y - s(12));
+                }
             }
             Icon::Web => {
                 let x = s(24);
@@ -699,6 +728,46 @@ mod tests {
         let y = local.image_header.unwrap();
         assert!(y > local.rows[0].rect.bottom && y < local.rows[1].rect.top);
         assert!(local.rows.iter().all(|r| !r.action.online()));
+    }
+
+    #[test]
+    fn folder_search_previews_distinct_sources_once_per_group() {
+        use crate::app::config::ToolConfig;
+        use crate::mouse_actions::{actions, selection::Item};
+        let root = std::env::current_dir().unwrap();
+        let folder = root.join("src");
+        let mut ctx = Context {
+            items: vec![Item {
+                path: root.clone(),
+                directory: true,
+            }],
+            copied: Target::parse(&folder.to_string_lossy()),
+            ..Default::default()
+        };
+        ctx.check_folders(true, true, None);
+        let actions = actions::enabled(&ToolConfig::default())
+            .into_iter()
+            .filter(|a| (a.available)(&ctx))
+            .collect();
+        let menu = Menu::new(ctx, actions, 96);
+        let previews = menu
+            .rows
+            .iter()
+            .filter_map(|r| r.preview.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            previews,
+            [
+                format!("已选 · {}", root.display()),
+                format!("剪贴板 · {}", folder.display())
+            ]
+        );
+        assert!(
+            menu.rows
+                .iter()
+                .any(|r| r.action.searches_folder() && r.action.group == Group::Navigate)
+        );
+        assert!(menu.rows.iter().any(|r| r.action.searches_clipboard_folder() && r.action.group == Group::Clipboard));
     }
 
     #[test]
