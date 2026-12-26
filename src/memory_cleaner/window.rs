@@ -18,9 +18,11 @@ const TIMER: usize = 1;
 const FLAGS: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const GREEN: u32 = rgb(5, 122, 87);
 const WARNING: u32 = rgb(159, 92, 15);
+const RESTART_LABEL: &str = "以管理员身份重启";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
+    RestartAsAdmin,
     Settings,
     Close,
     Clean,
@@ -44,20 +46,35 @@ impl Panel {
         self.plan.iter().any(|a| a.allowed(self.admin))
     }
 
-    fn note(&self) -> Option<&'static str> {
-        if !self.can_run() {
-            Some("请从托盘退出 mytools，再以管理员身份运行。")
-        } else if !self.admin {
-            Some("普通权限仅清理当前登录会话中可访问的进程工作集。")
-        } else if self.plan.iter().any(|a| a.risky()) {
-            Some("清理所选区域可能导致系统短暂卡顿。")
+    fn notes(&self) -> impl Iterator<Item = (&'static str, u32)> {
+        let notes = if self.admin {
+            let risk = self.plan.iter().any(|a| a.risky());
+            [
+                risk.then_some(("清理所选区域可能导致系统短暂卡顿。", WARNING)),
+                (!cfg!(debug_assertions)).then_some((
+                    "可在「App 本体设置」中选择登录时以管理员身份启动。",
+                    TEXT_SECONDARY,
+                )),
+            ]
         } else {
-            None
-        }
+            let scope = if self.can_run() {
+                "普通权限仅清理本次登录中可访问的进程工作集。"
+            } else {
+                "所选项目均需管理员权限，请点击上方「以管理员身份重启」。"
+            };
+            [
+                Some((scope, TEXT_SECONDARY)),
+                Some((
+                    "重启后整个工具箱以管理员身份运行，剪贴板历史将清空。",
+                    WARNING,
+                )),
+            ]
+        };
+        notes.into_iter().flatten()
     }
 
     fn footer(&self) -> i32 {
-        ROW_TOP + ROW * self.plan.len() as i32 + 12 + if self.note().is_some() { 22 } else { 0 }
+        ROW_TOP + ROW * self.plan.len() as i32 + 12 + 22 * self.notes().count() as i32
     }
 
     fn size(&self) -> (i32, i32) {
@@ -76,22 +93,37 @@ impl Panel {
 
     fn button(&self, target: Button) -> RECT {
         match target {
+            Button::RestartAsAdmin => self.rect(146, 8, 310, 40),
             Button::Settings => self.rect(317, 8, 369, 40),
             Button::Close => self.rect(374, 8, 406, 40),
             Button::Clean => self.rect(292, self.footer() + 14, 400, self.footer() + 54),
         }
     }
 
+    fn restart_label(&self) -> RECT {
+        self.rect(179, 8, 303, 40)
+    }
+
+    fn enabled(&self, target: Button, busy: bool) -> bool {
+        match target {
+            Button::RestartAsAdmin => !busy && !self.admin,
+            Button::Settings => !busy,
+            Button::Close => true,
+            Button::Clean => !busy && self.can_run(),
+        }
+    }
+
     fn hit(&self, lp: LPARAM) -> Option<Button> {
         let x = lp as i16 as i32;
         let y = (lp >> 16) as i16 as i32;
-        [Button::Close, Button::Settings, Button::Clean]
-            .into_iter()
-            .find(|&b| {
-                pt_in_rect(self.button(b), x, y)
-                    && (b == Button::Close || !super::busy())
-                    && (b != Button::Clean || self.can_run())
-            })
+        [
+            Button::Close,
+            Button::Settings,
+            Button::RestartAsAdmin,
+            Button::Clean,
+        ]
+        .into_iter()
+        .find(|&b| pt_in_rect(self.button(b), x, y) && self.enabled(b, super::busy()))
     }
 
     fn release(&mut self, msg: u32, lp: LPARAM) -> Option<Button> {
@@ -157,11 +189,48 @@ impl Panel {
         fill_rect(dc, rc(0, 0, WIDTH, self.footer() + 68), BG_SURFACE);
         text(
             "内存清理",
-            rc(20, 0, 200, 48),
+            rc(20, 0, 140, 48),
             f.title,
             TEXT_PRIMARY,
             DT_LEFT,
         );
+        if self.admin {
+            draw_circle(dc, s(251), s(24), s(3), STATUS_ON);
+            text("管理员", rc(261, 8, 310, 40), f.body, GREEN, DT_LEFT);
+        } else {
+            let button = self.button(Button::RestartAsAdmin);
+            let bg = if self.pressed == Some(Button::RestartAsAdmin) {
+                BG_SELECTED
+            } else {
+                BG_WINDOW
+            };
+            fill_round_rect(dc, button, s(6), bg, Some(BORDER_LIGHT));
+            // 系统共享盾牌图标的生命周期由 Windows 管理。
+            unsafe {
+                let icon = LoadIconW(ptr::null_mut(), IDI_SHIELD);
+                if !icon.is_null() {
+                    DrawIconEx(
+                        dc,
+                        s(158),
+                        s(16),
+                        icon,
+                        s(16),
+                        s(16),
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+            }
+            let color = if busy { TEXT_MUTED } else { TEXT_PRIMARY };
+            text(
+                RESTART_LABEL,
+                self.restart_label(),
+                f.body,
+                color,
+                DT_CENTER,
+            );
+        }
         for b in [Button::Settings, Button::Close] {
             if self.pressed == Some(b) {
                 fill_round_rect(dc, self.button(b), s(6), BG_SELECTED, None);
@@ -212,14 +281,15 @@ impl Panel {
             );
             top += ROW;
         }
-        if let Some(note) = self.note() {
+        for (note, color) in self.notes() {
             text(
                 note,
                 rc(20, top + 3, 400, top + 25),
                 f.caption,
-                WARNING,
+                color,
                 DT_LEFT,
             );
+            top += 22;
         }
 
         let foot = self.footer();
@@ -252,7 +322,7 @@ impl Panel {
             TEXT_SECONDARY,
             DT_LEFT,
         );
-        let color = if busy || !self.can_run() {
+        let color = if !self.enabled(Button::Clean, busy) {
             TEXT_MUTED
         } else if self.pressed == Some(Button::Clean) {
             ACCENT_HOVER
@@ -348,9 +418,19 @@ fn confirm(start: impl FnOnce(Vec<Action>, bool) -> Result<(), String>) -> Resul
 }
 
 fn invoke(hwnd: HWND, button: Button) {
+    let enabled = PANEL.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|p| p.hwnd == hwnd && p.enabled(button, super::busy()))
+    });
+    if !enabled {
+        return;
+    }
     match button {
         Button::Close => close(),
-        _ if super::busy() => {}
+        Button::RestartAsAdmin => {
+            close();
+            app::post_action(AppAction::RestartAsAdmin);
+        }
         Button::Settings => {
             close();
             app::post_action(AppAction::OpenToolConfig("memory_cleaner".into()));
@@ -500,7 +580,8 @@ fn confirmation_needs_permission_and_a_complete_click() {
     assert!(!p.can_run());
     assert_eq!(p.hit(clean), None);
     p.admin = true;
-    assert!(p.note().is_some_and(|note| note.contains("卡顿")));
+    assert!(p.notes().any(|(note, _)| note.contains("卡顿")));
+    let clean = point(p.button(Button::Clean));
     assert_eq!(p.release(WM_LBUTTONUP, clean), None);
     p.pressed = p.hit(clean);
     assert_eq!(p.release(WM_CAPTURECHANGED, clean), None);
@@ -513,4 +594,42 @@ fn confirmation_needs_permission_and_a_complete_click() {
     p.plan.push(Action::WorkingSets);
     assert!(p.can_run());
     assert!(!Action::Standby.allowed(p.admin));
+}
+
+#[test]
+fn restart_button_fits_and_needs_an_explicit_click_in_normal_mode() {
+    for dpi in [96, 120, 144, 192] {
+        let mut p = Panel {
+            hwnd: ptr::null_mut(),
+            dpi,
+            fonts: FontSet::new(dpi),
+            plan: vec![Action::FileCache],
+            admin: false,
+            pressed: None,
+        };
+        let restart = Button::RestartAsAdmin;
+        let area = p.button(restart);
+        let label = p.restart_label();
+        let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+        assert!(!dc.is_null());
+        let width = measure_text_width(dc, RESTART_LABEL, p.fonts.body);
+        let notes_fit = p
+            .notes()
+            .all(|(note, _)| measure_text_width(dc, note, p.fonts.caption) <= scale(380, dpi));
+        unsafe { DeleteDC(dc) };
+        assert!(width > 0 && width <= label.right - label.left);
+        assert!(notes_fit);
+        assert!(p.notes().any(|(note, _)| note.contains("剪贴板历史")));
+        assert!(area.left >= scale(140, dpi) && area.right < p.button(Button::Settings).left);
+        assert!(area.left < label.left && label.right < area.right);
+        assert!(!p.enabled(Button::Clean, false));
+        assert!(!p.enabled(restart, true));
+        let click = ((label.top as LPARAM + 2) << 16) | (label.left as LPARAM + 2);
+        assert_eq!(p.release(WM_LBUTTONUP, click), None);
+        p.pressed = p.hit(click);
+        assert_eq!(p.release(WM_LBUTTONUP, click), Some(restart));
+        p.admin = true;
+        assert_eq!(p.hit(click), None);
+        assert!(p.enabled(Button::Clean, false));
+    }
 }

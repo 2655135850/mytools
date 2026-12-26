@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::app::hotkey::parse_trigger;
 use crate::app::startup::Registration;
-use crate::app::module::{ModuleRegistry, SettingKind, SettingSpec, SettingValue};
+use crate::app::module::{ModuleRegistry, SelectOption, SettingKind, SettingSpec, SettingValue};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const CONFIG_DIR_NAME: &str = "mytools";
@@ -38,7 +38,7 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CoreSettings {
-    /// 上次保存的自启动选择。打开设置时以当前用户实际注册项为准。
+    /// 只记录上次是否启用。管理员登录启动取决于本机任务，配置文件不授予权限。
     pub auto_start: bool,
     /// 呼出主设置界面的触发方式（支持键盘组合键或鼠标侧键/中键/长按右键）。
     pub main_window_hotkey: String,
@@ -263,6 +263,42 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(src, dst).map_err(|e| format!("替换配置文件失败：{e}"))
 }
 
+fn startup_setting(registration: Registration, release: bool) -> (SettingSpec, SettingValue) {
+    let other = registration == Registration::Other;
+    let mut spec = SettingSpec {
+        key: "auto_start",
+        label: "开机自启动",
+        description: if other {
+            "已有不同的启动命令，开启后将替换此启动项"
+        } else {
+            "当前用户登录 Windows 后自动运行并驻留托盘"
+        },
+        kind: SettingKind::Toggle,
+        default: SettingValue::Bool(false),
+    };
+    if !release {
+        return (spec, SettingValue::Bool(registration.enabled()));
+    }
+    spec.label = "登录启动方式";
+    spec.description = if other {
+        "普通权限将替换已有的其他启动项"
+    } else {
+        "管理员权限适用于整个工具箱"
+    };
+    spec.kind = SettingKind::Select { options: &[
+        SelectOption { value: "off", label: "关闭" },
+        SelectOption { value: "normal", label: "普通权限" },
+        SelectOption { value: "admin", label: "管理员权限" },
+    ] };
+    spec.default = SettingValue::Select("off".into());
+    let value = match registration {
+        Registration::Administrator => "admin",
+        Registration::Current => "normal",
+        _ => "off",
+    };
+    (spec, SettingValue::Select(value.into()))
+}
+
 /// 生成 App 本体设置的声明式配置项，与所有内置工具共用同一套统一配置窗口。
 pub(super) fn app_setting_specs(
     config_path: &Path,
@@ -271,17 +307,7 @@ pub(super) fn app_setting_specs(
     let default = CoreSettings::default();
     let mut specs = Vec::with_capacity(5);
     if let Some(registration) = startup {
-        specs.push(SettingSpec {
-            key: "auto_start",
-            label: "开机自启动",
-            description: if registration == Registration::Other {
-                "已有不同的启动命令，开启后将替换此启动项"
-            } else {
-                "当前用户登录 Windows 后自动运行并驻留托盘"
-            },
-            kind: SettingKind::Toggle,
-            default: SettingValue::Bool(default.auto_start),
-        });
+        specs.push(startup_setting(registration, !cfg!(debug_assertions)).0);
     }
     specs.extend([
         SettingSpec {
@@ -324,7 +350,7 @@ pub(super) fn extract_app_setting_values(
 ) -> BTreeMap<String, SettingValue> {
     let mut map = BTreeMap::new();
     if let Some(registration) = startup {
-        map.insert("auto_start".into(), SettingValue::Bool(registration == Registration::Current));
+        map.insert("auto_start".into(), startup_setting(registration, !cfg!(debug_assertions)).1);
     }
     map.insert(
         "main_window_hotkey".to_string(),
@@ -346,12 +372,24 @@ pub(super) fn extract_app_setting_values(
 }
 
 /// 将统一配置窗口编辑后的键值写回 App 本体配置。
-pub fn apply_app_setting_values(
+pub(super) fn apply_app_setting_values(
     settings: &mut CoreSettings,
     values: &BTreeMap<String, SettingValue>,
-) {
-    if let Some(SettingValue::Bool(v)) = values.get("auto_start") {
-        settings.auto_start = *v;
+) -> Result<Option<Registration>, String> {
+    let requested = match values.get("auto_start") {
+        None => None,
+        Some(SettingValue::Bool(true)) => Some(Registration::Current),
+        Some(SettingValue::Bool(false)) => Some(Registration::Missing),
+        Some(SettingValue::Select(value)) => Some(match value.as_str() {
+            "off" => Registration::Missing,
+            "normal" => Registration::Current,
+            "admin" => Registration::Administrator,
+            _ => return Err("无效的登录启动方式".into()),
+        }),
+        _ => return Err("无效的登录启动设置".into()),
+    };
+    if let Some(mode) = requested {
+        settings.auto_start = mode.enabled();
     }
     if let Some(SettingValue::Hotkey(v)) = values.get("main_window_hotkey") {
         settings.main_window_hotkey = normalize_trigger_string(v);
@@ -362,6 +400,7 @@ pub fn apply_app_setting_values(
     if let Some(SettingValue::Bool(v)) = values.get("show_settings_on_relaunch") {
         settings.show_settings_on_relaunch = *v;
     }
+    Ok(requested)
 }
 
 /// 生成单个内置工具模块的完整配置项（主体通用项 + 模块专属项）。
@@ -505,25 +544,26 @@ fn json_to_setting_value(raw: &Value, default: &SettingValue) -> SettingValue {
     }
 }
 
-/// 比较打开窗口时看到的状态，仅在开关发生变化时更新系统，失败则恢复原配置。
+/// 比较打开窗口时看到的状态，仅在启动方式发生变化时更新系统，失败则恢复原配置。
 pub(super) fn save_app_settings(
     path: &Path,
     old: &AppConfig,
     next: &AppConfig,
     startup: &mut Option<Registration>,
-    sync: impl FnOnce(Registration, bool) -> Result<(), String>,
+    requested: Option<Registration>,
+    sync: impl FnOnce(Registration, Registration) -> Result<(), String>,
 ) -> Result<(), String> {
     save_atomic(path, next)?;
-    let enabled = next.app.auto_start;
-    if let Some(previous) = *startup
-        && (previous == Registration::Current) != enabled
+    if let (Some(previous), Some(desired)) = (*startup, requested)
+        && previous != desired
+        && (previous.enabled() || desired.enabled())
     {
-        if let Err(err) = sync(previous, enabled) {
+        if let Err(err) = sync(previous, desired) {
             save_atomic(path, old).map_err(|rollback| format!("{err}。恢复配置失败：{rollback}"))?;
             return Err(err);
         }
         // 热键冲突时窗口仍打开，下次保存以刚完成的修改为准。
-        *startup = Some(if enabled { Registration::Current } else { Registration::Missing });
+        *startup = Some(desired);
     }
     Ok(())
 }
@@ -605,6 +645,48 @@ mod tests {
     }
 
     #[test]
+    fn release_login_selection_uses_system_state_and_only_saves_an_enable_flag() {
+        use Registration::*;
+        let mut core = CoreSettings::default();
+        for (actual, expected) in [(Missing, Missing), (Other, Missing), (Current, Current), (Administrator, Administrator)] {
+            let (spec, current) = startup_setting(actual, true);
+            assert!(matches!(spec.kind, SettingKind::Select { options } if options.len() == 3));
+            let values = BTreeMap::from([(spec.key.to_owned(), current)]);
+            assert_eq!(apply_app_setting_values(&mut core, &values).unwrap(), Some(expected));
+            assert_eq!(core.auto_start, expected.enabled());
+        }
+        let empty = BTreeMap::new();
+        assert_eq!(apply_app_setting_values(&mut core, &empty).unwrap(), None);
+        let bad = BTreeMap::from([("auto_start".into(), SettingValue::Select("unknown".into()))]);
+        assert!(apply_app_setting_values(&mut core, &bad).is_err());
+    }
+
+    #[test]
+    fn changing_login_privilege_syncs_even_when_auto_start_stays_on() {
+        use Registration::{Administrator, Current};
+        let dir = test_directory("login-mode");
+        let path = dir.join(CONFIG_FILE_NAME);
+        let mut config = AppConfig::default();
+        config.app.auto_start = true;
+        let mut state = Some(Current);
+        for (from, to) in [(Current, Administrator), (Administrator, Current)] {
+            let mut sync_calls = 0;
+            for _ in 0..2 {
+                save_app_settings(&path, &config, &config, &mut state, Some(to), |old, new| {
+                    assert_eq!((old, new), (from, to));
+                    sync_calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(sync_calls, 1);
+            assert_eq!(state, Some(to));
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn startup_changes_only_on_explicit_save_and_rolls_back_on_error() {
         let dir = test_directory("auto-start");
         let path = dir.join(CONFIG_FILE_NAME);
@@ -614,23 +696,25 @@ mod tests {
         local.app.auto_start = false;
         let mut state = Some(Registration::Other);
         let no_change = |_, _| panic!("未切换自启开关时不应写入注册表");
-        save_app_settings(&path, &copied, &local, &mut state, no_change).unwrap();
-        save_app_settings(&path, &local, &copied, &mut state, |old, enabled| {
+        let off = Some(Registration::Missing);
+        let on = Some(Registration::Current);
+        save_app_settings(&path, &copied, &local, &mut state, off, no_change).unwrap();
+        save_app_settings(&path, &local, &copied, &mut state, on, |old, desired| {
             assert_eq!(old, Registration::Other);
-            assert!(enabled);
+            assert_eq!(desired, Registration::Current);
             Ok(())
         }).unwrap();
         assert_eq!(state, Some(Registration::Current));
-        save_app_settings(&path, &copied, &copied, &mut state, no_change).unwrap();
-        let err = save_app_settings(&path, &copied, &local, &mut state, |_, enabled| {
-            assert!(!enabled);
+        save_app_settings(&path, &copied, &copied, &mut state, on, no_change).unwrap();
+        let err = save_app_settings(&path, &copied, &local, &mut state, off, |_, desired| {
+            assert_eq!(desired, Registration::Missing);
             Err("拒绝访问".into())
         }).unwrap_err();
         assert_eq!(err, "拒绝访问");
         assert_eq!(state, Some(Registration::Current));
         assert_eq!(serde_json::from_slice::<AppConfig>(&fs::read(&path).unwrap()).unwrap(), copied);
-        save_app_settings(&path, &copied, &local, &mut state, |_, enabled| {
-            assert!(!enabled);
+        save_app_settings(&path, &copied, &local, &mut state, off, |_, desired| {
+            assert_eq!(desired, Registration::Missing);
             Ok(())
         }).unwrap();
         assert_eq!(state, Some(Registration::Missing));
@@ -692,7 +776,7 @@ mod tests {
             "quick_launch_hotkey".to_string(),
             SettingValue::Hotkey("Ctrl+Space".to_string()),
         );
-        apply_app_setting_values(&mut core, &app_vals);
+        apply_app_setting_values(&mut core, &app_vals).unwrap();
         assert!(core.auto_start);
         assert_eq!(core.main_window_hotkey, "MouseX2");
         assert_eq!(core.quick_launch_hotkey, "Ctrl+Space");

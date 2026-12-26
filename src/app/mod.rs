@@ -1,5 +1,7 @@
 pub mod clipboard;
 pub mod config;
+mod elevation;
+pub(crate) use elevation::is_admin;
 pub mod hotkey;
 pub mod module;
 pub mod mouse_trigger;
@@ -16,7 +18,7 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -70,6 +72,7 @@ pub enum AppAction {
     /// 录制快捷键期间临时暂停全局热键，避免如 Alt+Space 被全局拦截无法重新录入。
     SetHotkeyCapture(bool),
     ShowTrayMenu,
+    RestartAsAdmin,
     Exit,
 }
 
@@ -114,7 +117,13 @@ pub fn run() {
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
     // 登录启动遇到已有实例时静默退出，仍保留手动重复启动时的唤醒能力。
     let notify = if startup::is_login_launch() { 0 } else { wakeup_msg };
-    let Some(_instance_guard) = acquire_single_instance(notify) else {
+    let restarting = elevation::is_restart();
+    if restarting && !elevation::is_admin() {
+        show_info_message(ptr::null_mut(), "mytools", "重启未获得管理员权限。");
+        return;
+    }
+    let Some(_instance_guard) = acquire_single_instance(SINGLE_INSTANCE_MUTEX, notify, restarting)
+    else {
         return;
     };
 
@@ -166,6 +175,9 @@ pub fn run() {
     RUNTIME.with(|slot| {
         *slot.borrow_mut() = Some(runtime);
     });
+    if restarting {
+        post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
+    }
 
     // 标准 Win32 消息循环：纯后台常驻，空闲时零 CPU 轮询。
     // SAFETY: 标准线程消息泵。
@@ -271,26 +283,71 @@ impl Drop for MutexGuard {
 }
 
 /// 确保单实例运行，只有手动重复启动时才通知已有实例按配置唤醒主窗口。
-fn acquire_single_instance(wakeup_msg: u32) -> Option<MutexGuard> {
-    let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
-    // SAFETY: 创建会话级命名互斥体判断单实例。
-    unsafe {
-        let handle = CreateMutexW(ptr::null(), 0, mutex_name.as_ptr());
+fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Option<MutexGuard> {
+    use std::time::{Duration, Instant};
+    let mutex_name = to_wide(name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // 这里只检测对象是否存在。普通进程不应申请管理员实例互斥体的写权限。
+        let handle = unsafe {
+            CreateMutexExW(
+                ptr::null(),
+                mutex_name.as_ptr(),
+                0,
+                SYNCHRONIZATION_SYNCHRONIZE,
+            )
+        };
+        let code = unsafe { GetLastError() };
         if handle.is_null() {
-            return Some(MutexGuard(ptr::null_mut()));
+            if wakeup_msg != 0 {
+                show_info_message(
+                    ptr::null_mut(),
+                    "mytools",
+                    &format!("无法确认单实例状态，请检查托盘中是否已运行 mytools（错误码 {code}）"),
+                );
+            }
+            return None;
         }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let class_w = to_wide(HOST_CLASS_NAME);
-            let existing = FindWindowW(class_w.as_ptr(), ptr::null());
+        if code != ERROR_ALREADY_EXISTS {
+            return Some(MutexGuard(handle));
+        }
+        unsafe { CloseHandle(handle) };
+        // 旧实例在清理托盘和热键后释放最后一个句柄。等待时不能自己持有该对象。
+        if restarting {
+            if Instant::now() >= deadline {
+                show_info_message(
+                    ptr::null_mut(),
+                    "mytools",
+                    "等待原实例退出超时，请检查托盘后重试。",
+                );
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        unsafe {
+            let existing = FindWindowW(to_wide(HOST_CLASS_NAME).as_ptr(), ptr::null());
             if !existing.is_null() && wakeup_msg != 0 {
                 AllowSetForegroundWindow(ASFW_ANY);
                 PostMessageW(existing, wakeup_msg, 0, 0);
             }
-            CloseHandle(handle);
-            return None;
         }
-        Some(MutexGuard(handle))
+        return None;
     }
+}
+
+#[test]
+fn restart_waits_for_the_original_instance_to_release_its_guard() {
+    let name = format!("Local\\mytools-test-restart-{}", std::process::id());
+    let old = acquire_single_instance(&name, 0, false).unwrap();
+    assert!(acquire_single_instance(&name, 0, false).is_none());
+    std::thread::scope(|scope| {
+        let restart = scope.spawn(|| acquire_single_instance(&name, 0, true).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!restart.is_finished());
+        drop(old);
+        assert!(restart.join().unwrap());
+    });
 }
 
 fn create_host_window() -> Result<HWND, String> {
@@ -596,6 +653,18 @@ fn execute_action(action: AppAction) {
                 }
             }
         }
+        AppAction::RestartAsAdmin => {
+            // ShellExecuteEx 可能进入嵌套消息循环，此处不持有任何运行态借用。
+            match elevation::request() {
+                Ok(true) => post_action(AppAction::Exit),
+                result => {
+                    if let Err(err) = result {
+                        show_info_message(ptr::null_mut(), "以管理员身份重启", &err);
+                    }
+                    post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
+                }
+            }
+        }
         AppAction::Exit => {
             // SAFETY: 退出 Win32 主消息循环，后续在 shutdown_runtime 中统一清理资源。
             unsafe {
@@ -649,9 +718,14 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
             let mut next_config = rt.config.clone();
             match &target {
                 ConfigTarget::AppCore => {
-                    apply_app_setting_values(&mut next_config.app, &values);
+                    let requested = apply_app_setting_values(&mut next_config.app, &values)?;
                     config::save_app_settings(
-                        &rt.config_path, &rt.config, &next_config, &mut rt.startup, startup::sync,
+                        &rt.config_path,
+                        &rt.config,
+                        &next_config,
+                        &mut rt.startup,
+                        requested,
+                        startup::sync,
                     )?;
                 }
                 ConfigTarget::Tool(tool_id) => {

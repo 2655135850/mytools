@@ -55,7 +55,7 @@ Get-ChildItem -LiteralPath .\dist -Force
 
 只分发 `dist\mytools.exe`，不附带图标、密钥、配置、构建缓存或安装程序。发布版使用[当前用户的漫游配置目录](../02-app/01-design.md)，不读取项目内的 `.dev\config.json`。打包后不自动运行或安装。
 
-单独试运行发布版前，先从托盘退出研发版。两个版本以不同的 Windows 完整性级别运行时，单实例检测可能失效，导致两个托盘实例争用快捷键。可用 `Get-Process -Name mytools -ErrorAction SilentlyContinue | Select-Object Id, Path` 核对运行路径。
+单独试运行发布版前，先从托盘退出研发版。两个版本共用单实例互斥体。普通权限的重复启动可能无法唤醒管理员实例的设置窗，此时从已有托盘打开设置。可用 `Get-Process -Name mytools -ErrorAction SilentlyContinue | Select-Object Id, Path` 核对运行路径。
 
 ## 3. 项目内构建与清理
 
@@ -70,3 +70,4 @@ Get-ChildItem -LiteralPath .\dist -Force
 - 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`：运行 `mytools.exe` 时不会弹出控制台黑窗，而执行 `cargo test` 时仍正常输出测试日志。
 - 更新入口时若遇到 `拒绝访问 (os error 5)`，先检查 `target\mytools.exe` 是否仍在运行。右键托盘选择「退出 mytools」后再替换。原路径替换不需要重新设置开机自启动。
 - 验证自启动时用隐藏窗口和模拟写入检查切换与回滚。可手动运行 `.\target\mytools.exe --autostart` 检查静默启动和重复启动行为。开发验证不得实际注册开机自启。
+- 运行 `cargo test app:: -- --include-ignored` 可额外只读检查本机 Program Files 目录权限和当前账户的任务查询接口。任务计划程序测试只在内存中往返 XML，管理员登录任务的写入在研发版及测试中禁用。无需同意 UAC、安装程序或改动系统启动项。

@@ -8,7 +8,6 @@ use std::{
     cell::RefCell,
     thread::{self, JoinHandle},
 };
-use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 use native::{Memory, memory};
 
@@ -149,7 +148,7 @@ impl ToolModule for MemoryCleaner {
     }
 
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
-        window::show(selected(ctx.tool_config)?, unsafe { IsUserAnAdmin() != 0 })
+        window::show(selected(ctx.tool_config)?, crate::app::is_admin())
     }
 }
 
