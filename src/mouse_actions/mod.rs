@@ -1,4 +1,4 @@
-//! 根据 Shell 选中项和本次触发时复制的路径或网址显示快捷操作。
+//! 按需读取文件、选中文字和剪贴板，菜单中的在线操作需手动触发。
 mod actions;
 mod popup;
 mod selection;
@@ -14,10 +14,12 @@ impl ToolModule for MouseActions {
         ToolMeta {
             id: "mouse_actions",
             name: "鼠标快捷操作",
-            description: "选中文件快捷操作，复制路径或链接后快速打开",
+            description: "选词翻译、文件操作、路径与链接导航",
             keywords: &[
                 "鼠标",
                 "侧键",
+                "选词",
+                "翻译",
                 "右键",
                 "上下文",
                 "路径",
@@ -39,6 +41,13 @@ impl ToolModule for MouseActions {
         fn shell_or_menu() -> bool {
             popup::is_foreground() || selection::Source::foreground().is_some_and(|s| s.is_shell())
         }
+        // 选区查询涉及跨进程 UIA 调用，只能在钩子返回后交给工作线程。
+        if actions::enabled(config)
+            .iter()
+            .any(|a| a.group == actions::Group::Text)
+        {
+            return None;
+        }
         if actions::enabled(config)
             .iter()
             .any(|a| a.group == actions::Group::Clipboard)
@@ -54,7 +63,11 @@ impl ToolModule for MouseActions {
     }
 
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
-        popup::toggle(actions::enabled(ctx.tool_config))
+        let mut actions = actions::enabled(ctx.tool_config);
+        if !crate::ai::enabled() {
+            actions.retain(|a| !matches!(a.icon, actions::Icon::Translate));
+        }
+        popup::toggle(actions)
     }
 }
 

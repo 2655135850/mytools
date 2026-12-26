@@ -2,13 +2,46 @@ use std::{ptr, slice, thread, time::Duration};
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    SetClipboardData, RegisterClipboardFormatW,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
 const CF_UNICODETEXT: u32 = 13;
+
+/// 尊重密码管理器及系统剪贴板历史排除标志。调用方已打开剪贴板。
+pub(crate) fn excluded() -> bool {
+    use windows_sys::core::w;
+    unsafe {
+        for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
+            let format = RegisterClipboardFormatW(name);
+            if format != 0 && IsClipboardFormatAvailable(format) != 0 {
+                return true;
+            }
+        }
+        let flag = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if flag == 0 || IsClipboardFormatAvailable(flag) == 0 {
+            return false;
+        }
+        let block = GetClipboardData(flag);
+        if block.is_null() || GlobalSize(block) < 4 {
+            return true;
+        }
+        let p = GlobalLock(block).cast::<u32>();
+        if p.is_null() {
+            return true;
+        }
+        let skip = ptr::read_unaligned(p) == 0;
+        GlobalUnlock(block);
+        skip
+    }
+}
+
+pub(crate) fn sensitive_text(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .any(|word| word.len() >= 16 && word.starts_with("sk-"))
+}
 
 pub fn has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
@@ -27,7 +60,11 @@ pub fn read_text() -> Option<String> {
             if OpenClipboard(ptr::null_mut()) == 0 {
                 continue;
             }
-            let text = read_unicode_block(GetClipboardData(CF_UNICODETEXT));
+            let text = if excluded() {
+                None
+            } else {
+                read_unicode_block(GetClipboardData(CF_UNICODETEXT))
+            };
             CloseClipboard();
             return text;
         }

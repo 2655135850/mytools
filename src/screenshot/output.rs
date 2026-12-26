@@ -219,16 +219,72 @@ pub fn save(image: &Image, folder: &Path) -> Result<PathBuf, String> {
 }
 
 fn encode_png(image: &Image, path: &Path) -> Result<(), String> {
+    let filename: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    write_png(image, |bitmap, encoder| unsafe {
+        GdipSaveImageToFile(bitmap.cast(), filename.as_ptr(), encoder, ptr::null())
+    })
+}
+
+impl Image {
+    /// 直接编码到内存流。仅取流的有效长度，避免将分配块尾部一同上传。
+    pub(crate) fn png_bytes(&self) -> Result<Vec<u8>, String> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows_sys::Win32::Graphics::GdiPlus::GdipSaveImageToStream;
+        type Raw = *mut c_void;
+        unsafe {
+            let mut stream = ptr::null_mut();
+            if CreateStreamOnHGlobal(ptr::null_mut(), 1, &mut stream) < 0 {
+                return Err("无法创建图片内存流".into());
+            }
+            // IUnknown::Release、ISequentialStream::Read、IStream::Seek。
+            let table = *stream.cast::<*const Raw>();
+            let release: extern "system" fn(Raw) -> u32 = mem::transmute(*table.add(2));
+            let read: extern "system" fn(Raw, *mut u8, u32, *mut u32) -> i32 =
+                mem::transmute(*table.add(3));
+            let seek: extern "system" fn(Raw, i64, u32, *mut u64) -> i32 =
+                mem::transmute(*table.add(5));
+            let result = write_png(self, |bitmap, encoder| {
+                GdipSaveImageToStream(bitmap.cast(), stream, encoder, ptr::null())
+            })
+            .and_then(|()| {
+                let mut size = 0;
+                if seek(stream, 0, 2, &mut size) < 0
+                    || seek(stream, 0, 0, ptr::null_mut()) < 0
+                    || size == 0
+                    || size > 16 * 1024 * 1024
+                {
+                    return Err("无法读取图片或图片超过 16 MiB，请缩小选区".into());
+                }
+                let mut data = vec![0; size as usize];
+                let mut count = 0;
+                if read(stream, data.as_mut_ptr(), size as u32, &mut count) < 0
+                    || count as u64 != size
+                {
+                    return Err("读取图片内存流失败".into());
+                }
+                Ok(data)
+            });
+            release(stream);
+            result
+        }
+    }
+}
+
+fn write_png(
+    image: &Image,
+    save: impl FnOnce(*mut windows_sys::Win32::Graphics::GdiPlus::GpBitmap, &GUID) -> i32,
+) -> Result<(), String> {
+    image.validate()?;
     const PNG_ENCODER: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
     const PIXEL_FORMAT_32BPP_RGB: i32 = (1 << 17) | (32 << 8) | 9;
-    let filename: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let startup = GdiplusStartupInput {
         GdiplusVersion: 1,
         DebugEventCallback: 0,
         SuppressBackgroundThread: 0,
         SuppressExternalCodecs: 1,
     };
-    // 只在保存时初始化系统编码器；像素借用持续到 GdipDisposeImage。
+    // 仅编码时初始化系统编码器，像素借用持续到 GdipDisposeImage。
     unsafe {
         let mut token = 0;
         let mut status = GdiplusStartup(&mut token, &startup, ptr::null_mut());
@@ -245,8 +301,7 @@ fn encode_png(image: &Image, path: &Path) -> Result<(), String> {
             &mut bitmap,
         );
         if status == 0 {
-            status =
-                GdipSaveImageToFile(bitmap.cast(), filename.as_ptr(), &PNG_ENCODER, ptr::null());
+            status = save(bitmap, &PNG_ENCODER);
             GdipDisposeImage(bitmap.cast());
         }
         GdiplusShutdown(token);

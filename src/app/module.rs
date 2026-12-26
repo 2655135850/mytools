@@ -25,6 +25,7 @@ pub enum SettingKind {
     Toggle,
     #[allow(dead_code)]
     Text { placeholder: &'static str },
+    Secret,
     /// 触发按键/热键录制器；`allow_mouse = true` 时同时支持鼠标侧键/中键/长按右键与键盘组合键。
     Hotkey { allow_mouse: bool },
     #[allow(dead_code)]
@@ -81,6 +82,15 @@ pub trait ToolModule {
     /// 工具专属配置项（通用项：启用、加入快捷启动、全局快捷键由主体统一提供）。
     fn setting_specs(&self) -> Vec<SettingSpec> {
         Vec::new()
+    }
+
+    fn config_specs(&self) -> Vec<SettingSpec> {
+        super::config::tool_setting_specs(&self.meta(), self.setting_specs())
+    }
+
+    /// 仅操作待保存的副本。校验或加密失败时保留原设置。
+    fn prepare_save(&self, _next: &mut ToolConfig, _previous: &ToolConfig) -> Result<(), String> {
+        Ok(())
     }
 
     /// 触发该内部模块（由快捷启动菜单或专属全局热键调用）。

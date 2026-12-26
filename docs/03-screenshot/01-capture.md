@@ -20,6 +20,8 @@
 | 保存或 `Ctrl+S` | 自动创建目标目录，以本地日期、时间和毫秒生成 PNG 文件名。重名时追加序号。 |
 | 贴图 | 在选区附近创建置顶贴图。左键拖动，按住 `Ctrl` 滚动滚轮可围绕指针缩放。双击关闭。右键菜单可进入涂鸦、撤销、复制、保存和关闭。缩放只改变显示大小，输出保留原始像素。 |
 | 提取文字 | 在后台调用 Windows 本机 OCR，识别到文字后自动复制。空结果静默结束并保留原剪贴板。缺少 OCR 语言包、选区超过系统限制或剪贴板写入失败时提示原因。 |
+| AI 提取 | 将当前选区和标注交给所选服务商识别原文，结果窗口可复制全文。 |
+| 图片翻译 | 按[AI 助手](../05-ai/01-assistant.md)的目标语言显示文字译文，原图保持不变。 |
 
 小选区会按背景明暗调整对比度，放大笔画并补上留白。为帮助系统检测短行，程序会在内存副本两侧添加定位文字。只有两端完整匹配时才取出中间内容，否则回到无定位文字的图像重试。保存、复制图片和贴图都使用原始选区。
 
@@ -48,4 +50,4 @@
 | [pin.rs](../../src/screenshot/pin.rs) | 可拖动并编辑的独立贴图窗口 |
 | [scroll.rs](../../src/screenshot/scroll.rs) | 滚轮接管、自动滚动、重叠检测与纵向拼接 |
 | [scroll_view.rs](../../src/screenshot/scroll_view.rs) | 滚动选区边框、长图缩略预览、自动切换、完成与直接复制 |
-| [recognition.rs](../../src/screenshot/recognition.rs) | Windows 离线 OCR，以及留给后续独立模块的 `ImageRecognizer` 和 `ImageTranslator` 接口 |
+| [recognition.rs](../../src/screenshot/recognition.rs) | Windows 离线 OCR 及 AI 模块使用的 `ImageRecognizer` 和 `ImageTranslator` 接口 |

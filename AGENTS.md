@@ -47,7 +47,7 @@
 ### 仓库与当前状态
 
 - 项目为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 `mytools` 单二进制 crate，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
-- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。截图模块支持自动识框、手动框选、可编辑矩形标注、PNG 保存、复制、贴图、可调速长截图与系统离线 OCR。在线识别与图片翻译保留接口，详见[截图模块设计](docs/03-screenshot/01-capture.md)。[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)根据桌面或资源管理器的文件选择提供复制和导航操作，也可识别复制的路径与网页链接。
+- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
 ### 目录分工
@@ -58,12 +58,14 @@
 | `src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [src/main.rs](src/main.rs) · `main` |
 | `src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [src/app/mod.rs](src/app/mod.rs) · `run`, `build_registry` |
 | `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
-| `src/mouse_actions/` | 鼠标快捷操作（读取 Shell 选择与复制的地址、注册操作与独立菜单窗口） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
+| `src/mouse_actions/` | 鼠标快捷操作（选词、文件选择和复制的地址） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
+| `src/ai/` | 服务商、密钥、截图和选词请求及结果窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
+| `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |
 | `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |
 
-两个工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和 `close_if_active` 调用。
+各工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和资源清理。
 
 ### 硬性开发约束
 
@@ -72,7 +74,8 @@
 - **配置目录允许外置**。研发阶段也可使用项目外的配置目录，例如 `%APPDATA%\mytools\`。该例外只适用于配置，禁止在外部配置目录放置源码、程序或构建缓存。当前研发版使用项目内的 `.dev\config.json`，只读写一份有效配置，原子保存，禁止多处写入或将个人配置纳入 Git。
 - **技术栈与形态**：使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能；目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
 - **严格模块目录管理**：严格遵守“一个模块一个目录”。主体程序位于 `src/app/`，其余工具模块统一与 `app` 同级放在 `src/<模块名>/`。除单 crate 必需的 `src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
-- **范围边界**。当前工具模块为 `src/screenshot/` 和 `src/mouse_actions/`。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
+- **范围边界**。当前工具模块以目录分工表为准。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
+- **敏感数据**。密钥由 Windows 当前用户 DPAPI 加密后写入唯一配置。不得在仓库、日志或测试中写入真实密钥。只有显式选择在线操作时才发送对应内容，剪贴板历史仅在内存中保留。
 - **统一设置界面**。本体设置与各工具配置共用同一套配置窗口引擎（`src/app/ui/config_window.rs`）。
 
 ### 构建与验证

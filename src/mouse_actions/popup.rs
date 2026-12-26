@@ -93,18 +93,33 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     let hwnd = window(point)?;
     let target = hwnd as isize;
     let (tx, result) = mpsc::channel();
-    let read_clipboard = actions.iter().any(|a| a.group == Group::Clipboard);
-    let read_items = actions.iter().any(|a| a.group != Group::Clipboard);
+    let read_text = actions.iter().any(|a| a.group == Group::Text);
+    let read_clipboard = actions
+        .iter()
+        .any(|a| a.group == Group::Clipboard || matches!(a.icon, Icon::Translate));
+    let read_items = actions
+        .iter()
+        .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
     // 后台读取一次，菜单执行时复用同一快照，不跟随之后的剪贴板变化。
     thread::Builder::new()
         .name("mouse-context".into())
         .spawn(move || {
             let mut ctx = Context::default();
-            if read_clipboard {
-                ctx.copied = clipboard::read_text().as_deref().and_then(Target::parse);
+            if read_text {
+                ctx.selected = source.selected_text();
             }
             if read_items {
                 ctx.items = source.read().unwrap_or_default();
+            }
+            if read_clipboard && let Some(text) = clipboard::read_text() {
+                ctx.copied = Target::parse(&text);
+                if ctx.selected.is_none()
+                    && ctx.copied.is_none()
+                    && !text.trim().is_empty()
+                    && !clipboard::sensitive_text(&text)
+                {
+                    ctx.copied_text = Some(text);
+                }
             }
             if tx.send(ctx).is_ok() {
                 unsafe { PostMessageW(target as HWND, WM_READY, 0, 0) };
@@ -275,7 +290,13 @@ impl Menu {
         } else {
             "项目"
         };
-        let title = if actions.iter().all(|a| a.group == Group::Clipboard)
+        let title = if let Some(text) = &context.selected {
+            format!("已选中文字  {} 字", text.chars().count())
+        } else if let Some(text) = &context.copied_text
+            && items.is_empty()
+        {
+            format!("已复制文字  {} 字", text.chars().count())
+        } else if actions.iter().all(|a| a.group == Group::Clipboard)
             && let Some(target) = &context.copied
         {
             target.title().to_owned()
@@ -433,6 +454,17 @@ impl Menu {
             bottom: y + s(b + 10) - s(10),
         };
         match icon {
+            Icon::Translate => {
+                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), rgb(105, 86, 202), None);
+                draw_text(
+                    dc,
+                    "译",
+                    rect(15, -9, 34, 10),
+                    self.fonts.body_bold,
+                    TEXT,
+                    CENTER,
+                );
+            }
             Icon::Path => {
                 fill_round_rect(dc, rect(15, -9, 29, 5), s(3), rgb(44, 113, 200), None);
                 fill_round_rect(dc, rect(20, -5, 34, 9), s(3), rgb(86, 166, 249), None);
@@ -579,7 +611,7 @@ mod tests {
             }];
             let ctx = Context {
                 items,
-                copied: None,
+                ..Default::default()
             };
             let actions = actions::enabled(cfg)
                 .into_iter()

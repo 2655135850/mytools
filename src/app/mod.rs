@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::app::config::{
     AppConfig, apply_app_setting_values, apply_tool_setting_values, app_setting_specs,
     extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_config_dir,
-    CONFIG_FILE_NAME, save_atomic, tool_setting_specs,
+    CONFIG_FILE_NAME, save_atomic,
 };
 use crate::app::hotkey::{
     HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
@@ -61,6 +61,7 @@ pub enum AppAction {
     ShowQuickLaunch,
     QuickLaunchQueryChanged,
     LaunchTool(String),
+    Ai(crate::ai::Request),
     ConfigSaved {
         target: ConfigTarget,
         values: BTreeMap<String, SettingValue>,
@@ -138,6 +139,7 @@ pub fn run() {
     let tray = TrayIcon::new(host_hwnd, icon);
     let mut hotkeys = HotkeyManager::new();
     hotkeys.reload(host_hwnd, &config, &registry);
+    crate::clipboard_history::configure(host_hwnd, &config.tool_config("clipboard_history"));
     let taskbar_created_msg = register_window_msg("TaskbarCreated");
 
     let runtime = AppRuntime {
@@ -165,6 +167,12 @@ pub fn run() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as usize
+                && crate::ai::dismiss_result(msg.hwnd)
+            {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -178,7 +186,19 @@ fn build_registry() -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
     registry.register(crate::screenshot::ScreenshotTool);
     registry.register(crate::mouse_actions::MouseActions);
+    registry.register(crate::ai::Assistant);
+    registry.register(crate::clipboard_history::ClipboardHistory);
     registry
+}
+
+pub fn tool_config(id: &str) -> Option<config::ToolConfig> {
+    RUNTIME.with_borrow(|rt| rt.as_ref().map(|rt| rt.config.tool_config(id)))
+}
+
+pub fn tool_enabled(id: &str) -> bool {
+    RUNTIME.with(|rt| rt.try_borrow().is_ok_and(|rt| {
+        rt.as_ref().and_then(|rt| rt.config.tools.get(id)).is_some_and(|cfg| cfg.enabled)
+    }))
 }
 
 fn enable_per_monitor_dpi() {
@@ -398,7 +418,7 @@ fn execute_action(action: AppAction) {
                     let reg = guard.as_ref()?;
                     let module = reg.find_by_id(&tool_id)?;
                     let meta = module.meta();
-                    let specs = tool_setting_specs(&meta, module.setting_specs());
+                    let specs = module.config_specs();
                     let values = extract_tool_setting_values(&cfg, &specs);
                     Some((meta, specs, values))
                 })
@@ -483,6 +503,7 @@ fn execute_action(action: AppAction) {
                 show_info_message(main_window::hwnd(), "mytools · 启动模块失败", &err);
             }
         }
+        AppAction::Ai(request) => crate::ai::run(request),
         AppAction::ConfigSaved { target, values } => {
             handle_config_save(target, values);
         }
@@ -584,6 +605,7 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
                     let supports_ql = module.meta().supports_quick_launch;
                     let entry = next_config.tools.entry(tool_id.clone()).or_default();
                     apply_tool_setting_values(entry, &values, supports_ql);
+                    module.prepare_save(entry, &rt.config.tool_config(tool_id))?;
                 }
             }
 
@@ -609,6 +631,12 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
 
     refresh_main_window();
 
+    if result.is_ok()
+        && matches!(target, ConfigTarget::Tool(ref id) if id == "clipboard_history")
+        && let Some(cfg) = tool_config("clipboard_history")
+    {
+        crate::clipboard_history::configure(HOST_HWND.get(), &cfg);
+    }
     match result {
         Ok(None) => {
             config_window::hide();
@@ -632,6 +660,8 @@ fn destroy_icon_safe(icon: HICON) {
 }
 
 fn shutdown_runtime() {
+    crate::clipboard_history::shutdown(HOST_HWND.get());
+    crate::ai::close_if_active();
     crate::screenshot::close_if_active();
     crate::mouse_actions::close_if_active();
     let rt_opt = RUNTIME.with(|slot| slot.borrow_mut().take());
@@ -672,6 +702,14 @@ unsafe extern "system" fn host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        crate::clipboard_history::REFRESH => {
+            crate::clipboard_history::refresh();
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE => {
+            crate::clipboard_history::changed();
+            0
+        }
         WM_APP_DRAIN_ACTIONS => {
             drain_actions();
             0

@@ -745,6 +745,8 @@ fn run_action(hwnd: HWND, action: Action) -> Result<(), String> {
         Action::Copy => output::copy(hwnd, &image)?,
         Action::Pin => pin::show(image, rect.left, rect.top, folder, pin_ink)?,
         Action::Ocr => recognition::copy_text_async(image)?,
+        Action::AiOcr => crate::ai::submit(crate::ai::Request::Extract(image)),
+        Action::Translate => crate::ai::submit(crate::ai::Request::TranslateImage(image)),
         Action::Scroll => {
             let session = scroll::Session::start(hwnd, rect, image, scroll_interval)?;
             OVERLAY_STATE.with(|slot| {

@@ -23,7 +23,7 @@
 
 1. **后台常驻与托盘**：启动时建立托盘宿主和全局触发，三个交互窗口在首次打开时创建；双击托盘打开主设置窗，关闭设置窗仅隐藏回后台，仅右键菜单「退出 mytools」真正退出并释放热键与托盘图标。
 2. **主设置窗**：固定逻辑尺寸 `420 × 560`（自动按显示器 DPI 缩放）。顶部搜索栏仅用于定位筛选内部工具；中部列表支持滚轮滚动、上下键选择、双击或回车打开对应工具配置；底部入口打开 App 本体设置。
-3. **统一配置窗**使用固定逻辑尺寸 `450 × 520`，内部可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text` 和可直接打开目录的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」及各工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。文件操作的触发键由「鼠标快捷操作」独立管理。保存时校验输入、原子写盘并重新注册触发器。研发版保留 `auto_start` 字段，不显示自启开关，也不写入自启注册表项。
+3. **统一配置窗**使用固定逻辑尺寸 `450 × 520`，内部可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text`、密钥输入框 `Secret` 和可直接打开目录的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」及各工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。文件操作的触发键由「鼠标快捷操作」独立管理。保存时校验输入、原子写盘并重新注册触发器。研发版保留 `auto_start` 字段，不显示自启开关，也不写入自启注册表项。
 4. **无选中快捷启动浮窗**：默认按 `Alt + Space`（可在 App 本体设置修改）在当前光标所在显示器居中偏上呼出，列出已启用且加入快捷启动的内部模块；点击或回车先隐藏浮窗再单进程直调对应模块，按 `Esc`、失焦或点击外部收起。点击搜索框仍保留浮窗，点击外部时原点击继续传给目标窗口。
 
 快捷键注册失败时，提示只显示在对应的设置窗口。例如，快捷启动入口的 `Alt+Space` 被占用时，App 本体设置显示冲突提示，截图工具仍可独立设置和保存触发键。
@@ -44,11 +44,33 @@
     "show_settings_on_relaunch": true
   },
   "tools": {
+    "ai": {
+      "enabled": true,
+      "quick_launch": false,
+      "hotkey": "",
+      "settings": {
+        "provider": "deepseek",
+        "language": "auto",
+        "deepseek_key": "",
+        "openai_key": "",
+        "deepseek_model": "deepseek-flash",
+        "openai_model": "gpt-5-mini"
+      }
+    },
+    "clipboard_history": {
+      "enabled": true,
+      "quick_launch": true,
+      "hotkey": "",
+      "settings": { "limit": "20" }
+    },
     "mouse_actions": {
       "enabled": true,
       "quick_launch": false,
       "hotkey": "MouseX2",
       "settings": {
+        "translate": true,
+        "copy_selected": true,
+        "translate_clipboard": true,
         "clipboard_path": true,
         "copy_name": true,
         "copy_path": true,
@@ -72,7 +94,7 @@
 
 鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。文件菜单开关见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
 
-出现写入错误时，设置窗会显示失败路径。后续独立 AI 模块的 API key 规划由 Windows 凭据管理器按当前用户保存，JSON 仅记录提供商和凭据名称。本阶段没有密钥输入字段。
+出现写入错误时，设置窗会显示失败路径。[AI 助手](../05-ai/01-assistant.md)使用 Windows 当前用户 DPAPI 保护密钥，JSON 只保存密文或空字符串。[剪贴板](../06-clipboard-history/01-history.md)只保存工具设置，历史列表仅驻留内存。
 
 ## 4. 新增同级工具模块的接入方式
 
@@ -82,3 +104,5 @@
 2. 在 `src/main.rs` 声明 `mod <模块名>;`，并在 `src/app/mod.rs` 的 `build_registry()` 中增加一行 `registry.register(...)`。
 
 接入后，该工具将自动获得主设置窗搜索/列表管理、统一风格配置界面、JSON 配置持久化、独立触发键绑定。`ToolMeta.default_hotkey` 用于首次初始化与恢复默认设置。只有 `supports_quick_launch` 为真的工具支持无选中快捷启动。注册时 `ToolModule::mouse_scope` 根据工具配置返回过滤函数。低级钩子只检查前台窗口与剪贴板格式标志，在工具线程读取选中项和剪贴板文本。
+
+`ToolModule::config_specs` 默认组合公共项与工具项。AI 助手只从截图和鼠标菜单调用，覆盖该方法隐藏无独立用途的触发键。`prepare_save` 在原子写入前校验待保存副本，负责密钥加密或容量检查，失败时不应用新配置。

@@ -22,9 +22,11 @@ pub enum Action {
     Save,
     Pin,
     Ocr,
+    AiOcr,
+    Translate,
 }
 
-const ITEMS: [(Action, &str, i32); 8] = [
+const ITEMS: [(Action, &str, i32); 10] = [
     (Action::Pen, "画笔", 44),
     (Action::Box, "矩形", 44),
     (Action::Undo, "撤销", 44),
@@ -33,6 +35,8 @@ const ITEMS: [(Action, &str, i32); 8] = [
     (Action::Save, "保存", 44),
     (Action::Pin, "贴图", 44),
     (Action::Ocr, "提取文字", 74),
+    (Action::AiOcr, "AI 提取", 62),
+    (Action::Translate, "图片翻译", 74),
 ];
 
 const BAR_BG: u32 = rgb(30, 32, 35);
@@ -89,8 +93,9 @@ pub fn monitor_bounds(selection: RECT, fallback: RECT) -> RECT {
 
 pub struct Toolbar {
     bounds: RECT,
-    buttons: [RECT; 8],
+    buttons: [RECT; ITEMS.len()],
     divider: RECT,
+    online_divider: Option<RECT>,
 }
 
 impl Toolbar {
@@ -99,14 +104,21 @@ impl Toolbar {
         let gap = scale(6, dpi);
         let height = scale(34, dpi);
         let mut widths = ITEMS.map(|(_, _, width)| scale(width, dpi));
-        let available = (rect_width(monitor) - gap * 3).max(1);
+        let online = crate::ai::enabled();
+        if !online {
+            widths[8..].fill(0);
+        }
+        let padding = gap * if online { 4 } else { 3 };
+        let available = (rect_width(monitor) - padding).max(1);
         let ideal: i32 = widths.iter().sum();
         if ideal > available {
             for width in &mut widths {
-                *width = (*width * available / ideal).max(1);
+                if *width > 0 {
+                    *width = (*width * available / ideal).max(1);
+                }
             }
         }
-        let width: i32 = widths.iter().sum::<i32>() + 3 * gap;
+        let width: i32 = widths.iter().sum::<i32>() + padding;
         let x = (selection.right - width)
             .clamp(monitor.left, (monitor.right - width).max(monitor.left));
         let y = if selection.bottom + gap + height <= monitor.bottom {
@@ -125,14 +137,20 @@ impl Toolbar {
         };
         let mut left = x + gap;
         let mut divider = bounds;
+        let mut online_divider = None;
         let buttons = std::array::from_fn(|i| {
-            if i == 4 {
-                divider = RECT {
+            if i == 4 || (i == 8 && online) {
+                let line = RECT {
                     left: left + gap / 2,
                     right: left + gap / 2 + 1,
                     top: y + gap,
                     bottom: y + height - gap,
                 };
+                if i == 4 {
+                    divider = line;
+                } else {
+                    online_divider = Some(line);
+                }
                 left += gap;
             }
             let button = RECT {
@@ -148,13 +166,14 @@ impl Toolbar {
             bounds,
             buttons,
             divider,
+            online_divider,
         }
     }
 
     pub fn hit(&self, point: POINT) -> Option<Action> {
         self.buttons
             .iter()
-            .position(|r| contains_point(*r, point.x, point.y))
+            .position(|r| r.right > r.left && contains_point(*r, point.x, point.y))
             .map(|i| ITEMS[i].0)
     }
 
@@ -164,7 +183,13 @@ impl Toolbar {
 
     pub fn paint(&self, dc: HDC, fonts: &FontSet, dpi: u32, ink: &Ink, long: bool) {
         paint_bar(dc, self.bounds, self.divider, dpi);
+        if let Some(line) = self.online_divider {
+            fill_rect(dc, line, rgb(106, 110, 115));
+        }
         for ((action, label, _), button) in ITEMS.iter().zip(self.buttons) {
+            if button.right == button.left {
+                continue;
+            }
             let disabled = (*action == Action::Undo && ink.strokes.is_empty())
                 || (*action == Action::Scroll && (long || !ink.strokes.is_empty()));
             paint_button(

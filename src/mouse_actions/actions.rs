@@ -16,10 +16,13 @@ use super::target::Target;
 pub struct Context {
     pub items: Vec<Item>,
     pub copied: Option<Target>,
+    pub selected: Option<String>,
+    pub copied_text: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Group {
+    Text,
     Copy,
     Navigate,
     Clipboard,
@@ -27,6 +30,7 @@ pub enum Group {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Translate,
     Path,
     Name,
     Folder,
@@ -46,6 +50,33 @@ pub struct Action {
 
 // 注册顺序同时决定配置项和菜单顺序。按适用条件筛选后，窗口只在分组变化时画分隔线。
 const ACTIONS: &[Action] = &[
+    Action {
+        key: "translate",
+        label: "翻译所选文字",
+        description: "直接读取选中的文字，点击后交给 AI 助手",
+        group: Group::Text,
+        icon: Icon::Translate,
+        available: |ctx| ctx.selected.is_some(),
+        run: |_, ctx| translate(ctx.selected.as_deref()),
+    },
+    Action {
+        key: "copy_selected",
+        label: "复制所选文字",
+        description: "将选中内容复制为纯文本",
+        group: Group::Text,
+        icon: Icon::Name,
+        available: |ctx| ctx.selected.is_some(),
+        run: |hwnd, ctx| copy_text(hwnd, ctx.selected.as_deref().ok_or("未选中文字")?),
+    },
+    Action {
+        key: "translate_clipboard",
+        label: "翻译剪贴板文字",
+        description: "没有可读选区时，点击可翻译刚复制的普通文字",
+        group: Group::Text,
+        icon: Icon::Translate,
+        available: |ctx| ctx.selected.is_none() && ctx.items.is_empty() && ctx.copied_text.is_some(),
+        run: |_, ctx| translate(ctx.copied_text.as_deref()),
+    },
     Action {
         key: "copy_path",
         label: "复制路径",
@@ -107,6 +138,12 @@ const ACTIONS: &[Action] = &[
         run: |_, ctx| ctx.copied.as_ref().ok_or("未识别到链接")?.open_web(),
     },
 ];
+
+fn translate(text: Option<&str>) -> Result<(), String> {
+    let text = text.ok_or("没有可翻译的文字")?;
+    crate::ai::submit(crate::ai::Request::TranslateText(text.to_owned()));
+    Ok(())
+}
 
 pub fn settings() -> Vec<SettingSpec> {
     ACTIONS
@@ -197,12 +234,33 @@ mod tests {
     }
 
     #[test]
+    fn selected_text_and_clipboard_translation_are_distinct() {
+        let keys = |ctx: &Context| {
+            enabled(&ToolConfig::default())
+                .into_iter()
+                .filter(|action| (action.available)(ctx))
+                .map(|action| action.key)
+                .collect::<Vec<_>>()
+        };
+        let mut ctx = Context {
+            selected: Some("正在阅读".into()),
+            copied_text: Some("之前复制".into()),
+            ..Default::default()
+        };
+        assert_eq!(keys(&ctx), ["translate", "copy_selected"]);
+        ctx.selected = None;
+        assert_eq!(keys(&ctx), ["translate_clipboard"]);
+        ctx.items = sample().into();
+        assert!(!keys(&ctx).contains(&"translate_clipboard"));
+    }
+
+    #[test]
     fn menu_follows_selection_and_toggles() {
         let items = sample();
         let keys = |cfg: &ToolConfig, items: &[Item]| {
             let ctx = Context {
                 items: items.to_vec(),
-                copied: None,
+                ..Default::default()
             };
             enabled(cfg)
                 .into_iter()
@@ -230,6 +288,7 @@ mod tests {
         let mut ctx = Context {
             items: vec![],
             copied: Target::parse("https://example.org/"),
+            ..Default::default()
         };
         let keys = |cfg: &ToolConfig, ctx: &Context| {
             enabled(cfg)

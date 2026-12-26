@@ -166,14 +166,21 @@ impl ConfigWindowState {
         let edit_class = to_wide("EDIT");
         let hinstance = module_handle();
         for (idx, spec) in self.specs.iter().enumerate() {
-            if let SettingKind::Text { placeholder } = spec.kind {
+            if let SettingKind::Text { .. } | SettingKind::Secret = spec.kind {
+                let (style, placeholder) = match spec.kind {
+                    SettingKind::Text { placeholder } => (0, placeholder),
+                    _ => (
+                        windows_sys::Win32::UI::WindowsAndMessaging::ES_PASSWORD as u32,
+                        "粘贴 API Key",
+                    ),
+                };
                 // SAFETY: 为 Text 类型设置项创建嵌入原生单行输入框，获得完整中文输入法体验。
                 unsafe {
                     let edit = CreateWindowExW(
                         0,
                         edit_class.as_ptr(),
                         ptr::null(),
-                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | style,
                         0,
                         0,
                         100,
@@ -237,7 +244,7 @@ impl ConfigWindowState {
             SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
                 scale(72, self.dpi)
             }
-            SettingKind::Text { .. } | SettingKind::ReadOnlyPath => scale(92, self.dpi),
+            SettingKind::Text { .. } | SettingKind::Secret | SettingKind::ReadOnlyPath => scale(92, self.dpi),
         }
     }
 
@@ -306,7 +313,7 @@ impl ConfigWindowState {
                         None,
                     )
                 }
-                SettingKind::Text { .. } => {
+                SettingKind::Text { .. } | SettingKind::Secret => {
                     let box_h = scale(30, self.dpi);
                     let box_rc = RECT {
                         left: row_rect.left + scale(12, self.dpi),
@@ -498,7 +505,7 @@ impl ConfigWindowState {
                 SettingKind::Toggle
                 | SettingKind::Hotkey { .. }
                 | SettingKind::Select { .. } => row.primary_ctrl.left - scale(10, self.dpi),
-                SettingKind::Text { .. } | SettingKind::ReadOnlyPath => {
+                SettingKind::Text { .. } | SettingKind::Secret | SettingKind::ReadOnlyPath => {
                     row.row_rect.right - scale(12, self.dpi)
                 }
             };
@@ -651,7 +658,7 @@ impl ConfigWindowState {
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
                     );
                 }
-                SettingKind::Text { .. } => {
+                SettingKind::Text { .. } | SettingKind::Secret => {
                     fill_round_rect(
                         dc,
                         row.primary_ctrl,
@@ -1011,6 +1018,14 @@ pub fn hide() {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         let was_recording = state.recording_key.take().is_some();
+        // 配置窗只是隐藏，及时释放输入过密钥的原生编辑控件。
+        if state
+            .specs
+            .iter()
+            .any(|s| matches!(s.kind, SettingKind::Secret))
+        {
+            state.clear_text_edits();
+        }
         state.recording_allow_mouse = false;
         state.recording_rdown_mods = None;
         state.suppress_next_syschar = false;
@@ -1105,6 +1120,24 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_COMMAND
+            if (wparam >> 16) as u32
+                == windows_sys::Win32::UI::WindowsAndMessaging::EN_SETFOCUS =>
+        {
+            let edit = lparam as HWND;
+            if !edit.is_null() && get_window_text(edit) == crate::app::config::SECRET_MASK {
+                // 已保存的密钥仅显示掩码，聚焦后可直接粘贴新值。
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        edit,
+                        windows_sys::Win32::UI::Controls::EM_SETSEL,
+                        0,
+                        -1,
+                    );
+                }
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             // SAFETY: 双缓冲绘制统一配置窗口。
@@ -1122,7 +1155,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CTLCOLOREDIT => {
             let edit_hdc = wparam as HDC;
-            let brush = CONFIG_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.edit_bg_brush));
+            // 滚动时 MoveWindow 可能同步请求子控件颜色，此时布局仍持有可变借用。
+            let brush =
+                CONFIG_STATE.with(|slot| slot.try_borrow().ok()?.as_ref().map(|s| s.edit_bg_brush));
             if let Some(brush) = brush {
                 // SAFETY: 设置内嵌单行文本框配色。
                 unsafe {
@@ -1609,7 +1644,7 @@ unsafe extern "system" fn wnd_proc(
                                 };
                                 ClickOutcome::OpenDir(dir)
                             }
-                            SettingKind::Text { .. } => ClickOutcome::None,
+                            SettingKind::Text { .. } | SettingKind::Secret => ClickOutcome::None,
                         }
                     }
                     HoverTarget::RowSecondary(idx) => {
@@ -1711,5 +1746,47 @@ fn trigger_save() {
     });
     if let Some((target, values)) = payload {
         post_action(AppAction::ConfigSaved { target, values });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::module::ToolModule;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWindowLongW};
+
+    #[test]
+    fn hidden_ai_window_masks_secrets_and_clears_edits_on_close() {
+        ensure_created(ptr::null_mut()).unwrap();
+        let specs = crate::ai::Assistant.config_specs();
+        let values = specs
+            .iter()
+            .map(|s| (s.key.to_string(), s.default.clone()))
+            .collect();
+        CONFIG_STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.load(
+                ConfigTarget::Tool("ai".into()),
+                "AI 助手".into(),
+                String::new(),
+                specs,
+                values,
+            );
+            assert_eq!(state.text_edits.len(), 4);
+            for key in ["openai_key", "deepseek_key"] {
+                let edit = state.text_edits[key];
+                assert_ne!(unsafe { GetWindowLongW(edit, GWL_STYLE) } & ES_PASSWORD, 0);
+                set_window_text(edit, "dummy-text");
+            }
+            state.scroll_y = state.max_scroll();
+            state.sync_text_edit_positions();
+            assert_eq!(
+                state.collect_values_with_edits()["openai_key"],
+                SettingValue::Text("dummy-text".into())
+            );
+        });
+        hide();
+        CONFIG_STATE.with_borrow(|slot| assert!(slot.as_ref().unwrap().text_edits.is_empty()));
+        destroy();
     }
 }

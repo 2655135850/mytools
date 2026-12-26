@@ -13,6 +13,7 @@ pub const CONFIG_VERSION: u32 = 1;
 #[cfg(not(debug_assertions))]
 pub const CONFIG_DIR_NAME: &str = "mytools";
 pub const CONFIG_FILE_NAME: &str = "config.json";
+pub const SECRET_MASK: &str = "••••••••";
 
 /// 研发版和发布版共用数据结构，各自只访问当前模式的配置文件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -393,6 +394,18 @@ pub fn extract_tool_setting_values(
             "__enabled" => SettingValue::Bool(cfg.enabled),
             "__quick_launch" => SettingValue::Bool(cfg.quick_launch),
             "__hotkey" => SettingValue::Hotkey(cfg.hotkey.clone()),
+            other if matches!(spec.kind, SettingKind::Secret) => {
+                let saved = cfg
+                    .settings
+                    .get(other)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                SettingValue::Text(if saved {
+                    SECRET_MASK.into()
+                } else {
+                    String::new()
+                })
+            }
             other => cfg
                 .settings
                 .get(other)

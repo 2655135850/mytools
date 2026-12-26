@@ -1,4 +1,4 @@
-//! 从前台 Shell 视图读取真实选择。COM 指针仅在查询线程的 STA 内有效。
+//! 在上下文工作线程读取前台 Shell 选择或 UI Automation 文本选区。
 use std::ffi::{OsString, c_void};
 use std::mem::{self, transmute};
 use std::os::windows::ffi::OsStringExt;
@@ -34,6 +34,54 @@ pub enum Source {
 }
 
 impl Source {
+    /// 只返回焦点控件和其文档父级的选区，不模拟 Ctrl+C。
+    pub fn selected_text(self) -> Option<String> {
+        let Self::Other(window) = self else {
+            return None;
+        };
+        if Self::foreground() != Some(self) {
+            return None;
+        }
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+            };
+            let mut gui: GUITHREADINFO = mem::zeroed();
+            gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+            let thread = GetWindowThreadProcessId(window as HWND, ptr::null_mut());
+            if thread != 0
+                && GetGUIThreadInfo(thread, &mut gui) != 0
+                && is_native_edit(gui.hwndFocus)
+            {
+                return read_edit(gui.hwndFocus)
+                    .filter(|text| !crate::app::clipboard::sensitive_text(text));
+            }
+            let (_com, client) = automation()?;
+            // IUIAutomation::GetFocusedElement / get_ControlViewWalker。
+            let focus: extern "system" fn(Raw, *mut Raw) -> i32 = transmute(client.slot(8));
+            let walker: extern "system" fn(Raw, *mut Raw) -> i32 = transmute(client.slot(14));
+            let mut element = Com::out(|p| focus(client.0, p))?;
+            let tree = Com::out(|p| walker(client.0, p))?;
+            let parent: extern "system" fn(Raw, Raw, *mut Raw) -> i32 = transmute(tree.slot(3));
+            for _ in 0..5 {
+                let password: extern "system" fn(Raw, *mut i32) -> i32 =
+                    transmute(element.slot(35));
+                let mut secret = 0;
+                if password(element.0, &mut secret) < 0
+                    || secret != 0
+                    || GetForegroundWindow() as isize != window
+                {
+                    return None;
+                }
+                if let Some(text) = read_text_pattern(&element) {
+                    return (!crate::app::clipboard::sensitive_text(&text)).then_some(text);
+                }
+                element = Com::out(|p| parent(tree.0, element.0, p))?;
+            }
+        }
+        None
+    }
+
     pub fn foreground() -> Option<Self> {
         let mut class = [0u16; 32];
         let hwnd = unsafe { GetForegroundWindow() };
@@ -141,6 +189,106 @@ impl Drop for Apartment {
 
 type Raw = *mut c_void;
 
+fn is_native_edit(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..len as usize]).eq_ignore_ascii_case("edit")
+}
+
+// 部分标准 EDIT 控件没有 UIA TextPattern。先确认选区与密码属性，
+// WM_GETTEXT 最多读取至选区末端，只将选中的 UTF-16 片段交给菜单。
+fn read_edit(hwnd: HWND) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::{EM_GETPASSWORDCHAR, EM_GETSEL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ES_PASSWORD, GWL_STYLE, GetWindowLongW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
+    };
+    let send = |msg, wp, lp| {
+        let mut result = 0;
+        let ok =
+            unsafe { SendMessageTimeoutW(hwnd, msg, wp, lp, SMTO_ABORTIFHUNG, 100, &mut result) };
+        (ok != 0).then_some(result)
+    };
+    if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_PASSWORD != 0
+        || send(EM_GETPASSWORDCHAR, 0, 0)? != 0
+    {
+        return None;
+    }
+    let range = send(EM_GETSEL, 0, 0)?;
+    let start = range & 0xffff;
+    let end = (range >> 16) & 0xffff;
+    if start >= end || end - start > 32768 {
+        return None;
+    }
+    let mut text = vec![0u16; end + 1];
+    if send(WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)? < end
+        || send(EM_GETSEL, 0, 0)? != range
+    {
+        return None;
+    }
+    let selected = String::from_utf16(&text[start..end]).ok()?;
+    (!selected.trim().is_empty() && !selected.contains('\0')).then_some(selected)
+}
+
+fn automation() -> Option<(Apartment, Com)> {
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    const AUTOMATION: GUID = GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
+    const INTERFACE: GUID = GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
+    unsafe {
+        if CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) < 0 {
+            return None;
+        }
+        let com = Apartment;
+        let client = Com::out(|p| {
+            CoCreateInstance(
+                &AUTOMATION,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &INTERFACE,
+                p,
+            )
+        })?;
+        Some((com, client))
+    }
+}
+
+fn read_text_pattern(element: &Com) -> Option<String> {
+    use windows_sys::Win32::Foundation::{SysFreeString, SysStringLen};
+    const TEXT_PATTERN: GUID = GUID::from_u128(0x32eba289_3583_42c9_9c59_3b6d9a1e9b6a);
+    // uiautomationclient.h 中的 GetCurrentPatternAs、GetSelection、范围数组及 GetText。
+    unsafe {
+        let pattern: extern "system" fn(Raw, i32, *const GUID, *mut Raw) -> i32 =
+            transmute(element.slot(14));
+        let text = Com::out(|p| pattern(element.0, 10014, &TEXT_PATTERN, p))?;
+        let selection: extern "system" fn(Raw, *mut Raw) -> i32 = transmute(text.slot(5));
+        let ranges = Com::out(|p| selection(text.0, p))?;
+        let length: extern "system" fn(Raw, *mut i32) -> i32 = transmute(ranges.slot(3));
+        let item: extern "system" fn(Raw, i32, *mut Raw) -> i32 = transmute(ranges.slot(4));
+        let mut n = 0;
+        if length(ranges.0, &mut n) < 0 || !(1..=32).contains(&n) {
+            return None;
+        }
+        let mut selected = Vec::new();
+        let mut remaining = 32768;
+        for i in 0..n {
+            let range = Com::out(|p| item(ranges.0, i, p))?;
+            let get_text: extern "system" fn(Raw, i32, *mut *const u16) -> i32 =
+                transmute(range.slot(12));
+            let mut value = ptr::null();
+            if get_text(range.0, remaining + 1, &mut value) < 0 || value.is_null() {
+                return None;
+            }
+            let len = SysStringLen(value) as usize;
+            let part = (len <= remaining as usize)
+                .then(|| String::from_utf16(slice::from_raw_parts(value, len)).ok());
+            SysFreeString(value);
+            selected.push(part??);
+            remaining -= len as i32;
+        }
+        let value = selected.join("\r\n");
+        (!value.trim().is_empty() && !value.contains('\0')).then_some(value)
+    }
+}
+
 const SHELL_WINDOWS: GUID = GUID::from_u128(0x85cb6900_4d95_11cf_960c_0080c7f4ee85);
 const WEB_BROWSER_APP: GUID = GUID::from_u128(0x0002df05_0000_0000_c000_000000000046);
 const SERVICE_PROVIDER: GUID = GUID::from_u128(0x6d5140c1_7436_11ce_8034_00aa006009fa);
@@ -238,5 +386,62 @@ fn read_view(dispatch: &Com) -> Option<Vec<Item>> {
             });
         }
         Some(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Controls::{EM_SETPASSWORDCHAR, EM_SETSEL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, ES_NOHIDESEL, SendMessageW, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    };
+    use windows_sys::core::w;
+
+    #[test]
+    fn native_edit_exposes_only_selected_text() {
+        unsafe {
+            let host = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                260,
+                50,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                crate::app::ui::module_handle(),
+                ptr::null(),
+            );
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!("abc选词测试xyz"),
+                WS_CHILD | WS_VISIBLE | ES_NOHIDESEL as u32,
+                0,
+                0,
+                240,
+                32,
+                host,
+                ptr::null_mut(),
+                crate::app::ui::module_handle(),
+                ptr::null(),
+            );
+            assert!(!edit.is_null());
+            assert!(is_native_edit(edit));
+            SendMessageW(edit, EM_SETSEL, 3, 7);
+            let text = read_edit(edit);
+            SendMessageW(edit, EM_SETSEL, 1, 1);
+            let empty = read_edit(edit);
+            SendMessageW(edit, EM_SETSEL, 3, 7);
+            SendMessageW(edit, EM_SETPASSWORDCHAR, 42, 0);
+            let password = read_edit(edit);
+            DestroyWindow(host);
+            assert_eq!(text.as_deref(), Some("选词测试"));
+            assert!(empty.is_none());
+            assert!(password.is_none());
+        }
     }
 }

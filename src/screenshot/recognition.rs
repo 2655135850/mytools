@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use windows_sys::core::{GUID, w};
 
-/// 识别器接收已选图像；未来在线 OCR 或 AI 提供方可以实现同一接口。
+/// Windows 离线识别与显式触发的 AI 提取共用选区接口。
 pub trait ImageRecognizer {
     fn recognize(&self, image: &Image) -> Result<String, String>;
 }
 
-/// 供后续独立 AI 模块实现；目标语言使用 BCP-47 标签。
-#[allow(dead_code)]
+/// 目标语言使用 BCP-47 标签或 auto 中英互译。
 pub trait ImageTranslator {
     fn translate(&self, image: &Image, target_language: &str) -> Result<String, String>;
 }
