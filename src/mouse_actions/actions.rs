@@ -217,7 +217,7 @@ const ACTIONS: &[Action] = &[
     Action {
         key: "todo_image",
         label: "图片建待办",
-        description: "先在本机识别剪贴板图片，再填写待办草稿",
+        description: "将剪贴板图片带入待办草稿，可手动选择 AI 整理",
         group: Group::Image,
         icon: Icon::Todo,
         available: |ctx| ctx.image.is_some(),
@@ -460,7 +460,16 @@ mod tests {
             .filter(|a| (a.available)(&ctx))
             .map(|a| a.key)
             .collect::<Vec<_>>();
-        assert_eq!(keys, ["pin_image", "ocr_image", "todo_image", "ai_extract_image"]);
+        assert_eq!(
+            keys,
+            ["pin_image", "ocr_image", "todo_image", "ai_extract_image"]
+        );
+        cfg.settings.insert("ocr_image".into(), false.into());
+        assert!(
+            enabled(&cfg)
+                .iter()
+                .any(|a| a.key == "todo_image" && (a.available)(&ctx))
+        );
         assert_eq!(take_image(&mut ctx).unwrap().pixels, [1, 2, 3, 255]);
         assert!(take_image(&mut ctx).is_err());
     }

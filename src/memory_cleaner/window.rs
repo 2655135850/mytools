@@ -51,10 +51,7 @@ impl Panel {
             let risk = self.plan.iter().any(|a| a.risky());
             [
                 risk.then_some(("清理所选区域可能导致系统短暂卡顿。", WARNING)),
-                (!cfg!(debug_assertions)).then_some((
-                    "可在「App 本体设置」中选择登录时以管理员身份启动。",
-                    TEXT_SECONDARY,
-                )),
+                None,
             ]
         } else {
             let scope = if self.can_run() {

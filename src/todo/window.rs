@@ -1,6 +1,7 @@
 //! 按需创建待办列表。保留标题和两行摘要所需的数据，不在窗口内复制整份备注。
 use super::{
-    editor, intake,
+    chrome::{self, Caption, GREEN},
+    editor,
     store::{self, Filter, Repeat, Status, Task},
     with_store,
 };
@@ -8,8 +9,9 @@ use crate::app::{
     self, AppAction,
     theme::*,
     ui::{
-        apply_dwm_rounded_corners, get_window_text, module_handle, position_on_cursor_monitor,
-        set_edit_placeholder, set_window_text, show_info_message, to_wide, window_dpi,
+        apply_dwm_rounded_corners, get_window_text, module_handle, popup,
+        position_on_cursor_monitor, set_edit_placeholder, set_window_text, show_info_message,
+        to_wide, window_dpi,
     },
 };
 use std::{cell::RefCell, mem, ptr};
@@ -33,13 +35,14 @@ const FILTERS: [(Filter, &str); 5] = [
     (Filter::Waiting, "待回复"),
     (Filter::Done, "已完成"),
 ];
-const GREEN: u32 = rgb(5, 129, 93);
 const AMBER: u32 = rgb(172, 91, 8);
 const LEFT: u32 = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const CENTER: u32 = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
 const RIGHT: u32 = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const CLOCK: usize = 1;
 const SEARCH: usize = 2;
+const NOTICE: usize = 3;
+const WM_DISMISS: u32 = WM_APP + 43;
 const MIN_WIDTH: i32 = 552;
 const MIN_HEIGHT: i32 = 378;
 
@@ -68,7 +71,7 @@ impl Layout {
             width,
             height,
             dpi,
-            top: scale(104, dpi),
+            top: scale(chrome::HEIGHT + 92, dpi),
             bottom: height - scale(38, dpi),
             row_height: scale(64, dpi),
             expanded: None,
@@ -78,15 +81,20 @@ impl Layout {
         scale(n, self.dpi)
     }
     fn search(&self) -> RECT {
-        rect(self.s(18), self.s(14), self.width - self.s(242), self.s(50))
+        rect(
+            self.s(18),
+            self.s(chrome::HEIGHT + 4),
+            self.width - self.s(242),
+            self.s(chrome::HEIGHT + 40),
+        )
     }
     fn buttons(&self) -> [(Command, &'static str, RECT); 3] {
         let right = |l, r| {
             rect(
                 self.width - self.s(l),
-                self.s(14),
+                self.s(chrome::HEIGHT + 4),
                 self.width - self.s(r),
-                self.s(50),
+                self.s(chrome::HEIGHT + 40),
             )
         };
         [
@@ -97,7 +105,12 @@ impl Layout {
     }
     fn tab(&self, index: usize) -> RECT {
         let left = self.s(14 + index as i32 * 76);
-        rect(left, self.s(60), left + self.s(72), self.top)
+        rect(
+            left,
+            self.s(chrome::HEIGHT + 48),
+            left + self.s(72),
+            self.top,
+        )
     }
     fn page(&self) -> usize {
         ((self.bottom - self.top - self.extra_height()) / self.row_height).max(1) as usize
@@ -276,6 +289,8 @@ struct Panel {
     edit: HWND,
     dpi: u32,
     fonts: FontSet,
+    caption: Caption,
+    notice: Option<String>,
     filter: Filter,
     query: String,
     rows: Vec<Row>,
@@ -292,6 +307,31 @@ struct Panel {
 thread_local! {static PANEL: RefCell<Option<Panel>> = const {RefCell::new(None)};}
 fn panel<T>(f: impl FnOnce(&mut Panel) -> T) -> Option<T> {
     PANEL.with(|slot| slot.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub(super) fn hwnd() -> HWND {
+    panel(|p| if p.minimized { ptr::null_mut() } else { p.hwnd }).unwrap_or(ptr::null_mut())
+}
+
+pub(super) fn draft_changed() {
+    panel(|p| p.redraw());
+}
+
+pub(super) fn show_error(message: String) {
+    panel(|p| {
+        p.notice = Some(message);
+        unsafe { SetTimer(p.hwnd, NOTICE, 6_000, None) };
+        p.redraw();
+    });
+}
+
+fn clear_notice() {
+    panel(|p| {
+        if p.notice.take().is_some() {
+            unsafe { KillTimer(p.hwnd, NOTICE) };
+            p.redraw();
+        }
+    });
 }
 
 pub(super) fn needs_store() -> bool {
@@ -406,12 +446,21 @@ impl Panel {
         let f = &self.fonts;
         let text = |label: &str, r, font, color, flags| draw_text(dc, label, r, font, color, flags);
         fill_rect(dc, rect(0, 0, w, h), BG_SURFACE);
+        self.caption
+            .draw(dc, w, f, "待办管理", Some(self.rows.len()));
         let search = m.search();
         fill_round_rect(dc, search, s(8), BG_SURFACE, Some(BORDER_STRONG));
-        draw_circle(dc, s(36), s(31), s(6), TEXT_SECONDARY);
-        draw_circle(dc, s(36), s(31), s(5), BG_SURFACE);
-        draw_line(dc, s(40), s(35), s(44), s(39), TEXT_SECONDARY);
+        let x = search.left + s(17);
+        let y = (search.top + search.bottom) / 2 - s(2);
+        draw_circle(dc, x, y, s(6), TEXT_SECONDARY);
+        draw_circle(dc, x, y, s(4), BG_SURFACE);
+        draw_line(dc, x + s(4), y + s(4), x + s(10), y + s(10), TEXT_SECONDARY);
         for (command, label, r) in m.buttons() {
+            let label = if command == Command::New && editor::suspended() {
+                "继续编辑"
+            } else {
+                label
+            };
             let color = match command {
                 Command::New => {
                     fill_round_rect(dc, r, s(8), ACCENT, None);
@@ -443,13 +492,6 @@ impl Panel {
                 );
             }
         }
-        text(
-            &format!("{} 项", self.rows.len()),
-            rect(w - s(128), s(60), w - s(20), m.top),
-            f.caption,
-            TEXT_SECONDARY,
-            RIGHT,
-        );
         if self.rows.is_empty() {
             let mid = (m.top + m.bottom) / 2;
             let (headline, detail) = if !self.query.is_empty() {
@@ -582,15 +624,20 @@ impl Panel {
         }
         fill_rect(dc, rect(0, m.bottom, w, h), BG_WINDOW);
         draw_line(dc, 0, m.bottom, w, m.bottom, BORDER_LIGHT);
+        let hint = if m.expanded.is_some() {
+            "点击标签操作     Esc 收起     Enter 编辑     Ctrl+Enter 切换完成"
+        } else {
+            "↑↓ 选择     Enter 编辑     Ctrl+N 新建     Ctrl+V 导入     右键展开操作"
+        };
         text(
-            if m.expanded.is_some() {
-                "点击标签操作     Esc 收起     Enter 编辑     Ctrl+Enter 切换完成"
-            } else {
-                "↑↓ 选择     Enter 编辑     Ctrl+N 新建     Ctrl+V 导入     右键展开操作"
-            },
+            self.notice.as_deref().unwrap_or(hint),
             rect(s(18), m.bottom, w - s(16), h),
             f.caption,
-            TEXT_SECONDARY,
+            if self.notice.is_some() {
+                TEXT_DANGER
+            } else {
+                TEXT_SECONDARY
+            },
             LEFT,
         );
         buf.present(target);
@@ -663,8 +710,17 @@ fn execute(command: Command) -> Result<(), String> {
     };
     match command {
         Command::New => super::draft(None)?,
-        Command::Paste => super::capture(intake::clipboard)?,
-        Command::Settings => app::post_action(AppAction::OpenToolConfig("todo".into())),
+        Command::Paste => {
+            clear_notice();
+            if let Err(err) = super::capture_clipboard() {
+                show_error(err);
+            }
+        }
+        Command::Settings => {
+            // 设置页会接管外部点击监听，保留列表直到用户切回。
+            popup::unwatch(hwnd);
+            app::post_action(AppAction::OpenToolConfig("todo".into()));
+        }
         Command::Filter(filter) => {
             panel(|p| {
                 p.filter = filter;
@@ -686,8 +742,9 @@ fn execute(command: Command) -> Result<(), String> {
             panel(|p| p.toggle_actions(id));
         }
         Command::Complete(id) | Command::Waiting(id) | Command::Delete(id) => {
-            if editor::active() {
-                return Err("请先保存或取消正在编辑的待办".into());
+            if editor::editing(id) {
+                show_error("这条待办正在编辑，请先保存或取消草稿。".into());
+                return Ok(());
             }
             let mut task = fetch(id)?;
             if matches!(command, Command::Delete(_)) {
@@ -892,8 +949,15 @@ pub(super) fn close() {
     }
 }
 
+fn watch(hwnd: HWND) {
+    // 外部点击异步送达，若期间窗口已最小化或弹出了确认框，不按显式关闭处理。
+    popup::watch_with_dismiss(hwnd, ptr::null_mut(), WM_DISMISS);
+}
+
 fn resize(hwnd: HWND, minimized: bool) {
     if minimized {
+        popup::unwatch(hwnd);
+        clear_notice();
         unsafe {
             KillTimer(hwnd, SEARCH);
             KillTimer(hwnd, CLOCK);
@@ -919,11 +983,17 @@ fn resize(hwnd: HWND, minimized: bool) {
     {
         refresh(id);
         unsafe { SetTimer(hwnd, CLOCK, store::next_minute_ms(), None) };
+        if unsafe { GetForegroundWindow() == hwnd } {
+            watch(hwnd);
+        }
     }
     arrange();
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = chrome::message(hwnd, msg, wp, lp) {
+        return result;
+    }
     unsafe {
         match msg {
             WM_ERASEBKGND => return 1,
@@ -954,6 +1024,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 refresh(None);
                 return 0;
             }
+            WM_TIMER if wp == NOTICE => {
+                clear_notice();
+                return 0;
+            }
             WM_TIMER if wp == CLOCK => {
                 if needs_store() {
                     if panel(|p| p.minute != store::now()).unwrap_or(false) {
@@ -974,11 +1048,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 resize(hwnd, wp == SIZE_MINIMIZED as usize);
                 return 0;
             }
+            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => {
+                popup::unwatch(hwnd);
+            }
             WM_DPICHANGED => {
                 let dpi = wp as u16 as u32;
-                panel(|p| {
+                let caption = Caption::attach(hwnd, dpi);
+                let _old_fonts = panel(|p| {
                     p.dpi = dpi;
-                    p.fonts = FontSet::new(dpi);
+                    p.caption = caption;
+                    mem::replace(&mut p.fonts, FontSet::new(dpi))
                 });
                 let r = *(lp as *const RECT);
                 SetWindowPos(
@@ -1005,6 +1084,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
                 panel(Panel::collapse);
+                // 交给同线程的编辑器、设置页或确认框时，保留列表和筛选状态。
+                if wp >> 16 == 0
+                    && (lp == 0
+                        || GetWindowThreadProcessId(lp as HWND, ptr::null_mut())
+                            != GetWindowThreadProcessId(hwnd, ptr::null_mut()))
+                {
+                    popup::deactivated(hwnd, lp);
+                }
+            }
+            WM_ACTIVATE if wp >> 16 == 0 && IsIconic(hwnd) == 0 => {
+                watch(hwnd);
             }
             WM_MOUSEMOVE => {
                 panel(|p| {
@@ -1057,13 +1147,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 });
                 return 0;
             }
+            WM_DISMISS => {
+                if IsWindowEnabled(hwnd) != 0 && IsIconic(hwnd) == 0 && self::hwnd() == hwnd {
+                    close();
+                }
+                return 0;
+            }
             WM_CLOSE => {
                 close();
                 return 0;
             }
             WM_DESTROY => {
+                popup::unwatch(hwnd);
+                super::cancel_clipboard();
                 KillTimer(hwnd, SEARCH);
                 KillTimer(hwnd, CLOCK);
+                KillTimer(hwnd, NOTICE);
                 PANEL.with_borrow_mut(|slot| {
                     if slot.as_ref().is_some_and(|p| p.hwnd == hwnd) {
                         *slot = None;
@@ -1082,6 +1181,7 @@ fn create() -> Result<(), String> {
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
@@ -1153,6 +1253,8 @@ fn create() -> Result<(), String> {
             edit,
             dpi,
             fonts: FontSet::new(dpi),
+            caption: Caption::attach(hwnd, dpi),
+            notice: None,
             filter: Filter::All,
             query: String::new(),
             rows: vec![],
@@ -1178,6 +1280,7 @@ pub(super) fn show() -> Result<(), String> {
     refresh(None);
     if let Some((hwnd, edit)) = panel(|p| (p.hwnd, p.edit)) {
         super::activate(hwnd);
+        watch(hwnd);
         unsafe {
             SetFocus(edit);
             SendMessageW(edit, EM_SETSEL, 0, -1);
@@ -1216,7 +1319,8 @@ mod tests {
             "2026-12-26 10:00",
         )];
         for dpi in [96, 120, 144, 192] {
-            let m = Layout::new(scale(MIN_WIDTH - 20, dpi), scale(MIN_HEIGHT - 40, dpi), dpi);
+            let m = Layout::new(scale(MIN_WIDTH, dpi), scale(MIN_HEIGHT, dpi), dpi);
+            assert!(m.search().top > m.s(chrome::HEIGHT));
             let mut edge = m.search().right;
             for (cmd, _, rect) in m.buttons() {
                 assert!(rect.left > edge && rect.bottom < m.tab(0).top);
@@ -1233,7 +1337,7 @@ mod tests {
                     Some(Command::Filter(*filter))
                 );
             }
-            assert!(m.tab(4).right < m.width - m.s(128));
+            assert!(m.tab(4).right < m.width - m.s(12));
             let y = m.top + m.row_height / 2;
             assert_eq!(
                 m.hit(0, &rows, m.s(25), y, false),
@@ -1267,7 +1371,7 @@ mod tests {
         rows[0].has_source = false;
         rows[0].status = Status::Done;
         for dpi in [96, 120, 144, 168, 192] {
-            let mut m = Layout::new(scale(MIN_WIDTH - 20, dpi), scale(MIN_HEIGHT - 40, dpi), dpi);
+            let mut m = Layout::new(scale(MIN_WIDTH, dpi), scale(MIN_HEIGHT, dpi), dpi);
             m.expanded = Some(0);
             let top = m.row(0).bottom;
             let tags = m.chips(&rows[0], top);
@@ -1429,6 +1533,72 @@ mod tests {
         todo::shutdown();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn late_paste_does_not_reopen_the_editor_or_replace_a_newer_draft() {
+        use crate::todo::{self, Input, Pending};
+        create().unwrap();
+        let list = hwnd();
+        let mut config = crate::app::config::ToolConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.settings.insert("reminders".into(), false.into());
+        todo::configure(list, Path::new(env!("OUT_DIR")), &config);
+        let pending = || {
+            let (tx, receiver) = std::sync::mpsc::channel();
+            todo::STATE.with_borrow_mut(|slot| {
+                slot.as_mut().unwrap().pending = Some(Pending {
+                    receiver,
+                    started: std::time::Instant::now(),
+                    origin: list,
+                    from_list: true,
+                });
+            });
+            tx
+        };
+        // 隐藏列表不可能是前台窗口。工作线程晚到的结果只能被丢弃。
+        pending().send(Ok(Input::text("已切走".into()))).unwrap();
+        todo::receive_input();
+        assert!(!editor::active());
+        let tx = pending();
+        close();
+        assert!(tx.send(Ok(Input::text("已关闭".into()))).is_err());
+        assert!(!editor::active());
+        todo::shutdown();
+    }
+
+    #[test]
+    fn hidden_list_keeps_icon_and_ignores_dismiss_while_minimized_or_disabled() {
+        create().unwrap();
+        let list = hwnd();
+        assert!(!list.is_null());
+        unsafe {
+            assert_eq!(IsWindowVisible(list), 0);
+            for kind in [ICON_SMALL, ICON_BIG] {
+                assert_ne!(SendMessageW(list, WM_GETICON, kind as usize, 0), 0);
+            }
+            show_error("剪贴板内容已变化".into());
+            assert_eq!(panel(|p| p.notice.is_some()), Some(true));
+            SendMessageW(list, WM_TIMER, NOTICE, 0);
+            assert_eq!(panel(|p| p.notice.is_none()), Some(true));
+            EnableWindow(list, 0);
+            SendMessageW(list, WM_DISMISS, 0, 0);
+            assert_eq!(hwnd(), list);
+            EnableWindow(list, 1);
+            resize(list, true);
+            assert!(hwnd().is_null());
+            SendMessageW(list, WM_DISMISS, 0, 0);
+            assert_ne!(IsWindow(list), 0);
+            SendMessageW(list, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindow(list), 0);
+            create().unwrap();
+            let list = hwnd();
+            SendMessageW(list, WM_DISMISS, 0, 0);
+            assert_eq!(IsWindow(list), 0);
+            assert!(hwnd().is_null());
+        }
     }
 
     #[test]

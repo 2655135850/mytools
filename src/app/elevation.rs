@@ -1,6 +1,5 @@
-//! 用户主动请求以管理员身份重启。只启动当前 EXE，不接受外部程序或清理命令。
+//! 手动启动和内存清理共用 Windows 授权流程。只启动当前 EXE 和固定参数。
 use std::{
-    ffi::OsStr,
     mem,
     os::windows::{
         ffi::OsStrExt,
@@ -27,10 +26,19 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::w;
 
-const RESTART_ARG: &str = "--restart-elevated";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Tray,
+    MemoryCleaner,
+}
 
-pub(super) fn is_restart() -> bool {
-    std::env::args_os().nth(1).as_deref() == Some(OsStr::new(RESTART_ARG))
+impl Target {
+    pub(super) fn argument(self) -> &'static str {
+        match self {
+            Self::Tray => "--start-elevated",
+            Self::MemoryCleaner => "--restart-elevated",
+        }
+    }
 }
 
 pub(crate) fn is_admin() -> bool {
@@ -70,24 +78,25 @@ fn launch_result(started: bool, code: u32) -> Result<bool, String> {
     } else if code == ERROR_CANCELLED {
         Ok(false)
     } else {
-        Err(format!(
-            "无法以管理员身份重启，已保留当前实例（错误码 {code}）"
-        ))
+        Err(format!("无法以管理员身份启动（错误码 {code}）"))
     }
 }
 
-/// 只有系统确认已启动新进程，调用者才能退出旧托盘。
-pub(super) fn request() -> Result<bool, String> {
+/// 只有系统确认已启动新进程，调用者才释放单实例互斥体。
+pub(super) fn request(target: Target) -> Result<bool, String> {
     if is_admin() {
         return Ok(false);
     }
     // 避免标准用户切换到其他管理员账户后混用配置与 DPAPI 凭据。
     if !has_split_token()? {
+        if target == Target::Tray {
+            return Ok(false);
+        }
         return Err("当前账户没有可用的管理员令牌。请使用属于本机管理员组的账户登录。".into());
     }
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
     let file: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params = super::ui::to_wide(RESTART_ARG);
+    let params = super::ui::to_wide(target.argument());
     unsafe {
         let hr = CoInitializeEx(
             ptr::null(),

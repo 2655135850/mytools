@@ -252,6 +252,12 @@ pub(crate) fn dismiss() {
     finish(None);
 }
 
+pub(crate) fn dismiss_for(owner: HWND) {
+    if LIST.with_borrow(|slot| slot.as_ref().is_some_and(|list| list.owner == owner)) {
+        dismiss();
+    }
+}
+
 pub(crate) fn open(
     owner: HWND,
     mut anchor: RECT,

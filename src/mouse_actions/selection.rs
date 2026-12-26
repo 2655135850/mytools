@@ -104,6 +104,18 @@ impl Source {
     }
 
     pub fn read(self) -> Option<Vec<Item>> {
+        self.read_mapped(u32::MAX, |path| Item {
+            directory: path.is_dir(),
+            path,
+        })
+    }
+
+    /// 仅读取路径。先由图片解码器排除网络路径，再访问文件系统。
+    pub(crate) fn read_paths(self, limit: usize) -> Option<Vec<PathBuf>> {
+        self.read_mapped(u32::try_from(limit).ok()?, std::convert::identity)
+    }
+
+    fn read_mapped<T>(self, limit: u32, map: fn(PathBuf) -> T) -> Option<Vec<T>> {
         if !self.is_shell() {
             return None;
         }
@@ -140,7 +152,7 @@ impl Source {
                         p,
                     )
                 })?;
-                return read_view(&desktop);
+                return read_view(&desktop, limit, map);
             };
             // IShellWindows::get_Count / Item。多标签资源管理器可有多个相同的顶层 HWND。
             let count: extern "system" fn(Raw, *mut i32) -> i32 = transmute(windows.slot(7));
@@ -162,7 +174,7 @@ impl Source {
                 let mut hwnd = 0;
                 if get_hwnd(browser.0, &mut hwnd) >= 0
                     && hwnd == target
-                    && let Some(items) = read_view(&dispatch)
+                    && let Some(items) = read_view(&dispatch, limit, map)
                 {
                     return Some(items);
                 }
@@ -336,7 +348,7 @@ fn index(value: i32) -> VARIANT {
     }
 }
 
-fn read_view(dispatch: &Com) -> Option<Vec<Item>> {
+fn read_view<T>(dispatch: &Com, limit: u32, map: fn(PathBuf) -> T) -> Option<Vec<T>> {
     unsafe {
         // IServiceProvider::QueryService → IShellBrowser::QueryActiveShellView。
         let provider = dispatch.query(&SERVICE_PROVIDER)?;
@@ -362,7 +374,7 @@ fn read_view(dispatch: &Com) -> Option<Vec<Item>> {
             return None;
         }
         let mut items = Vec::new();
-        for i in 0..n {
+        for i in 0..n.min(limit) {
             let item = Com::out(|p| item_at(array.0, i, p))?;
             // IShellItem::GetDisplayName 仅接受文件系统路径，避免误复制虚拟项的名称。
             let get_name: extern "system" fn(Raw, i32, *mut *mut u16) -> i32 =
@@ -380,10 +392,7 @@ fn read_view(dispatch: &Com) -> Option<Vec<Item>> {
             if !path.is_absolute() {
                 return None;
             }
-            items.push(Item {
-                directory: path.is_dir(),
-                path,
-            });
+            items.push(map(path));
         }
         Some(items)
     }

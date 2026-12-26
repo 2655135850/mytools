@@ -39,8 +39,10 @@ use crate::app::config::{
 use crate::app::hotkey::{
     HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
 };
+use crate::app::elevation::Target;
 use crate::app::module::{LaunchContext, ModuleRegistry, SettingValue};
 use crate::app::mouse_trigger::WM_APP_MOUSE_TRIGGER;
+use crate::app::startup::Launch;
 use crate::app::theme::create_app_icon;
 use crate::app::tray::{TrayCommand, TrayIcon, WM_TRAY_ICON};
 use crate::app::ui::config_window::{self, ConfigTarget};
@@ -118,16 +120,21 @@ pub fn run() {
     enable_per_monitor_dpi();
 
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
-    let restarting = elevation::is_restart();
-    if restarting && !elevation::is_admin() {
-        show_info_message(ptr::null_mut(), "PanTools", "重启未获得管理员权限。");
-        return;
-    }
-    // 登录启动若遇到已有托盘实例，静默退出，手动双击仍可唤醒设置。
-    let notify = if startup::is_login_launch() { 0 } else { wakeup_msg };
-    let Some(_instance_guard) = acquire_single_instance(SINGLE_INSTANCE_MUTEX, notify, restarting)
-    else {
-        return;
+    let launch = Launch::from_arg(std::env::args_os().nth(1).as_deref());
+    let admin = elevation::is_admin();
+    let _instance_guard = match begin_launch(
+        SINGLE_INSTANCE_MUTEX,
+        wakeup_msg,
+        launch,
+        admin,
+        elevation::request,
+    ) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(err) => {
+            show_info_message(ptr::null_mut(), "PanTools", &err);
+            return;
+        }
     };
 
     let registry = build_registry();
@@ -153,6 +160,19 @@ pub fn run() {
     HOST_HWND.with(|slot| slot.set(host_hwnd));
 
     let taskbar_created_msg = register_window_msg("TaskbarCreated");
+    if admin {
+        // 仅接收普通权限副本的唤醒和资源管理器重建通知。两者均不读取消息参数。
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            ChangeWindowMessageFilterEx, MSGFLT_ALLOW,
+        };
+        for msg in [wakeup_msg, taskbar_created_msg] {
+            if msg != 0 {
+                unsafe {
+                    ChangeWindowMessageFilterEx(host_hwnd, msg, MSGFLT_ALLOW, ptr::null_mut())
+                };
+            }
+        }
+    }
     let tray = TrayIcon::new(host_hwnd, icon);
     let mut hotkeys = HotkeyManager::new();
     hotkeys.reload(host_hwnd, &config, &registry);
@@ -179,7 +199,7 @@ pub fn run() {
         *slot.borrow_mut() = Some(runtime);
     });
     configure_todo();
-    if restarting {
+    if launch == Launch::Elevated(Target::MemoryCleaner) {
         post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
     }
 
@@ -326,6 +346,40 @@ impl Drop for MutexGuard {
     }
 }
 
+fn begin_launch(
+    name: &str,
+    wakeup_msg: u32,
+    launch: Launch,
+    admin: bool,
+    request: impl FnOnce(Target) -> Result<bool, String>,
+) -> Result<Option<MutexGuard>, String> {
+    let handoff = matches!(launch, Launch::Elevated(_));
+    if handoff && !admin {
+        return Err("未获得管理员权限，无法以管理员身份启动。".into());
+    }
+    let notify = if launch == Launch::Login {
+        0
+    } else {
+        wakeup_msg
+    };
+    // 弹出 UAC 前先占用单实例名。父进程不创建托盘，子进程等待父进程释放句柄。
+    let Some(guard) = acquire_single_instance(name, notify, handoff) else {
+        return Ok(None);
+    };
+    if launch == Launch::Manual && !admin {
+        match request(Target::Tray) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {} // 取消授权或当前账户没有管理员令牌，继续普通启动。
+            Err(err) => show_info_message(
+                ptr::null_mut(),
+                "PanTools",
+                &format!("{err}。将以普通权限继续运行。"),
+            ),
+        }
+    }
+    Ok(Some(guard))
+}
+
 /// 确保单实例运行，只有手动重复启动时才通知已有实例按配置唤醒主窗口。
 fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Option<MutexGuard> {
     use std::time::{Duration, Instant};
@@ -405,6 +459,61 @@ fn wake_existing(message: u32) {
         "PanTools",
         "已有 PanTools 实例运行，未能唤醒。请从托盘打开设置，或先退出已有实例再启动。",
     );
+}
+
+#[test]
+fn manual_launch_requests_elevation_only_for_a_new_instance() {
+    let name = format!("Local\\PanTools-test-launch-{}", std::process::id());
+    let unexpected = |_| panic!("已有实例、登录启动或已获授权时不应重复请求");
+    let ordinary = begin_launch(&name, 0, Launch::Manual, false, |target| {
+        assert_eq!(target, Target::Tray);
+        // 授权期间再次双击或登录时启动，均不能抢占托盘或再次弹出授权。
+        for mode in [Launch::Manual, Launch::Login] {
+            assert!(
+                begin_launch(&name, 0, mode, false, unexpected)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        Ok(false)
+    })
+    .unwrap()
+    .expect("取消授权仍保留普通实例");
+    assert!(
+        begin_launch(&name, 0, Launch::Manual, false, unexpected)
+            .unwrap()
+            .is_none()
+    );
+    drop(ordinary);
+
+    for (mode, admin) in [(Launch::Manual, true), (Launch::Login, false)] {
+        assert!(
+            begin_launch(&name, 0, mode, admin, unexpected)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn approved_launch_releases_parent_and_checks_child_privileges() {
+    let name = format!("Local\\PanTools-test-elevated-{}", std::process::id());
+    let parent = begin_launch(&name, 0, Launch::Manual, false, |target| {
+        assert_eq!(target, Target::Tray);
+        Ok(true)
+    })
+    .unwrap();
+    assert!(parent.is_none());
+    let unexpected = |_| panic!("接手时不能递归申请管理员权限");
+    for target in [Target::Tray, Target::MemoryCleaner] {
+        let launch = Launch::Elevated(target);
+        assert!(begin_launch(&name, 0, launch, false, unexpected).is_err());
+        assert!(
+            begin_launch(&name, 0, launch, true, unexpected)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 #[test]
@@ -749,7 +858,7 @@ fn execute_action(action: AppAction) {
         }
         AppAction::RestartAsAdmin => {
             // ShellExecuteEx 可能进入嵌套消息循环，此处不持有任何运行态借用。
-            match elevation::request() {
+            match elevation::request(Target::MemoryCleaner) {
                 Ok(true) => post_action(AppAction::Exit),
                 result => {
                     if let Err(err) = result {

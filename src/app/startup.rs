@@ -1,4 +1,5 @@
-//! 仅在用户保存开关变更时管理当前账户的 PanTools 登录启动项。
+//! 区分手动启动、登录启动和授权后的接手。仅保存开关变更时管理登录启动项。
+use super::elevation::Target;
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -29,8 +30,24 @@ thread_local! {
     static OPENED: RefCell<Option<OsString>> = const { RefCell::new(None) };
 }
 
-pub(super) fn is_login_launch() -> bool {
-    std::env::args_os().nth(1).as_deref() == Some(OsStr::new(LOGIN_ARG))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Launch {
+    Manual,
+    Login,
+    Elevated(Target),
+}
+
+impl Launch {
+    pub(super) fn from_arg(arg: Option<&OsStr>) -> Self {
+        match arg {
+            Some(v) if v == LOGIN_ARG => Self::Login,
+            Some(v) if v == Target::Tray.argument() => Self::Elevated(Target::Tray),
+            Some(v) if v == Target::MemoryCleaner.argument() => {
+                Self::Elevated(Target::MemoryCleaner)
+            }
+            _ => Self::Manual,
+        }
+    }
 }
 
 fn command(exe: &Path) -> OsString {
@@ -193,6 +210,25 @@ pub(super) fn sync(expected: Registration, enabled: bool) -> Result<(), String> 
 mod tests {
     use super::Registration::*;
     use super::*;
+
+    #[test]
+    fn manual_login_and_elevated_entries_have_distinct_targets() {
+        assert_eq!(Launch::from_arg(None), Launch::Manual);
+        assert_eq!(
+            Launch::from_arg(Some(OsStr::new("--autostart"))),
+            Launch::Login
+        );
+        for target in [Target::Tray, Target::MemoryCleaner] {
+            assert_eq!(
+                Launch::from_arg(Some(OsStr::new(target.argument()))),
+                Launch::Elevated(target)
+            );
+        }
+        assert_eq!(
+            Launch::from_arg(Some(OsStr::new("--autostart extra"))),
+            Launch::Manual
+        );
+    }
 
     #[test]
     fn quotes_the_executable_and_limits_the_command_in_utf16_units() {

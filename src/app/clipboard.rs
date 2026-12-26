@@ -1,8 +1,8 @@
-use std::{ptr, slice, thread, time::Duration};
+use std::{path::PathBuf, ptr, slice, thread, time::Duration};
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -90,17 +90,21 @@ impl Drop for Open {
 }
 
 /// 延迟渲染可能阻塞，仅读取后台线程所需的格式，释放剪贴板后再解码。
-fn read<T>(get: impl FnOnce() -> Option<T>) -> Option<T> {
+fn open() -> Option<Open> {
     for attempt in 0..6 {
         if attempt > 0 {
             thread::sleep(Duration::from_millis(12));
         }
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
-            let _guard = Open;
-            return if excluded() { None } else { get() };
+            return Some(Open);
         }
     }
     None
+}
+
+fn read<T>(get: impl FnOnce() -> Option<T>) -> Option<T> {
+    let _guard = open()?;
+    if excluded() { None } else { get() }
 }
 
 fn block(formats: &[u32], limit: usize) -> Option<(u32, Vec<u8>)> {
@@ -134,29 +138,76 @@ pub(crate) fn history_block(limit: usize) -> Option<(u32, Vec<u8>)> {
     read(|| block(&[FILES, DIB, DIBV5, png, mime, TEXT], limit))
 }
 
-pub(crate) enum Content {
+pub(crate) enum Content<F = PathBuf> {
     Text(String),
     Image(u32, Vec<u8>),
-    File(std::path::PathBuf),
+    File(F),
 }
 
-fn copied_file() -> Option<std::path::PathBuf> {
+fn copied_files(files: HGLOBAL, limit: usize) -> Result<Vec<PathBuf>, String> {
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
-    unsafe {
-        let files = GetClipboardData(FILES);
-        if files.is_null() || DragQueryFileW(files, u32::MAX, ptr::null_mut(), 0) != 1 {
-            return None;
-        }
-        let len = DragQueryFileW(files, 0, ptr::null_mut(), 0);
-        if !(1..=32767).contains(&len) {
-            return None;
-        }
-        let mut buf = vec![0; len as usize + 1];
-        if DragQueryFileW(files, 0, buf.as_mut_ptr(), len + 1) != len {
-            return None;
-        }
-        Some(String::from_utf16(&buf[..len as usize]).ok()?.into())
+    const INVALID: &str = "无法读取完整的文件列表，请重新复制";
+    if files.is_null() {
+        return Err(INVALID.into());
     }
+    // 调用方持有剪贴板锁。先核对数量，任一项失败都不返回部分路径。
+    unsafe {
+        let count = DragQueryFileW(files, u32::MAX, ptr::null_mut(), 0);
+        if count == 0 {
+            return Err(INVALID.into());
+        }
+        if count as usize > limit {
+            return Err(format!("一次最多导入 {limit} 个文件"));
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let len = DragQueryFileW(files, index, ptr::null_mut(), 0);
+            if !(1..=32767).contains(&len) {
+                return Err(INVALID.into());
+            }
+            let mut buf = vec![0; len as usize + 1];
+            if DragQueryFileW(files, index, buf.as_mut_ptr(), len + 1) != len {
+                return Err(INVALID.into());
+            }
+            paths.push(PathBuf::from(
+                String::from_utf16(&buf[..len as usize]).map_err(|_| INVALID)?,
+            ));
+        }
+        Ok(paths)
+    }
+}
+
+fn copied_image<F>() -> Option<Content<F>> {
+    let [png, mime] = png_formats();
+    block(&[png, mime, DIB, DIBV5], 96 * 1024 * 1024 + 124)
+        .map(|(format, bytes)| Content::Image(format, bytes))
+}
+
+/// 只读取用户触发粘贴时的内容。打开后先核对序列号，延迟渲染可能在取数据时改变序列号。
+pub(crate) fn snapshot_at(
+    sequence: u32,
+    max_files: usize,
+) -> Result<Content<Vec<PathBuf>>, String> {
+    let _guard = open().ok_or("剪贴板正被其他程序占用，请重试")?;
+    if sequence == 0 || unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Err("剪贴板已变化，请重新粘贴".into());
+    }
+    if excluded() {
+        return Err("此内容已标记为私密，无法导入".into());
+    }
+    // 文件列表可能附带单张预览图。图像可能附带网址，读取失败也不回退到关联文字。
+    if has_files() {
+        return copied_files(unsafe { GetClipboardData(FILES) }, max_files).map(Content::File);
+    }
+    if has_image() {
+        return copied_image().ok_or_else(|| "无法读取剪贴板图片，请缩小选区后重试".into());
+    }
+    if has_text() {
+        return unsafe { read_unicode_block(GetClipboardData(TEXT)) }
+            .map(Content::Text)
+            .ok_or_else(|| "文字过长或无法读取，请重新复制".into());
+    }
+    Err("请先复制文字或图片，再从剪贴板导入".into())
 }
 
 pub(crate) fn snapshot(text: bool, image: bool, folder: bool) -> Option<Content> {
@@ -166,15 +217,13 @@ pub(crate) fn snapshot(text: bool, image: bool, folder: bool) -> Option<Content>
     read(|| {
         // 浏览器复制图片时可能同时附带网址，优先保留用户看到的图像。
         if image && has_image() {
-            let [png, mime] = png_formats();
-            return block(&[png, mime, DIB, DIBV5], 96 * 1024 * 1024 + 124)
-                .map(|(format, bytes)| Content::Image(format, bytes));
+            return copied_image();
         }
         if (image || folder)
             && has_files()
-            && let Some(file) = copied_file()
+            && let Ok(mut paths) = copied_files(unsafe { GetClipboardData(FILES) }, 1)
         {
-            return Some(Content::File(file));
+            return paths.pop().map(Content::File);
         }
         if text && has_text() {
             return unsafe { read_unicode_block(GetClipboardData(TEXT)) }.map(Content::Text);
@@ -249,6 +298,35 @@ pub fn copy_text(hwnd: HWND, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_list_is_ordered_and_never_truncated_to_the_limit() {
+        use windows_sys::Win32::UI::Shell::DROPFILES;
+
+        // 在内存中构造 CF_HDROP，不读写系统剪贴板或实际文件。
+        let names = [r"C:\测试\第二 张.png", r"D:\图片\第一张.jpg"];
+        let wide: Vec<_> = names
+            .iter()
+            .flat_map(|name| name.encode_utf16().chain([0]))
+            .chain([0])
+            .collect();
+        unsafe {
+            let size = size_of::<DROPFILES>() + wide.len() * size_of::<u16>();
+            let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
+            assert!(!block.is_null());
+            let header = GlobalLock(block).cast::<DROPFILES>();
+            assert!(!header.is_null());
+            (*header).pFiles = size_of::<DROPFILES>() as u32;
+            (*header).fWide = 1;
+            ptr::copy_nonoverlapping(wide.as_ptr(), header.add(1).cast(), wide.len());
+            GlobalUnlock(block);
+            let single = copied_files(block, 1);
+            let both = copied_files(block, 2);
+            GlobalFree(block);
+            assert!(single.is_err());
+            assert_eq!(both.unwrap(), names.map(PathBuf::from));
+        }
+    }
 
     #[test]
     fn reads_bounded_unicode_without_touching_the_system_clipboard() {

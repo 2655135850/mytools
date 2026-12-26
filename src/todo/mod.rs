@@ -1,4 +1,5 @@
-//! 本地待办。列表、编辑与存储都归主线程，截图识别、划选读取和 AI 请求在后台进行。
+//! 本地待办。列表、编辑与存储都归主线程，图片解码、划选读取和 AI 请求在后台进行。
+mod chrome;
 mod editor;
 mod intake;
 mod store;
@@ -15,7 +16,10 @@ use std::{
 use store::{Store, Task};
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{KillTimer, MSG, SetTimer, WM_KEYDOWN, WM_SYSKEYDOWN},
+    System::DataExchange::GetClipboardSequenceNumber,
+    UI::WindowsAndMessaging::{
+        GetForegroundWindow, KillTimer, MSG, SetTimer, WM_KEYDOWN, WM_SYSKEYDOWN,
+    },
 };
 
 const REMINDER_TIMER: usize = 9101;
@@ -64,7 +68,7 @@ impl ToolModule for Todo {
             SettingSpec {
                 key: "selection_hotkey",
                 label: "划选建待办",
-                description: "将选中文字或单张图片带入草稿",
+                description: "将选中文字或多张本机图片带入草稿",
                 kind: SettingKind::Hotkey { allow_mouse: true },
                 default: SettingValue::Hotkey(String::new()),
             },
@@ -94,6 +98,8 @@ impl ToolModule for Todo {
 struct Pending {
     receiver: Receiver<Result<Input, String>>,
     started: Instant,
+    origin: HWND,
+    from_list: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,20 +359,41 @@ fn draft(input: Option<Input>) -> Result<(), String> {
 }
 
 pub(crate) fn from_text(text: String) -> Result<(), String> {
-    draft(Some(Input::Text(text)))
+    draft(Some(Input::text(text)))
 }
 
 pub(crate) fn from_image(image: crate::screenshot::recognition::Image) -> Result<(), String> {
-    draft(Some(Input::Image(image)))
+    draft(Some(Input::image(image)))
 }
 
 pub(crate) fn capture_selection() -> Result<(), String> {
-    capture(intake::selection)
+    capture(None)
 }
 
-fn capture(read: fn() -> Result<Input, String>) -> Result<(), String> {
+fn capture_clipboard() -> Result<(), String> {
+    let sequence = unsafe { GetClipboardSequenceNumber() };
     if editor::active() {
-        return Err("请先保存或取消正在编辑的待办".into());
+        editor::resume_and_paste(sequence);
+        return Ok(());
+    }
+    capture(Some(sequence))
+}
+
+fn cancel_clipboard() {
+    STATE.with_borrow_mut(|slot| {
+        if let Some(rt) = slot
+            && rt.pending.as_ref().is_some_and(|p| p.from_list)
+        {
+            rt.pending = None;
+            unsafe { KillTimer(rt.host, INTAKE_TIMER) };
+        }
+    });
+}
+
+fn capture(sequence: Option<u32>) -> Result<(), String> {
+    let origin = unsafe { GetForegroundWindow() } as isize;
+    if origin == 0 {
+        return Err("请先选择要导入的内容".into());
     }
     STATE.with_borrow_mut(|slot| {
         let rt = slot.as_mut().ok_or("待办管理已停用")?;
@@ -377,7 +404,14 @@ fn capture(read: fn() -> Result<Input, String>) -> Result<(), String> {
         std::thread::Builder::new()
             .name("todo-import".into())
             .spawn(move || {
-                let _ = tx.send(read());
+                let input = match sequence {
+                    Some(seq) => intake::clipboard_at(seq),
+                    None if unsafe { GetForegroundWindow() } as isize == origin => {
+                        intake::selection()
+                    }
+                    None => Err("前台窗口已改变，请重新选择".into()),
+                };
+                let _ = tx.send(input);
             })
             .map_err(|_| "无法启动待办导入")?;
         if unsafe { SetTimer(rt.host, INTAKE_TIMER, 60, None) } == 0 {
@@ -386,6 +420,8 @@ fn capture(read: fn() -> Result<Input, String>) -> Result<(), String> {
         rt.pending = Some(Pending {
             receiver,
             started: Instant::now(),
+            origin: origin as HWND,
+            from_list: sequence.is_some(),
         });
         Ok(())
     })
@@ -400,14 +436,24 @@ fn receive_input() {
             Err(TryRecvError::Empty) if pending.started.elapsed().as_secs() < 10 => return None,
             Err(_) => Err("未能读取内容，请稍后重试".into()),
         };
+        let (origin, from_list) = (pending.origin, pending.from_list);
         rt.pending = None;
         unsafe { KillTimer(rt.host, INTAKE_TIMER) };
-        Some(result)
+        Some((result, origin, from_list))
     });
-    if let Some(value) = ready
-        && let Err(err) = value.and_then(|v| draft(Some(v)))
-    {
-        show_info_message(std::ptr::null_mut(), "导入待办", &err);
+    let Some((value, origin, from_list)) = ready else {
+        return;
+    };
+    // 大图解码或读取选区期间切走，不再弹出编辑器抢焦点。
+    if unsafe { GetForegroundWindow() } != origin || from_list && window::hwnd() != origin {
+        return;
+    }
+    if let Err(err) = value.and_then(|v| draft(Some(v))) {
+        if from_list {
+            window::show_error(err);
+        } else {
+            show_info_message(std::ptr::null_mut(), "导入待办", &err);
+        }
     }
 }
 

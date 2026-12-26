@@ -4,6 +4,15 @@ use std::{ffi::c_void, ptr, time::Instant};
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::core::w;
 
+const MAX_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+
+pub(super) fn check_request_size(bytes: usize) -> Result<(), String> {
+    if bytes > MAX_REQUEST_BYTES {
+        return Err("请求超过 24 MiB，请减少图片、缩小尺寸或缩短文字".into());
+    }
+    Ok(())
+}
+
 struct Handle(*mut c_void);
 
 impl Drop for Handle {
@@ -98,9 +107,7 @@ fn request(
     purpose: Purpose,
 ) -> Result<Vec<u8>, String> {
     let listing = matches!(purpose, Purpose::Models);
-    if body.len() > 24 * 1024 * 1024 {
-        return Err("图片过大，请缩小选区".into());
-    }
+    check_request_size(body.len())?;
     let size = body.len() as u32;
     unsafe {
         let session = handle(WinHttpOpen(

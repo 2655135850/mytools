@@ -14,7 +14,8 @@ use super::module_handle;
 #[derive(Clone, Copy, Default)]
 struct Windows {
     front: HWND,
-    // 统一配置窗可以单独打开，也可以覆盖在主设置窗上。
+    dismiss: u32,
+    // 配置窗和待办编辑窗可以单独打开，也可以覆盖在各自的主窗上。
     main: HWND,
 }
 
@@ -35,10 +36,19 @@ pub fn watch_pending(hwnd: HWND) {
 }
 
 pub(super) fn watch_with_main(hwnd: HWND, main: HWND) {
-    let previous = WINDOWS.replace(Windows { front: hwnd, main });
+    watch_with_dismiss(hwnd, main, WM_CLOSE);
+}
+
+/// 编辑器可在外部点击时收起草稿，显式关闭按钮仍走 WM_CLOSE。
+pub(crate) fn watch_with_dismiss(hwnd: HWND, main: HWND, dismiss: u32) {
+    let previous = WINDOWS.replace(Windows {
+        front: hwnd,
+        main,
+        dismiss,
+    });
     for old in [previous.front, previous.main] {
         if !old.is_null() && old != hwnd && old != main {
-            request_close(old);
+            previous.request_close(old);
         }
     }
     if HOOK.get().is_null() {
@@ -50,6 +60,7 @@ pub fn unwatch(hwnd: HWND) {
     let mut windows = WINDOWS.get();
     if windows.front == hwnd {
         windows.front = std::mem::take(&mut windows.main);
+        windows.dismiss = WM_CLOSE;
     } else if windows.main == hwnd {
         windows.main = ptr::null_mut();
     } else {
@@ -62,11 +73,6 @@ pub fn unwatch(hwnd: HWND) {
             unsafe { UnhookWindowsHookEx(hook) };
         }
     }
-}
-
-fn request_close(hwnd: HWND) {
-    // 避免在鼠标钩子、激活切换或原生控件回调中同步销毁窗口。
-    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
 fn belongs_to(hwnd: HWND, target: HWND) -> bool {
@@ -92,6 +98,16 @@ fn belongs_to(hwnd: HWND, target: HWND) -> bool {
 }
 
 impl Windows {
+    fn request_close(self, hwnd: HWND) {
+        // 避免在鼠标钩子、激活切换或原生控件回调中同步销毁窗口。
+        let msg = if self.front == hwnd {
+            self.dismiss
+        } else {
+            WM_CLOSE
+        };
+        unsafe { PostMessageW(hwnd, msg, 0, 0) };
+    }
+
     fn dismiss_outside(self, target: HWND) {
         if self.front.is_null()
             || unsafe { IsWindowEnabled(self.front) == 0 }
@@ -99,9 +115,9 @@ impl Windows {
         {
             return;
         }
-        request_close(self.front);
+        self.request_close(self.front);
         if !self.main.is_null() && !belongs_to(self.main, target) {
-            request_close(self.main);
+            self.request_close(self.main);
         }
     }
 }
@@ -179,7 +195,11 @@ mod tests {
         info.cbSize = size_of::<COMBOBOXINFO>() as u32;
         assert_ne!(unsafe { GetComboBoxInfo(combo, &mut info) }, 0);
         assert!(!info.hwndList.is_null());
-        let windows = Windows { front, main };
+        let windows = Windows {
+            front,
+            main,
+            dismiss: WM_CLOSE,
+        };
         WINDOWS.set(windows);
         watch_pending(dialog);
         assert_eq!(WINDOWS.get().front, front);
@@ -192,8 +212,22 @@ mod tests {
         assert!(close_requested(front) && !close_requested(main));
         deactivated(front, 0);
         assert!(close_requested(front) && close_requested(main));
+        let hide = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+        WINDOWS.set(Windows {
+            dismiss: hide,
+            ..windows
+        });
+        deactivated(front, 0);
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            unsafe { PeekMessageW(&mut msg, front, hide, hide, PM_REMOVE) },
+            0
+        );
+        assert!(!close_requested(front) && close_requested(main));
         unwatch(front);
         assert_eq!(WINDOWS.get().front, main);
+        deactivated(main, 0);
+        assert!(close_requested(main));
         unwatch(main);
         assert!(WINDOWS.get().front.is_null());
         unsafe {

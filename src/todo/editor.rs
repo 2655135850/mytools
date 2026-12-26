@@ -1,16 +1,25 @@
-//! 编辑器独立于列表。失去焦点不清空草稿，也不启动识别或保存。
+//! 外部点击收起未保存的草稿。图片只留在本次编辑中，主动选择 AI 整理才发送。
 use super::{
-    intake::{self, Input, LocalText},
+    chrome,
+    intake::{self, Input},
     store::{self, Repeat, Status, Task},
+    window,
 };
 use crate::app::{clipboard, module::SelectOption, theme::*, ui::*};
-use std::{cell::RefCell, mem, ptr, sync::mpsc, thread, time::Instant};
+use crate::screenshot::recognition::Image;
+use std::{
+    cell::RefCell,
+    mem, ptr,
+    sync::{Arc, mpsc},
+    thread,
+    time::Instant,
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
+    System::DataExchange::GetClipboardSequenceNumber,
     UI::{
         Controls::{EM_LIMITTEXT, EM_SETSEL, WM_MOUSELEAVE},
-        HiDpi::AdjustWindowRectExForDpi,
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -18,6 +27,9 @@ use windows_sys::Win32::{
 use windows_sys::core::w;
 
 const TIMER: usize = 1;
+const DISMISS: u32 = WM_APP + 47;
+const WIDTH: i32 = 524;
+const HEIGHT: i32 = chrome::HEIGHT + 466;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const STATES: [Status; 3] = [Status::Open, Status::Waiting, Status::Done];
 const REPEATS: [Repeat; 4] = [Repeat::None, Repeat::Daily, Repeat::Weekly, Repeat::Monthly];
@@ -59,6 +71,7 @@ enum Button {
     Status,
     Repeat,
     Paste,
+    Remove(usize),
     Ai,
     Cancel,
     Save,
@@ -66,7 +79,6 @@ enum Button {
 
 enum Reply {
     Import(Input),
-    Ocr(LocalText),
     Draft(Task),
 }
 
@@ -81,8 +93,10 @@ struct Editor {
     edits: [HWND; 4],
     dpi: u32,
     fonts: FontSet,
+    caption: chrome::Caption,
+    original: Task,
     task: Task,
-    image: Option<Input>,
+    images: Vec<Arc<Image>>,
     pending: Option<Pending>,
     notice: Option<(String, bool)>,
     hover: Option<Button>,
@@ -117,9 +131,9 @@ impl Editor {
         let s = |v| scale(v, self.dpi);
         RECT {
             left: s(l),
-            top: s(t),
+            top: s(t + chrome::HEIGHT),
             right: s(r),
-            bottom: s(b),
+            bottom: s(b + chrome::HEIGHT),
         }
     }
 
@@ -128,7 +142,7 @@ impl Editor {
             self.rect(18, 35, 506, 73),
             self.rect(18, 104, 254, 140),
             self.rect(270, 104, 506, 140),
-            self.rect(18, 230, 506, 336),
+            self.rect(18, if self.images.is_empty() { 230 } else { 282 }, 506, 364),
         ]
     }
 
@@ -139,20 +153,29 @@ impl Editor {
             (Repeat, self.rect(318, 154, 506, 186)),
             (Paste, self.rect(320, 195, 390, 224)),
             (Ai, self.rect(396, 195, 506, 224)),
-            (Cancel, self.rect(316, 389, 396, 425)),
-            (Save, self.rect(406, 389, 506, 425)),
+            (Cancel, self.rect(316, 417, 396, 453)),
+            (Save, self.rect(406, 417, 506, 453)),
         ]
     }
 
     fn enabled(&self, b: Button) -> bool {
-        self.pending.is_none() || !matches!(b, Button::Ai | Button::Paste)
+        self.pending.is_none() || !matches!(b, Button::Ai | Button::Paste | Button::Remove(_))
+    }
+
+    fn thumbnail(&self, i: usize) -> (RECT, RECT) {
+        let left = 18 + 82 * i as i32;
+        (
+            self.rect(left, 230, left + 76, 275),
+            self.rect(left + 53, 230, left + 76, 275),
+        )
     }
 
     fn hit(&self, lp: LPARAM) -> Option<Button> {
-        self.buttons().into_iter().find_map(|(b, r)| {
-            (self.enabled(b) && pt_in_rect(r, lp as i16 as i32, (lp >> 16) as i16 as i32))
-                .then_some(b)
-        })
+        let inside = |r| pt_in_rect(r, lp as i16 as i32, (lp >> 16) as i16 as i32);
+        self.buttons()
+            .into_iter()
+            .chain((0..self.images.len()).map(|i| (Button::Remove(i), self.thumbnail(i).1)))
+            .find_map(|(b, r)| (self.enabled(b) && inside(r)).then_some(b))
     }
 
     fn changed(&mut self) {
@@ -195,7 +218,7 @@ impl Editor {
 
     fn paint(&self, target: HDC) {
         let rc = |l, t, r, b| self.rect(l, t, r, b);
-        let area = rc(0, 0, 524, 438);
+        let area = rc(0, -chrome::HEIGHT, WIDTH, HEIGHT - chrome::HEIGHT);
         let Some(buf) = DoubleBuffer::new(target, area.right, area.bottom) else {
             return;
         };
@@ -212,14 +235,28 @@ impl Editor {
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align,
             );
         };
-        fill_rect(dc, area, BG_WINDOW);
+        fill_rect(dc, area, BG_SURFACE);
+        let title = if self.task.id == 0 {
+            "新建待办"
+        } else {
+            "编辑待办"
+        };
+        self.caption.draw(dc, area.right, f, title, None);
+        draw_line(
+            dc,
+            0,
+            s(chrome::HEIGHT),
+            area.right,
+            s(chrome::HEIGHT),
+            BORDER_LIGHT,
+        );
         for (label, r) in [
             ("标题", rc(18, 5, 200, 35)),
             ("来源 / 交办人", rc(18, 75, 254, 103)),
             ("到期提醒", rc(270, 75, 506, 103)),
             ("状态", rc(18, 154, 65, 186)),
             ("重复", rc(270, 154, 317, 186)),
-            ("备注与原文", rc(18, 195, 113, 224)),
+            ("备注与原文", rc(18, 195, 98, 224)),
         ] {
             text(label, r, f.body_bold, TEXT_PRIMARY, DT_LEFT);
         }
@@ -239,20 +276,42 @@ impl Editor {
             };
             fill_round_rect(dc, r, s(7), BG_SURFACE, Some(edge));
         }
-        let scope = if self.image.is_some() {
-            "点 AI 整理时发送原图"
+        let scope = if self.images.is_empty() {
+            "整理时发送备注，留空发标题".to_owned()
         } else {
-            "点 AI 整理时发送备注，留空发标题"
+            format!("已附 {} 张图 · 随备注或标题发送", self.images.len())
         };
         text(
-            scope,
-            rc(110, 195, 317, 224),
+            &scope,
+            rc(110, 195, 316, 224),
             f.caption,
             TEXT_SECONDARY,
             DT_LEFT,
         );
-        fill_rect(dc, rc(0, 376, 524, 438), BG_SURFACE);
-        draw_line(dc, 0, s(376), area.right, s(376), BORDER_LIGHT);
+        for (i, image) in self.images.iter().enumerate() {
+            let (r, remove) = self.thumbnail(i);
+            let hot = self.hover == Some(Button::Remove(i));
+            let (bg, ink) = if hot {
+                (BG_DANGER, TEXT_DANGER)
+            } else {
+                (BG_WINDOW, TEXT_SECONDARY)
+            };
+            fill_round_rect(dc, r, s(6), bg, Some(BORDER_LIGHT));
+            let ratio = (s(48) as f64 / image.width as f64).min(s(37) as f64 / image.height as f64);
+            let w = ((image.width as f64 * ratio).round() as i32).max(1);
+            let h = ((image.height as f64 * ratio).round() as i32).max(1);
+            image.paint(
+                dc,
+                r.left + (remove.left - r.left - w) / 2,
+                r.top + (r.bottom - r.top - h) / 2,
+                w,
+                h,
+            );
+            text("×", remove, f.body, ink, DT_CENTER);
+        }
+        let footer = rc(0, 404, WIDTH, 466);
+        fill_rect(dc, footer, BG_WINDOW);
+        draw_line(dc, 0, footer.top, area.right, footer.top, BORDER_LIGHT);
         for (b, r) in self.buttons() {
             let hovered = self.hover == Some(b);
             let label = match b {
@@ -262,7 +321,8 @@ impl Editor {
                     continue;
                 }
                 Button::Paste => "粘贴",
-                Button::Ai if self.image.is_some() => "AI 整理原图",
+                Button::Remove(_) => unreachable!(),
+                Button::Ai if !self.images.is_empty() => "AI 整理图文",
                 Button::Ai => "AI 整理",
                 Button::Save => "保存",
                 Button::Cancel => "取消",
@@ -272,12 +332,26 @@ impl Editor {
                 (if hovered { ACCENT_HOVER } else { ACCENT }, ACCENT_TEXT)
             } else if !self.enabled(b) {
                 (BG_WINDOW, TEXT_MUTED)
+            } else if b == Button::Ai {
+                (
+                    if hovered {
+                        rgb(214, 245, 233)
+                    } else {
+                        rgb(237, 250, 245)
+                    },
+                    chrome::GREEN,
+                )
             } else if hovered {
                 (BG_SELECTED, TEXT_PRIMARY)
             } else {
                 (BG_SURFACE, TEXT_PRIMARY)
             };
-            fill_round_rect(dc, r, s(7), bg, (!primary).then_some(BORDER_STRONG));
+            let edge = if b == Button::Ai && self.enabled(b) {
+                rgb(167, 224, 202)
+            } else {
+                BORDER_STRONG
+            };
+            fill_round_rect(dc, r, s(7), bg, (!primary).then_some(edge));
             text(
                 label,
                 r,
@@ -293,16 +367,21 @@ impl Editor {
             )
         } else if let Some(job) = &self.pending {
             (job.message, TEXT_SECONDARY)
+        } else if !self.images.is_empty() {
+            (
+                "整理前请核对图片中的敏感信息。点 × 可移除，原图不随待办保存。",
+                TEXT_SECONDARY,
+            )
         } else {
             (
-                "支持粘贴文字或截图。截图先在本机识别，原图不保存。",
+                "Ctrl+V 粘贴文字、截图或多张图片，最多 6 张。图片不随待办保存。",
                 TEXT_SECONDARY,
             )
         };
-        text(msg, rc(18, 338, 506, 374), f.caption, color, DT_LEFT);
+        text(msg, rc(18, 366, 506, 402), f.caption, color, DT_LEFT);
         text(
             "Ctrl+Enter 保存    Esc 取消",
-            rc(18, 389, 300, 425),
+            rc(18, 417, 300, 453),
             f.caption,
             TEXT_SECONDARY,
             DT_LEFT,
@@ -354,10 +433,7 @@ fn fill(task: Task) {
             set_window_text(edit, value);
         }
     }
-    update(|p| {
-        p.task = task;
-        p.image = None;
-    });
+    update(|p| p.task = task);
 }
 
 fn save() -> Result<(), String> {
@@ -405,38 +481,64 @@ fn wait_for<T: 'static>(
     Ok(())
 }
 
-fn import(input: Input) -> Result<(), String> {
-    match input {
-        Input::Text(text) => {
-            let Some(mut task) = panel(Editor::read) else {
-                return Ok(());
-            };
-            import_text(&mut task, &text)?;
-            fill(task);
+fn import(mut input: Input) -> Result<(), String> {
+    intake::validate(&input)?;
+    let Some((mut task, mut images, notes)) = panel(|p| (p.read(), p.images.clone(), p.edits[3]))
+    else {
+        return Ok(());
+    };
+    let added = !input.images.is_empty();
+    if added {
+        // 先校验整批，任何一张超限都不改变之前已确认的图片和原文。
+        images.append(&mut input.images);
+        input.images = images;
+        input.validate_images()?;
+    }
+    if !input.text.is_empty() {
+        import_text(&mut task, &input.text)?;
+        fill(task);
+    }
+    update(|p| {
+        p.notice = None;
+        if added {
+            p.images = input.images;
         }
-        image @ Input::Image(_) => {
-            // 原图交给识别线程，敏感、过期或被取消的结果不会留在 AI 按钮上。
-            update(|p| p.image = None);
-            wait_for(intake::local_text(image)?, Reply::Ocr, "正在本机识别截图…")?;
+    });
+    if added {
+        arrange();
+        if panel(|p| unsafe { GetForegroundWindow() == p.hwnd }) == Some(true) {
+            unsafe {
+                SetFocus(notes);
+                SendMessageW(
+                    notes,
+                    EM_SETSEL,
+                    get_window_text(notes).encode_utf16().count(),
+                    -1,
+                );
+            }
         }
     }
     Ok(())
 }
 
+fn request_input(p: &Editor) -> Input {
+    let notes = get_window_text(p.edits[3]).replace("\r\n", "\n");
+    let text = if notes.trim().is_empty() {
+        get_window_text(p.edits[0])
+    } else {
+        notes
+    };
+    Input {
+        text,
+        images: p.images.clone(),
+    }
+}
+
 fn organize() -> Result<(), String> {
-    let Some(input) = panel(|p| {
-        p.image.clone().unwrap_or_else(|| {
-            let notes = get_window_text(p.edits[3]).replace("\r\n", "\n");
-            Input::Text(if notes.trim().is_empty() {
-                get_window_text(p.edits[0])
-            } else {
-                notes
-            })
-        })
-    }) else {
+    let Some(input) = panel(request_input) else {
         return Ok(());
     };
-    if matches!(&input, Input::Text(text) if text.trim().is_empty()) {
+    if input.images.is_empty() && input.text.trim().is_empty() {
         return Err("请先填写标题、备注或粘贴截图".into());
     }
     wait_for(
@@ -464,13 +566,8 @@ fn poll(hwnd: HWND) -> Result<(), String> {
     }
     match result? {
         Reply::Import(input) => import(input),
-        Reply::Ocr(LocalText::Text(text)) => import(Input::Text(text)),
-        Reply::Ocr(LocalText::Unrecognized(image, reason)) => {
-            update(|p| p.image = Some(Input::Image(image)));
-            Err(reason)
-        }
         Reply::Draft(mut draft) => {
-            let Some((old, from_image)) = panel(|p| (p.read(), p.image.is_some())) else {
+            let Some(old) = panel(Editor::read) else {
                 return Ok(());
             };
             draft.id = old.id;
@@ -483,13 +580,10 @@ fn poll(hwnd: HWND) -> Result<(), String> {
             if draft.due.is_empty() {
                 draft.due = old.due;
             }
-            if from_image && !old.notes.is_empty() {
-                draft.notes = format!("{}\n\n{}", old.notes, draft.notes);
-                if draft.notes.encode_utf16().count() > store::NOTES_LIMIT {
-                    return Err("合并原文后备注过长，已保留当前草稿。".into());
-                }
-            }
             fill(draft);
+            // 成功后释放像素，避免下一次纯文字整理又发送旧截图。
+            update(|p| p.images.clear());
+            arrange();
             notify("AI 草稿已生成，请核对标题和提醒时间后保存。", false);
             Ok(())
         }
@@ -527,16 +621,17 @@ fn choose(button: Button) {
     });
 }
 
-fn paste() -> Result<(), String> {
+fn paste(sequence: u32) -> Result<(), String> {
+    if panel(|p| p.pending.is_some()) == Some(true) {
+        return Err("正在处理上一条内容，请稍后再粘贴。".into());
+    }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("todo-paste".into())
         .spawn(move || {
-            let _ = tx.send(intake::clipboard());
+            let _ = tx.send(intake::clipboard_at(sequence));
         })
         .map_err(|_| "无法读取剪贴板")?;
-    // 新一次读取失败时，不能让 AI 按钮继续指向上一张未识别的截图。
-    update(|p| p.image = None);
     wait_for(rx, Reply::Import, "正在读取剪贴板…")
 }
 
@@ -548,7 +643,18 @@ fn invoke(button: Button) {
         Button::Cancel => return close(),
         Button::Save => save(),
         Button::Status | Button::Repeat => return choose(button),
-        Button::Paste => paste(),
+        Button::Paste => paste(unsafe { GetClipboardSequenceNumber() }),
+        Button::Remove(i) => {
+            update(|p| {
+                if i < p.images.len() {
+                    p.images.remove(i);
+                    p.hover = None;
+                    p.changed();
+                }
+            });
+            arrange();
+            Ok(())
+        }
         Button::Ai => organize(),
     };
     if let Err(err) = result {
@@ -584,8 +690,9 @@ pub(super) fn handle_key(msg: &MSG) -> bool {
             SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
         },
         VK_V if ctrl => {
-            // 空白待办可直接粘贴原文。已在编辑时保留文本框原生插入、替换和撤销行为。
-            if clipboard::has_text()
+            // 截图常同时带有来源文字。只导入图像，纯文本编辑保留系统的插入和撤销。
+            if !clipboard::may_have_image()
+                && clipboard::has_text()
                 && (matches!(field, Some(1 | 2))
                     || !get_window_text(edits[0]).is_empty()
                     || !get_window_text(edits[3]).is_empty())
@@ -606,12 +713,65 @@ pub(super) fn active() -> bool {
     EDITOR.with(|slot| slot.try_borrow().map_or(true, |editor| editor.is_some()))
 }
 
+pub(super) fn suspended() -> bool {
+    panel(|p| unsafe { IsWindowVisible(p.hwnd) == 0 }).unwrap_or(false)
+}
+
+pub(super) fn editing(id: u64) -> bool {
+    panel(|p| p.task.id == id).unwrap_or(false)
+}
+
+fn watch(hwnd: HWND) {
+    popup::watch_with_dismiss(hwnd, window::hwnd(), DISMISS);
+}
+
+fn resume(hwnd: HWND) {
+    super::cancel_clipboard();
+    watch(hwnd);
+    super::activate(hwnd);
+    window::draft_changed();
+}
+
+pub(super) fn resume_and_paste(sequence: u32) {
+    if let Some(hwnd) = panel(|p| p.hwnd) {
+        resume(hwnd);
+        if let Err(err) = paste(sequence) {
+            notify(err, true);
+        }
+    }
+}
+
+fn dismiss(hwnd: HWND) {
+    if unsafe { IsIconic(hwnd) != 0 || IsWindowEnabled(hwnd) == 0 } {
+        return;
+    }
+    let Some((current, keep)) = panel(|p| {
+        let keep = p.pending.is_some() || !p.images.is_empty() || p.read() != p.original;
+        (p.hwnd, keep)
+    }) else {
+        return;
+    };
+    if current != hwnd {
+        return;
+    }
+    if keep {
+        popup::unwatch(hwnd);
+        select::dismiss_for(hwnd);
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        window::draft_changed();
+    } else {
+        close();
+    }
+}
+
 pub(super) fn close() {
     if let Some(p) = EDITOR.take() {
+        popup::unwatch(p.hwnd);
         unsafe {
             KillTimer(p.hwnd, TIMER);
             DestroyWindow(p.hwnd);
         }
+        window::draft_changed();
         super::release_idle_store();
     }
 }
@@ -648,27 +808,25 @@ fn arrange() {
 }
 
 fn size(dpi: u32) -> (i32, i32) {
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: scale(524, dpi),
-        bottom: scale(438, dpi),
-    };
-    unsafe { AdjustWindowRectExForDpi(&mut rc, STYLE, 0, 0, dpi) };
-    (rc.right - rc.left, rc.bottom - rc.top)
+    (scale(WIDTH, dpi), scale(HEIGHT, dpi))
 }
 
 pub(super) fn show(task: Task, input: Option<Input>) -> Result<(), String> {
-    if let Some((hwnd, id)) = panel(|p| (p.hwnd, p.task.id)) {
-        if input.is_some() || task.id != id {
-            notify("已有待办正在编辑，请先保存或取消当前草稿。", true);
-        }
-        super::activate(hwnd);
-        return Ok(());
+    let (hwnd, title) =
+        if let Some((hwnd, id, busy)) = panel(|p| (p.hwnd, p.task.id, p.pending.is_some())) {
+            if (task.id != 0 && task.id != id) || (input.is_some() && busy) {
+                resume(hwnd);
+                notify("已有待办正在编辑，请先完成当前草稿。", true);
+                return Ok(());
+            }
+            (hwnd, ptr::null_mut())
+        } else {
+            create(task)?
+        };
+    resume(hwnd);
+    if !title.is_null() {
+        unsafe { SetFocus(title) };
     }
-    let (hwnd, title) = create(task)?;
-    super::activate(hwnd);
-    unsafe { SetFocus(title) };
     if let Some(input) = input
         && let Err(err) = import(input)
     {
@@ -721,12 +879,17 @@ fn create(task: Task) -> Result<(HWND, HWND), String> {
             0,
             w,
             h,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         position_on_cursor_monitor(hwnd, w, h, 0.2);
         apply_dwm_rounded_corners(hwnd);
         let mut edits = [ptr::null_mut(); 4];
-        let placeholders = ["要做什么？", "姓名、团队或消息来源", "例如 明天 15:00", ""];
+        let placeholders = [
+            "要做什么？",
+            "姓名、团队或消息来源",
+            "例如 明天 15:00",
+            "粘贴原文，或为截图补充说明",
+        ];
         for (i, edit) in edits.iter_mut().enumerate() {
             let style = if i == 3 {
                 WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
@@ -760,8 +923,14 @@ fn create(task: Task) -> Result<(HWND, HWND), String> {
             edits,
             dpi,
             fonts: FontSet::new(dpi),
+            caption: chrome::Caption::attach(hwnd, dpi),
+            original: if task.id == 0 {
+                Task::default()
+            } else {
+                task.clone()
+            },
             task: Task::default(),
-            image: None,
+            images: Vec::new(),
             pending: None,
             notice: None,
             hover: None,
@@ -826,9 +995,27 @@ fn pointer(hwnd: HWND, msg: u32, lp: LPARAM) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = chrome::message(hwnd, msg, wp, lp) {
+        return result;
+    }
     unsafe {
         match msg {
             WM_CLOSE => close(),
+            DISMISS => dismiss(hwnd),
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => popup::unwatch(hwnd),
+            WM_SIZE if wp == SIZE_RESTORED as usize && GetForegroundWindow() == hwnd => watch(hwnd),
+            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => {
+                popup::unwatch(hwnd);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_ACTIVATE => {
+                if wp as u16 as u32 == WA_INACTIVE {
+                    popup::deactivated(hwnd, lp);
+                } else if IsIconic(hwnd) == 0 {
+                    watch(hwnd);
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_ERASEBKGND => return 1,
             WM_CTLCOLOREDIT => {
                 SetTextColor(wp as HDC, TEXT_PRIMARY);
@@ -836,12 +1023,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return GetStockObject(WHITE_BRUSH) as isize;
             }
             WM_COMMAND => match (wp >> 16) as u32 {
-                EN_CHANGE => update(|p| {
-                    p.changed();
-                    if lp as HWND == p.edits[3] {
-                        p.image = None;
-                    }
-                }),
+                EN_CHANGE => update(Editor::changed),
                 EN_SETFOCUS | EN_KILLFOCUS => {
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
@@ -855,9 +1037,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DPICHANGED => {
                 let dpi = wp as u16 as u32;
+                let caption = chrome::Caption::attach(hwnd, dpi);
                 let old = EDITOR.with_borrow_mut(|slot| {
                     let p = slot.as_mut()?;
                     p.dpi = dpi;
+                    p.caption = caption;
                     Some(mem::replace(&mut p.fonts, FontSet::new(dpi)))
                 });
                 if let Some(_old) = old {
@@ -907,6 +1091,82 @@ mod tests {
         let old = task.clone();
         assert!(import_text(&mut task, &"A".repeat(store::NOTES_LIMIT)).is_err());
         assert_eq!(task, old);
+    }
+
+    #[test]
+    fn editor_keeps_images_with_text_and_only_removes_the_clicked_one() {
+        let (hwnd, _) = create(Task::default()).unwrap();
+        let image = |n| {
+            Input::image(Image {
+                width: 1,
+                height: 1,
+                pixels: vec![n, 0, 0, 255],
+            })
+        };
+        import(image(1)).unwrap();
+        import(Input::text("周五前确认".into())).unwrap();
+        import(image(2)).unwrap();
+        let notes = panel(|p| p.edits[3]).unwrap();
+        set_window_text(notes, "只核对这次交期");
+        let request = panel(request_input).unwrap();
+        assert_eq!(request.text, "只核对这次交期");
+        assert_eq!(request.images.len(), 2);
+        assert_eq!(request.images[0].pixels[0], 1);
+        let remove = panel(|p| {
+            let (thumb, remove) = p.thumbnail(0);
+            let point = |x: i32| ((thumb.top + 8) << 16 | x) as LPARAM;
+            assert!(p.hit(point(thumb.left + 5)).is_none());
+            p.hit(point(remove.left + 3)).unwrap()
+        })
+        .unwrap();
+        assert!(matches!(remove, Button::Remove(0)));
+        invoke(remove);
+        let pending = panel(request_input).unwrap();
+        assert_eq!(pending.images.len(), 1);
+        assert!(Arc::ptr_eq(&pending.images[0], &request.images[1]));
+        let batch = Input {
+            images: vec![request.images[0].clone(); Input::MAX_IMAGES],
+            ..Default::default()
+        };
+        assert!(import(batch).is_err());
+        assert_eq!(panel(request_input).unwrap().images.len(), 1);
+        unsafe { SendMessageW(hwnd, DISMISS, 0, 0) };
+        assert!(suspended());
+        assert_eq!(panel(request_input).unwrap().text, pending.text);
+        assert_eq!(panel(request_input).unwrap().images[0].pixels[0], 2);
+        unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
+        assert!(!active());
+    }
+
+    #[test]
+    fn outside_click_closes_clean_editor_and_failed_analysis_keeps_attachments() {
+        let (hwnd, _) = create(Task::default()).unwrap();
+        dismiss(hwnd);
+        assert!(!active());
+        let (hwnd, _) = create(Task::default()).unwrap();
+        let input = Input::image(Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        });
+        let image = Arc::downgrade(&input.images[0]);
+        import(input).unwrap();
+        let reply = |result| {
+            let (tx, rx) = mpsc::channel();
+            wait_for(rx, Reply::Draft, "测试").unwrap();
+            tx.send(result).unwrap();
+            poll(hwnd)
+        };
+        assert!(reply(Err("图片模型不可用".to_owned())).is_err());
+        assert!(image.upgrade().is_some());
+        reply(Ok(Task {
+            title: "核对截图".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(image.upgrade().is_none());
+        assert_eq!(panel(request_input).unwrap().text, "核对截图");
+        close();
     }
 
     #[test]
