@@ -60,6 +60,7 @@
 | `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
 | `src/mouse_actions/` | 鼠标快捷操作（读取 Shell 选择与复制的地址、注册操作与独立菜单窗口） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
+| `target/` | 本机唯一启动入口，仅保留 `mytools.lnk` | Git 忽略，构建与打包规则见下文 |
 
 两个工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和 `close_if_active` 调用。
 
@@ -75,13 +76,18 @@
 
 所有命令均在项目根目录（`c:\Users\SGKJ\Desktop\Pan_Work\Temp\mytools`）执行；`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
 
-本机在当前 PowerShell 会话先设置 `$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'`，再按顺序验证。
+本机每个 PowerShell 会话执行 Cargo 命令前，先设置 `$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'`。检查、测试、调试、发布和清理均使用这个独立构建目录。项目所在的 `Temp` 目录带低完整性标签，直接在项目内构建和运行可能导致配置写入失败。
 
 1. 运行 `cargo check` 检查类型。
 2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
 3. 运行 `cargo build` 构建调试版，产物为构建目录内的 `debug\mytools.exe`。重新链接正在运行的版本前从托盘退出。
 
-默认不打包。只有用户明确要求发布构建时才执行 `cargo build --release`。
+### 单版本目录与打包规范
+
+1. **项目启动入口**固定为 `target\mytools.lnk`，指向当前使用的可执行文件。项目 `target\` 中不放 Cargo 缓存、调试与发布副本、版本号目录、压缩包或备份。禁止将该目录用作 `cargo clean` 的目标。
+2. **日常开发默认不打包**。调试入口指向独立构建目录的 `debug\mytools.exe`。临时验证目录只用于验证，不作为启动入口。不要从 `build\...\out\` 等中间目录启动或交付。
+3. **仅用户明确要求打包时**运行 `cargo build --release`。唯一发布文件为 `%USERPROFILE%\source\mytools-build\release\mytools.exe`，更新时沿用同名路径。交付实际的 `mytools.exe`，不得把快捷方式、用户配置、凭据或构建缓存一同分发。
+4. **更新与清理**。替换前核实托盘实例路径并正常退出被占用的版本。构建成功后核对文件和启动情况，再将同一个快捷方式指向选定版本。失败时保留可用入口。清理仅限已核实的本项目旧构建产物，保留用户文件和配置。完成后核对 `target\` 内容、快捷方式目标及实际可执行文件路径。
 
 ## 技能索引
 

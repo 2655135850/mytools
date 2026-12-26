@@ -13,6 +13,7 @@
 | `src/app/` | 主体程序模块（单实例、后台托盘、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | 已实现 |
 | `src/screenshot/` | 自动识框、可编辑矩形和涂鸦、PNG 保存、贴图、复制、离线文字识别和可调速长截图 | 已实现 |
 | `src/mouse_actions/` | 文件选择、路径复制和剪贴板地址导航菜单 | 已实现 |
+| `target/` | 本机启动目录，只保留 `mytools.lnk` 一个入口 | 本地生成，Git 忽略 |
 | `docs/` | 项目文档目录（PanKit 两级索引） | 已维护 |
 | `AGENTS.md` | PanKit 开发规范与项目硬性约束 | 已维护 |
 
@@ -24,9 +25,20 @@
 - **界面**：Win32 双缓冲自绘与 ClearType 原生中文渲染
 - **配置目录**：用户区唯一规范配置文件 `%APPDATA%\mytools\config.json`
 
+## 启动与打包位置
+
+本机双击项目内的 **`target\mytools.lnk`** 启动当前版本。右键快捷方式选择「打开文件所在的位置」可找到实际程序。
+
+| 用途 | 实际文件 |
+| --- | --- |
+| 日常调试 | `%USERPROFILE%\source\mytools-build\debug\mytools.exe` |
+| 正式打包，仅在明确要求后生成 | `%USERPROFILE%\source\mytools-build\release\mytools.exe` |
+
+发布时只交付一个 `mytools.exe`，新版本沿用同一路径。项目内的快捷方式只用于本机启动。目录管理与更新步骤见 [AGENTS.md](AGENTS.md) 的「单版本目录与打包规范」。
+
 ## 编译与运行
 
-在项目根目录的 PowerShell 中执行。本机使用独立调试目录，以便托盘程序能够写入当前用户的配置文件。详见[构建与验证](docs/01-development/01-build.md)。
+在项目根目录的 PowerShell 中执行。新开终端时先设置下方的构建目录，避免 Cargo 在项目 `target\` 内生成多套产物，也避免从低完整性目录运行导致配置无法保存。详见[构建与验证](docs/01-development/01-build.md)。
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'
@@ -37,7 +49,7 @@ cargo build
 
 如果调试版正在托盘运行，重新构建前先在托盘菜单选择「退出 mytools」，以便 Cargo 覆盖可执行文件。
 
-运行调试版程序：
+首次检出项目或没有快捷方式时，可直接运行调试版。
 
 ```powershell
 & (Join-Path $env:USERPROFILE 'source\mytools-build\debug\mytools.exe')

@@ -10,7 +10,7 @@
 
 ## 2. 常用命令
 
-本机先按下节设置调试构建目录，再从项目根目录执行：
+本机先按下节设置独立构建目录，再从项目根目录执行以下命令。
 
 ```powershell
 # 静态类型检查
@@ -26,15 +26,15 @@ cargo test -- --include-ignored
 cargo build
 ```
 
-如需构建精简单文件发布版（按规范仅在明确需要发布时执行）：
+仅在用户明确要求打包时执行下方命令。发布文件位置和单版本管理规则见[启动与打包位置](../../README.md#启动与打包位置)。
 
 ```powershell
 cargo build --release
 ```
 
-## 3. 本机调试构建目录
+## 3. 本机独立构建目录
 
-本机的 `Desktop\Pan_Work\Temp` 工程目录带低完整性标签。从它的 `target` 启动的程序实测会收到 `os error 5`，无法写入当前用户正常的漫游配置目录。这个工程使用当前用户的普通调试构建目录。首次打开开发 PowerShell 时执行：
+本机的 `Desktop\Pan_Work\Temp` 目录带低完整性标签。直接在该目录生成并运行的可执行文件曾因 `os error 5` 无法写入用户配置。项目内的 `target\mytools.lnk` 只用于启动独立构建目录中的程序。每次新开 PowerShell 时，先执行下方第一行设置构建目录，再按需构建或运行。
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'
