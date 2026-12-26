@@ -3,6 +3,7 @@
 mod ai;
 mod app;
 mod clipboard_history;
+mod file_search;
 mod mouse_actions;
 mod screenshot;
 

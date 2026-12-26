@@ -13,3 +13,4 @@
 | `04` | [04-mouse-actions](04-mouse-actions/00-README.md) | 剪贴板图片、选词翻译、文件选择与地址导航 |
 | `05` | [05-ai](05-ai/00-README.md) | AI 服务商、密钥、文字识别、多语言翻译与原文对照 |
 | `06` | [06-clipboard-history](06-clipboard-history/00-README.md) | 剪贴板历史、容量控制和重新复制 |
+| `07` | [07-file-search](07-file-search/00-README.md) | 文件搜索、索引目录、筛选语法与结果操作 |

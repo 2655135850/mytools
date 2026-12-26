@@ -63,6 +63,12 @@
       "hotkey": "",
       "settings": { "limit": "20" }
     },
+    "file_search": {
+      "enabled": true,
+      "quick_launch": true,
+      "hotkey": "",
+      "settings": { "roots": "" }
+    },
     "mouse_actions": {
       "enabled": true,
       "quick_launch": false,
@@ -99,7 +105,7 @@
 
 鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。文件菜单开关见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
 
-出现写入错误时，设置窗会显示失败路径。[AI 助手](../05-ai/01-assistant.md)使用 Windows 当前用户 DPAPI 保护密钥，JSON 只保存密文或空字符串。[剪贴板](../06-clipboard-history/01-history.md)只保存工具设置，历史列表仅驻留内存。
+出现写入错误时，设置窗会显示失败路径。[AI 助手](../05-ai/01-assistant.md)使用 Windows 当前用户 DPAPI 保护密钥，JSON 只保存密文或空字符串。[剪贴板](../06-clipboard-history/01-history.md)与[文件搜索](../07-file-search/01-search.md)只保存工具设置，历史记录和索引仅驻留内存。
 
 ## 4. 新增同级工具模块的接入方式
 

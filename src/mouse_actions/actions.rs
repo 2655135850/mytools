@@ -123,7 +123,7 @@ const ACTIONS: &[Action] = &[
         group: Group::Navigate,
         icon: Icon::Locate,
         available: |ctx| matches!(ctx.items.as_slice(), [item] if item.path.parent().is_some()),
-        run: |_, ctx| reveal(&ctx.items[0]),
+        run: |_, ctx| reveal(&ctx.items[0].path),
     },
     Action {
         key: "pin_image",
@@ -185,7 +185,7 @@ const ACTIONS: &[Action] = &[
         available: |ctx| matches!(ctx.copied, Some(Target::Path(_))),
         run: |_, ctx| match &ctx.copied {
             Some(Target::Path(item)) if item.directory => open_directory_in_explorer(&item.path),
-            Some(Target::Path(item)) => reveal(item),
+            Some(Target::Path(item)) => reveal(&item.path),
             _ => Err("未识别到路径".into()),
         },
     },
@@ -267,9 +267,9 @@ fn lines(items: &[Item], names: bool) -> String {
     text
 }
 
-fn reveal(item: &Item) -> Result<(), String> {
+pub(crate) fn reveal(path: &std::path::Path) -> Result<(), String> {
     let _sta = Apartment::enter().ok_or("无法初始化资源管理器接口")?;
-    let path: Vec<u16> = item.path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     unsafe {
         let pidl = ILCreateFromPathW(path.as_ptr());
         if pidl.is_null() {

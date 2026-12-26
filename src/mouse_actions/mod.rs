@@ -3,6 +3,7 @@ mod actions;
 mod popup;
 mod selection;
 mod target;
+pub(crate) use actions::reveal;
 
 use crate::app::module::{LaunchContext, SettingSpec, ToolMeta, ToolModule};
 use crate::app::{clipboard, config::ToolConfig};

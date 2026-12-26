@@ -61,6 +61,7 @@
 | `src/mouse_actions/` | 鼠标快捷操作（选词、文件选择、剪贴板图片与地址导航） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
 | `src/ai/` | 服务商、模型列表、密钥、识别翻译与结果对照窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
 | `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
+| `src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [src/file_search/mod.rs](src/file_search/mod.rs) · `FileSearch`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |
 | `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |

@@ -347,11 +347,19 @@ pub fn create_app_icon() -> HICON {
         }
     }
 
+    icon_from_pixels(SIZE, &pixels)
+}
+
+/// 从自顶向下的方形 BGRA 像素创建图标。调用方负责 DestroyIcon。
+pub(crate) fn icon_from_pixels(size: usize, pixels: &[u32]) -> HICON {
+    if size == 0 || size > i32::MAX as usize || pixels.len() != size * size {
+        return ptr::null_mut();
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE as i32,
-            biHeight: -(SIZE as i32), // top-down DIB
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -380,7 +388,11 @@ pub fn create_app_icon() -> HICON {
         }
         ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
 
-        let mask_bmp = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, ptr::null());
+        let mask_bmp = CreateBitmap(size as i32, size as i32, 1, 1, ptr::null());
+        if mask_bmp.is_null() {
+            DeleteObject(color_bmp as _);
+            return ptr::null_mut();
+        }
         let icon_info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -391,9 +403,7 @@ pub fn create_app_icon() -> HICON {
         let hicon = CreateIconIndirect(&icon_info);
 
         DeleteObject(color_bmp as _);
-        if !mask_bmp.is_null() {
-            DeleteObject(mask_bmp as _);
-        }
+        DeleteObject(mask_bmp as _);
         hicon
     }
 }

@@ -168,7 +168,8 @@ pub fn run() {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-                && crate::ai::handle_key(msg.hwnd, msg.wParam as u16)
+                && (crate::ai::handle_key(msg.hwnd, msg.wParam as u16)
+                    || crate::file_search::handle_key(msg.hwnd, msg.wParam as u16))
             {
                 continue;
             }
@@ -187,7 +188,25 @@ fn build_registry() -> ModuleRegistry {
     registry.register(crate::mouse_actions::MouseActions);
     registry.register(crate::ai::Assistant);
     registry.register(crate::clipboard_history::ClipboardHistory);
+    registry.register(crate::file_search::FileSearch);
     registry
+}
+
+#[test]
+fn file_search_is_available_from_the_launcher_without_a_default_hotkey() {
+    let registry = build_registry();
+    let mut cfg = config::AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let tool = cfg.tool_config("file_search");
+    assert!(tool.enabled && tool.quick_launch && tool.hotkey.is_empty());
+    assert_eq!(tool.settings["roots"], "");
+    for query in ["文件搜索", "Everything"] {
+        let items = build_quick_launch_items(&registry, &cfg, query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "file_search");
+    }
+    cfg.tools.get_mut("file_search").unwrap().enabled = false;
+    assert!(build_quick_launch_items(&registry, &cfg, "文件搜索").is_empty());
 }
 
 pub fn tool_config(id: &str) -> Option<config::ToolConfig> {
@@ -631,6 +650,11 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
     refresh_main_window();
 
     if result.is_ok()
+        && matches!(&target, ConfigTarget::Tool(id) if id == "file_search")
+    {
+        crate::file_search::shutdown();
+    }
+    if result.is_ok()
         && matches!(target, ConfigTarget::Tool(ref id) if id == "clipboard_history")
         && let Some(cfg) = tool_config("clipboard_history")
     {
@@ -659,6 +683,7 @@ fn destroy_icon_safe(icon: HICON) {
 }
 
 fn shutdown_runtime() {
+    crate::file_search::shutdown();
     crate::clipboard_history::shutdown(HOST_HWND.get());
     crate::ai::close_if_active();
     crate::screenshot::close_if_active();
