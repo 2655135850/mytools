@@ -1,4 +1,4 @@
-//! 快捷启动行图标。复用工具窗口的图标，其余按窗口 DPI 就地绘制。
+//! 内置工具和快捷启动共用行图标。每个窗口按自身 DPI 绘制并持有图标句柄。
 use crate::app::theme::{draw_circle, fill_rect, fill_round_rect, rgb, scale};
 use crate::file_search::SearchIcon;
 use std::{cell::OnceCell, ptr};
@@ -8,15 +8,15 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON},
 };
 
-pub(super) const SIZE: i32 = 28;
+const SIZE: i32 = 28;
 
 #[derive(Default)]
-pub(super) struct QuickIcons {
+pub(super) struct ToolIcons {
     search: OnceCell<SearchIcon>,
     todo: OnceCell<HICON>,
 }
 
-impl Drop for QuickIcons {
+impl Drop for ToolIcons {
     fn drop(&mut self) {
         if let Some(icon) = self.todo.take().filter(|h| !h.is_null()) {
             unsafe { DestroyIcon(icon) };
@@ -24,8 +24,40 @@ impl Drop for QuickIcons {
     }
 }
 
-impl QuickIcons {
-    pub(super) fn draw(&self, dc: HDC, id: &str, x: i32, y: i32, dpi: u32) {
+impl ToolIcons {
+    pub(super) fn bounds(row: RECT, dpi: u32) -> RECT {
+        let size = scale(SIZE, dpi);
+        let left = row.left + scale(14, dpi);
+        let top = row.top + (row.bottom - row.top - size) / 2;
+        RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sample(dc: HDC, icon: RECT) -> Vec<u32> {
+        use crate::app::theme::{BG_SELECTED, BG_SURFACE, STATUS_OFF, STATUS_ON};
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+
+        // 忽略行背景和状态点，只比较图标本身的颜色。
+        let mut pixels = Vec::new();
+        for y in icon.top..icon.bottom {
+            for x in icon.left..icon.right {
+                let color = unsafe { GetPixel(dc, x, y) };
+                if !matches!(color, BG_SURFACE | BG_SELECTED | STATUS_ON | STATUS_OFF) {
+                    pixels.push(color);
+                }
+            }
+        }
+        pixels
+    }
+
+    pub(super) fn draw(&self, dc: HDC, id: &str, row: RECT, dpi: u32) -> RECT {
+        let bounds = Self::bounds(row, dpi);
+        let (x, y) = (bounds.left, bounds.top);
         let s = |v| scale(v, dpi);
         let size = s(SIZE);
         let block = |l, t, r, b, radius, color| {
@@ -50,6 +82,27 @@ impl QuickIcons {
                 draw_circle(dc, x + s(14), y + s(15), s(6), white);
                 draw_circle(dc, x + s(14), y + s(15), s(4), rgb(20, 77, 168));
                 block(22, 10, 24, 12, 0, white);
+            }
+            "mouse_actions" => {
+                let slate = rgb(52, 73, 105);
+                block(4, 1, 24, 27, 10, slate);
+                block(6, 3, 22, 25, 8, rgb(223, 235, 252));
+                block(13, 2, 15, 14, 0, slate);
+                block(5, 13, 23, 15, 0, slate);
+                block(11, 5, 17, 12, 3, slate);
+                block(13, 6, 15, 10, 0, rgb(254, 174, 66));
+                block(3, 10, 6, 17, 1, rgb(42, 117, 223));
+            }
+            "ai" => {
+                let coral = rgb(219, 82, 70);
+                block(13, 4, 15, 10, 0, coral);
+                draw_circle(dc, x + s(14), y + s(3), s(2), coral);
+                block(0, 13, 28, 20, 2, rgb(168, 55, 61));
+                block(3, 8, 25, 25, 5, coral);
+                block(6, 11, 22, 20, 4, white);
+                for left in [10, 16] {
+                    block(left, 13, left + 3, 18, 1, rgb(90, 44, 67));
+                }
             }
             "clipboard_history" => {
                 let violet = rgb(116, 87, 203);
@@ -87,5 +140,6 @@ impl QuickIcons {
                 }
             }
         }
+        bounds
     }
 }

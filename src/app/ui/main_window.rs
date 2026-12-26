@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
+use super::tool_icons::ToolIcons;
 use crate::app::{AppAction, post_action};
 use crate::app::theme::{
     self, ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
@@ -49,9 +50,9 @@ const ROW_GAP: i32 = 6;
 /// 主设置窗列表中的单个工具展示项。
 #[derive(Debug, Clone)]
 pub struct ToolRowItem {
-    pub id: String,
-    pub name: String,
-    pub description: String,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
     pub enabled: bool,
     pub quick_launch: bool,
     pub hotkey: String,
@@ -62,6 +63,7 @@ struct MainWindowState {
     search_edit: HWND,
     dpi: u32,
     fonts: FontSet,
+    icons: ToolIcons,
     search_bg_brush: HBRUSH,
     all_items: Vec<ToolRowItem>,
     filtered_indices: Vec<usize>,
@@ -83,6 +85,7 @@ impl MainWindowState {
             search_edit,
             dpi,
             fonts: FontSet::new(dpi),
+            icons: ToolIcons::default(),
             search_bg_brush,
             all_items: Vec::new(),
             filtered_indices: Vec::new(),
@@ -96,23 +99,22 @@ impl MainWindowState {
         }
     }
 
-    fn set_items(&mut self, items: Vec<ToolRowItem>, filter_indices: Vec<usize>) {
-        let prev_id = self
-            .selected
-            .and_then(|pos| self.filtered_indices.get(pos))
-            .and_then(|&idx| self.all_items.get(idx))
-            .map(|r| r.id.clone());
-
-        self.all_items = items;
+    fn set_items(&mut self, items: Option<Vec<ToolRowItem>>, filter_indices: Vec<usize>) {
+        let prev_id = self.selected_tool_id();
+        // 输入时只更新索引，打开窗口或保存设置时才替换工具行。
+        if let Some(items) = items {
+            self.all_items = items;
+        }
         self.filtered_indices = filter_indices;
+        self.hovered_row = None;
         self.selected = prev_id
             .and_then(|id| {
                 self.filtered_indices
                     .iter()
                     .position(|&idx| self.all_items[idx].id == id)
             })
-            .or_else(|| if self.filtered_indices.is_empty() { None } else { Some(0) });
-        self.clamp_scroll();
+            .or_else(|| (!self.filtered_indices.is_empty()).then_some(0));
+        self.ensure_selected_visible();
     }
 
     fn client_size(&self) -> (i32, i32) {
@@ -196,8 +198,7 @@ impl MainWindowState {
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
     }
 
-    fn row_rect(&self, visible_idx: usize) -> RECT {
-        let vp = self.list_viewport_rect();
+    fn row_rect(&self, vp: RECT, visible_idx: usize) -> RECT {
         let pad_x = scale(14, self.dpi);
         let row_h = scale(ROW_H, self.dpi);
         let gap = scale(ROW_GAP, self.dpi);
@@ -215,20 +216,15 @@ impl MainWindowState {
         if !pt_in_rect(vp, x, y) {
             return None;
         }
-        for pos in 0..self.filtered_indices.len() {
-            let rc = self.row_rect(pos);
-            if rc.bottom < vp.top || rc.top > vp.bottom {
-                continue;
-            }
-            if pt_in_rect(rc, x, y) {
-                return Some(pos);
-            }
-        }
-        None
+        let step = scale(ROW_H, self.dpi) + scale(ROW_GAP, self.dpi);
+        let pos = ((y - vp.top + self.scroll_y) / step) as usize;
+        (pos < self.filtered_indices.len() && pt_in_rect(self.row_rect(vp, pos), x, y))
+            .then_some(pos)
     }
 
     fn ensure_selected_visible(&mut self) {
         let Some(pos) = self.selected else {
+            self.scroll_y = 0;
             return;
         };
         let vp = self.list_viewport_rect();
@@ -245,11 +241,11 @@ impl MainWindowState {
         self.clamp_scroll();
     }
 
-    fn selected_tool_id(&self) -> Option<String> {
+    fn selected_tool_id(&self) -> Option<&'static str> {
         self.selected
             .and_then(|pos| self.filtered_indices.get(pos))
             .and_then(|&idx| self.all_items.get(idx))
-            .map(|item| item.id.clone())
+            .map(|item| item.id)
     }
 
     fn layout_search_edit(&self) {
@@ -313,7 +309,7 @@ impl MainWindowState {
             );
         } else {
             for (pos, &idx) in self.filtered_indices.iter().enumerate() {
-                let rc = self.row_rect(pos);
+                let rc = self.row_rect(vp, pos);
                 if rc.bottom < vp.top || rc.top > vp.bottom {
                     continue;
                 }
@@ -334,14 +330,17 @@ impl MainWindowState {
                 };
                 fill_round_rect(dc, rc, scale(8, self.dpi), card_bg, border);
 
-                // 状态圆点
-                let dot_x = rc.left + scale(16, self.dpi);
-                let dot_y = rc.top + scale(24, self.dpi);
+                let icon = self.icons.draw(dc, item.id, rc, self.dpi);
+                let title_left = icon.right + scale(12, self.dpi);
+                // 用当前行底色描边，使启停状态在选中和悬停时仍然清晰。
+                let dot_x = icon.right + scale(1, self.dpi);
+                let dot_y = icon.bottom - scale(1, self.dpi);
+                draw_circle(dc, dot_x, dot_y, scale(5, self.dpi), card_bg);
                 draw_circle(
                     dc,
                     dot_x,
                     dot_y,
-                    scale(4, self.dpi),
+                    scale(3, self.dpi),
                     if item.enabled { STATUS_ON } else { STATUS_OFF },
                 );
 
@@ -356,7 +355,6 @@ impl MainWindowState {
                         badge_top,
                         badge_h,
                         "已停用",
-                        BG_BADGE,
                         TEXT_MUTED,
                     );
                 } else {
@@ -367,7 +365,6 @@ impl MainWindowState {
                             badge_top,
                             badge_h,
                             &item.hotkey,
-                            BG_BADGE,
                             TEXT_SECONDARY,
                         ) + scale(6, self.dpi);
                     }
@@ -378,21 +375,19 @@ impl MainWindowState {
                             badge_top,
                             badge_h,
                             "快捷启动",
-                            BG_BADGE,
                             TEXT_PRIMARY,
                         ) + scale(6, self.dpi);
                     }
                 }
 
                 // 工具标题
-                let title_left = rc.left + scale(28, self.dpi);
                 draw_text(
                     dc,
-                    &item.name,
+                    item.name,
                     RECT {
                         left: title_left,
                         top: rc.top + scale(11, self.dpi),
-                        right: (badge_right - scale(8, self.dpi)).max(title_left + scale(60, self.dpi)),
+                        right: badge_right - scale(8, self.dpi),
                         bottom: rc.top + scale(35, self.dpi),
                     },
                     self.fonts.body_bold,
@@ -403,7 +398,7 @@ impl MainWindowState {
                 // 简短描述
                 draw_text(
                     dc,
-                    &item.description,
+                    item.description,
                     RECT {
                         left: title_left,
                         top: rc.top + scale(36, self.dpi),
@@ -585,26 +580,28 @@ impl MainWindowState {
         top: i32,
         height: i32,
         text: &str,
-        bg: u32,
         fg: u32,
     ) -> i32 {
         let pad_x = scale(7, self.dpi);
         let text_w = measure_text_width(hdc, text, self.fonts.badge);
-        let pill_w = text_w + pad_x * 2;
+        let pill_w = (text_w + pad_x * 2).min(scale(160, self.dpi));
         let rect = RECT {
             left: right_x - pill_w,
             top,
             right: right_x,
             bottom: top + height,
         };
-        fill_round_rect(hdc, rect, scale(5, self.dpi), bg, None);
+        fill_round_rect(hdc, rect, scale(5, self.dpi), BG_BADGE, None);
         draw_text(
             hdc,
             text,
             rect,
             self.fonts.badge,
             fg,
-            DT_SINGLELINE | DT_VCENTER | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
+            DT_SINGLELINE
+                | DT_VCENTER
+                | DT_END_ELLIPSIS
+                | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
         );
         pill_w
     }
@@ -714,7 +711,7 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
     }
 }
 
-pub fn refresh_items(items: Vec<ToolRowItem>, filtered_indices: Vec<usize>) {
+pub fn refresh_items(items: Option<Vec<ToolRowItem>>, filtered_indices: Vec<usize>) {
     let hwnd = MAIN_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(state) = guard.as_mut() {
@@ -795,6 +792,84 @@ pub fn destroy() {
         super::popup::unwatch(state.hwnd);
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
     }
+}
+
+#[test]
+fn built_in_tool_icons_follow_rows_when_scrolling_and_filtering() {
+    use crate::app::{build_main_window_items, build_registry, config::AppConfig};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let registry = build_registry();
+    let mut cfg = AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    cfg.tools.get_mut("ai").unwrap().enabled = false;
+    let (items, indices) = build_main_window_items(&registry, &cfg, "");
+    ensure_created(ptr::null_mut()).unwrap();
+    let hwnd = hwnd();
+    let mut frame: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(hwnd, &mut frame) };
+    let (cw, ch) = MAIN_STATE.with_borrow(|slot| slot.as_ref().unwrap().client_size());
+    let extra_w = frame.right - frame.left - cw;
+    let extra_h = frame.bottom - frame.top - ch;
+    for dpi in [96, 120, 144, 192] {
+        let (w, h) = (scale(CLIENT_W, dpi), scale(CLIENT_H, dpi));
+        unsafe { MoveWindow(hwnd, 0, 0, w + extra_w, h + extra_h, 0) };
+        let mut state = MainWindowState::new(hwnd, ptr::null_mut(), dpi);
+        state.set_items(Some(items.clone()), indices.clone());
+        let screen = unsafe { GetDC(hwnd) };
+        let buf = DoubleBuffer::new(screen, w, h).unwrap();
+        unsafe { ReleaseDC(hwnd, screen) };
+        let sample = |state: &MainWindowState, pos: usize| {
+            let row = state.row_rect(state.list_viewport_rect(), pos);
+            let icon = ToolIcons::bounds(row, dpi);
+            let x = (icon.left + icon.right) / 2;
+            let y = (icon.top + icon.bottom) / 2;
+            assert_eq!(state.hit_test_row(x, y), Some(pos));
+            assert_eq!(state.hit_test_row(row.left - 1, y), None);
+            assert_eq!(state.hit_test_row(x, row.bottom), None);
+            let item = &state.all_items[state.filtered_indices[pos]];
+            let status = if item.enabled { STATUS_ON } else { STATUS_OFF };
+            let dot = unsafe {
+                GetPixel(
+                    buf.hdc,
+                    icon.right + scale(1, dpi),
+                    icon.bottom - scale(1, dpi),
+                )
+            };
+            assert_eq!(dot, status);
+            let colors = ToolIcons::sample(buf.hdc, icon);
+            assert!(!colors.is_empty(), "{}", item.id);
+            colors
+        };
+        let mut icons = Vec::new();
+        for pos in 0..indices.len() {
+            state.selected = Some(pos);
+            state.ensure_selected_visible();
+            state.paint(buf.hdc);
+            let icon = sample(&state, pos);
+            assert!(!icons.contains(&icon));
+            icons.push(icon);
+        }
+        let idx = indices.iter().position(|&i| items[i].id == "todo").unwrap();
+        let rows = state.all_items.as_ptr();
+        state.hovered_row = Some(0);
+        state.set_items(None, registry.search("待办管理"));
+        state.paint(buf.hdc);
+        assert_eq!(state.selected_tool_id(), Some("todo"));
+        assert!(state.hovered_row.is_none());
+        assert_eq!(sample(&state, 0), icons[idx]);
+        state.set_items(None, registry.search(""));
+        assert_eq!(state.all_items.as_ptr(), rows);
+        assert_eq!(state.selected_tool_id(), Some("todo"));
+        let vp = state.list_viewport_rect();
+        assert!(state.row_rect(vp, idx).bottom <= vp.bottom);
+        state.set_items(None, registry.search("无此工具"));
+        assert_eq!(state.scroll_y, 0);
+        assert_eq!(state.selected_tool_id(), None);
+        assert_eq!(state.hit_test_row(vp.left + 50, vp.top + 20), None);
+    }
+    destroy();
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -888,7 +963,7 @@ unsafe extern "system" fn wnd_proc(
                         slot.borrow().as_ref().and_then(|s| s.selected_tool_id())
                     });
                     if let Some(id) = target {
-                        post_action(AppAction::OpenToolConfig(id));
+                        post_action(AppAction::OpenToolConfig(id.to_owned()));
                     }
                     0
                 }
@@ -1028,15 +1103,13 @@ unsafe extern "system" fn wnd_proc(
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let target = MAIN_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return None;
-                };
+                let state = guard.as_mut()?;
                 let pos = state.hit_test_row(x, y)?;
                 state.selected = Some(pos);
                 state.selected_tool_id()
             });
             if let Some(id) = target {
-                post_action(AppAction::OpenToolConfig(id));
+                post_action(AppAction::OpenToolConfig(id.to_owned()));
             }
             0
         }

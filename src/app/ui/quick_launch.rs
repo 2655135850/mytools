@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
-use super::quick_icons::{QuickIcons, SIZE as ICON_SIZE};
+use super::tool_icons::ToolIcons;
 use crate::app::theme::{
     ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
     DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
@@ -47,9 +47,9 @@ const MAX_VISIBLE_ITEMS: i32 = 6;
 /// 快捷启动浮窗中的单个内置工具条目。
 #[derive(Debug, Clone)]
 pub struct QuickLaunchItem {
-    pub id: String,
-    pub name: String,
-    pub description: String,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
     pub hotkey: String,
 }
 
@@ -58,7 +58,7 @@ struct QuickLaunchState {
     filter_edit: HWND,
     dpi: u32,
     fonts: FontSet,
-    icons: QuickIcons,
+    icons: ToolIcons,
     edit_bg_brush: HBRUSH,
     items: Vec<QuickLaunchItem>,
     query: String,
@@ -78,7 +78,7 @@ impl QuickLaunchState {
             filter_edit,
             dpi,
             fonts: FontSet::new(dpi),
-            icons: QuickIcons::default(),
+            icons: ToolIcons::default(),
             edit_bg_brush,
             items: Vec::new(),
             query: String::new(),
@@ -143,8 +143,7 @@ impl QuickLaunchState {
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
     }
 
-    fn row_rect(&self, idx: usize) -> RECT {
-        let vp = self.list_viewport();
+    fn row_rect(&self, vp: RECT, idx: usize) -> RECT {
         let pad_x = scale(8, self.dpi);
         let pad_top = scale(6, self.dpi);
         let item_h = scale(ITEM_H, self.dpi);
@@ -162,16 +161,25 @@ impl QuickLaunchState {
         if !pt_in_rect(vp, x, y) {
             return None;
         }
-        for idx in 0..self.items.len() {
-            let rc = self.row_rect(idx);
-            if rc.bottom < vp.top || rc.top > vp.bottom {
-                continue;
-            }
-            if pt_in_rect(rc, x, y) {
-                return Some(idx);
-            }
+        let offset = y - vp.top + self.scroll_y - scale(6, self.dpi);
+        if offset < 0 {
+            return None;
         }
-        None
+        let idx = (offset / scale(ITEM_H, self.dpi)) as usize;
+        (idx < self.items.len() && pt_in_rect(self.row_rect(vp, idx), x, y)).then_some(idx)
+    }
+
+    fn update_hover(&mut self, x: i32, y: i32) -> bool {
+        let next = self.hit_test_row(x, y);
+        // 同一行内的鼠标微动不覆盖方向键刚选中的工具。
+        if next == self.hovered {
+            return false;
+        }
+        self.hovered = next;
+        if let Some(idx) = next {
+            self.selected = idx;
+        }
+        true
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -265,7 +273,7 @@ impl QuickLaunchState {
             }
         } else {
             for (idx, item) in self.items.iter().enumerate() {
-                let rc = self.row_rect(idx);
+                let rc = self.row_rect(vp, idx);
                 if rc.bottom < vp.top || rc.top > vp.bottom {
                     continue;
                 }
@@ -298,11 +306,8 @@ impl QuickLaunchState {
                     );
                 }
 
-                let icon_x = rc.left + scale(14, self.dpi);
-                let icon_size = scale(ICON_SIZE, self.dpi);
-                let icon_y = rc.top + (rc.bottom - rc.top - icon_size) / 2;
-                self.icons.draw(dc, &item.id, icon_x, icon_y, self.dpi);
-                let text_left = icon_x + icon_size + scale(12, self.dpi);
+                let icon = self.icons.draw(dc, item.id, rc, self.dpi);
+                let text_left = icon.right + scale(12, self.dpi);
 
                 // 右侧快捷键为工具名称和说明留出空间。
                 let mut text_right = rc.right - scale(12, self.dpi);
@@ -332,7 +337,7 @@ impl QuickLaunchState {
 
                 draw_text(
                     dc,
-                    &item.name,
+                    item.name,
                     RECT {
                         left: text_left,
                         top: rc.top + scale(7, self.dpi),
@@ -345,7 +350,7 @@ impl QuickLaunchState {
                 );
                 draw_text(
                     dc,
-                    &item.description,
+                    item.description,
                     RECT {
                         left: text_left,
                         top: rc.top + scale(29, self.dpi),
@@ -648,19 +653,19 @@ fn trigger_launch_at(idx: usize) {
         slot.borrow()
             .as_ref()
             .and_then(|s| s.items.get(idx))
-            .map(|item| item.id.clone())
+            .map(|item| item.id)
     });
     if let Some(id) = tool_id {
         // 先关闭浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
         destroy();
-        post_action(AppAction::LaunchTool(id, None));
+        post_action(AppAction::LaunchTool(id.to_owned(), None));
     }
 }
 
 #[test]
 fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
     use crate::app::{build_quick_launch_items, build_registry, config::AppConfig};
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 
     let registry = build_registry();
     let mut cfg = AppConfig::default();
@@ -692,20 +697,15 @@ fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
             );
         }
         let sample = |state: &QuickLaunchState, idx| {
-            let row = state.row_rect(idx);
-            let x = row.left + scale(14, dpi);
-            let side = scale(ICON_SIZE, dpi);
-            let y = (row.top + row.bottom - side) / 2;
-            assert_eq!(state.hit_test_row(x + side / 2, y + side / 2), Some(idx));
-            let mut pixels = Vec::new();
-            for j in 0..side {
-                for i in 0..side {
-                    let color = unsafe { GetPixel(buf.hdc, x + i, y + j) };
-                    if !matches!(color, BG_SURFACE | BG_SELECTED) {
-                        pixels.push(color);
-                    }
-                }
-            }
+            let row = state.row_rect(state.list_viewport(), idx);
+            let icon = ToolIcons::bounds(row, dpi);
+            let x = (icon.left + icon.right) / 2;
+            let y = (icon.top + icon.bottom) / 2;
+            assert_eq!(state.hit_test_row(x, y), Some(idx));
+            assert_eq!(state.hit_test_row(row.right, y), None);
+            assert_eq!(state.hit_test_row(x, row.top - 1), None);
+            assert_eq!(state.hit_test_row(x, row.bottom), None);
+            let pixels = ToolIcons::sample(buf.hdc, icon);
             assert!(!pixels.is_empty(), "{}", state.items[idx].id);
             pixels
         };
@@ -720,6 +720,35 @@ fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
         assert_eq!(sample(&state, 0), icons[original]);
     }
     destroy();
+}
+
+#[test]
+fn mouse_motion_inside_one_row_preserves_the_keyboard_launch_target() {
+    use crate::app::{ACTION_QUEUE, build_quick_launch_items, build_registry, config::AppConfig};
+
+    let items = build_quick_launch_items(&build_registry(), &AppConfig::default(), "");
+    let expected = items[1].id;
+    ensure_created().unwrap();
+    update_filtered_items(items);
+    let (hwnd, point) = QUICK_STATE.with_borrow(|slot| {
+        let state = slot.as_ref().unwrap();
+        let row = state.row_rect(state.list_viewport(), 0);
+        (
+            state.hwnd,
+            (((row.top + 8) << 16) | (row.left + 8)) as LPARAM,
+        )
+    });
+    unsafe {
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, point);
+        SendMessageW(hwnd, WM_SEARCH_KEY, VK_DOWN as WPARAM, 0);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 0, point + 1);
+        SendMessageW(hwnd, WM_SEARCH_KEY, VK_RETURN as WPARAM, 0);
+    }
+    assert!(QUICK_STATE.with_borrow(Option::is_none));
+    assert!(matches!(
+        ACTION_QUEUE.with_borrow_mut(|queue| queue.pop_front()),
+        Some(AppAction::LaunchTool(id, None)) if id == expected
+    ));
 }
 
 #[test]
@@ -870,12 +899,7 @@ unsafe extern "system" fn wnd_proc(
                 let Some(state) = guard.as_mut() else {
                     return (false, false);
                 };
-                let new_hover = state.hit_test_row(x, y);
-                let redraw = new_hover != state.hovered;
-                state.hovered = new_hover;
-                if let Some(idx) = new_hover {
-                    state.selected = idx;
-                }
+                let redraw = state.update_hover(x, y);
                 let track = !state.tracking_mouse;
                 if track {
                     state.tracking_mouse = true;

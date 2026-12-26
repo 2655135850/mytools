@@ -406,10 +406,10 @@ impl OverlayState {
 
                 // 3. 绘制 2px 清晰边框（满屏矩形内缩 1px，避免贴边时半像素裁切）
                 let border_w = scale(2, self.dpi).max(2);
-                let pen = CreatePen(PS_SOLID as i32, border_w, ACCENT_BORDER);
+                let pen = CreatePen(PS_SOLID, border_w, ACCENT_BORDER);
                 let old_pen = SelectObject(dc, pen as _);
                 let null_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(
-                    windows_sys::Win32::Graphics::Gdi::NULL_BRUSH as i32,
+                    windows_sys::Win32::Graphics::Gdi::NULL_BRUSH,
                 );
                 let old_brush = SelectObject(dc, null_brush);
                 if sel_w >= 4 && sel_h >= 4 {
@@ -424,7 +424,7 @@ impl OverlayState {
                 // 4. 在选区确认/调整状态下绘制 8 个极简微调手柄
                 if self.mode.show_handles() && !self.fixed_selection() {
                     let hs = scale(4, self.dpi).max(3);
-                    let hpen = CreatePen(PS_SOLID as i32, 1, ACCENT_BORDER);
+                    let hpen = CreatePen(PS_SOLID, 1, ACCENT_BORDER);
                     let hbrush = CreateSolidBrush(HANDLE_FILL);
                     let op = SelectObject(dc, hpen as _);
                     let ob = SelectObject(dc, hbrush as _);

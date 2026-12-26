@@ -4,10 +4,10 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT,
-    DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, Ellipse, FF_SWISS, FillRect,
-    GetStockObject, HBITMAP, HDC, HFONT, LineTo, MoveToEx, NULL_PEN, OUT_DEFAULT_PRECIS,
-    PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_NOPREFIX,
+    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, Ellipse, FF_SWISS, FillRect, GetStockObject,
+    HBITMAP, HDC, HFONT, LineTo, MoveToEx, NULL_PEN, OUT_DEFAULT_PRECIS, RoundRect, SRCCOPY,
+    SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
@@ -173,11 +173,11 @@ impl Drop for DoubleBuffer {
 }
 
 pub fn fill_rect(hdc: HDC, rect: RECT, color: u32) {
-    // SAFETY: 临时画刷在 FillRect 完成后立即释放。
+    // 系统画刷和画笔由 GDI 管理，绘制后恢复调用方的颜色和选中对象。
     unsafe {
-        let brush = CreateSolidBrush(color);
-        FillRect(hdc, &rect, brush);
-        DeleteObject(brush as _);
+        let old_color = SetDCBrushColor(hdc, color);
+        FillRect(hdc, &rect, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(hdc, old_color);
     }
 }
 
@@ -188,48 +188,98 @@ pub fn fill_round_rect(
     fill_color: u32,
     border_color: Option<u32>,
 ) {
-    // SAFETY: 临时画笔与画刷使用后立即还原旧对象并释放。
     unsafe {
-        let brush = CreateSolidBrush(fill_color);
-        let old_brush = SelectObject(hdc, brush as _);
-        let (pen, owns_pen) = match border_color {
-            Some(c) => (CreatePen(PS_SOLID as i32, 1, c) as *mut core::ffi::c_void, true),
-            None => (GetStockObject(NULL_PEN as i32), false),
+        let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let old_fill = SetDCBrushColor(hdc, fill_color);
+        let pen = if border_color.is_some() {
+            DC_PEN
+        } else {
+            NULL_PEN
         };
-        let old_pen = SelectObject(hdc, pen);
+        let old_pen = SelectObject(hdc, GetStockObject(pen));
+        let old_border = border_color.map(|color| SetDCPenColor(hdc, color));
         let dia = (radius * 2).max(2);
         RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, dia, dia);
+        if let Some(color) = old_border {
+            SetDCPenColor(hdc, color);
+        }
+        SetDCBrushColor(hdc, old_fill);
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        if owns_pen {
-            DeleteObject(pen);
-        }
-        DeleteObject(brush as _);
     }
 }
 
 pub fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: u32) {
-    // SAFETY: 临时画笔绘制后立即恢复旧对象并销毁。
     unsafe {
-        let pen = CreatePen(PS_SOLID as i32, 1, color);
-        let old_pen = SelectObject(hdc, pen as _);
+        let old_pen = SelectObject(hdc, GetStockObject(DC_PEN));
+        let old_color = SetDCPenColor(hdc, color);
         MoveToEx(hdc, x1, y1, ptr::null_mut());
         LineTo(hdc, x2, y2);
+        SetDCPenColor(hdc, old_color);
         SelectObject(hdc, old_pen);
-        DeleteObject(pen as _);
     }
 }
 
 pub fn draw_circle(hdc: HDC, cx: i32, cy: i32, radius: i32, color: u32) {
-    // SAFETY: 绘制实心圆后立即还原并释放 GDI 对象。
     unsafe {
-        let brush = CreateSolidBrush(color);
-        let old_brush = SelectObject(hdc, brush as _);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN as i32));
-        Ellipse(hdc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+        let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        let old_color = SetDCBrushColor(hdc, color);
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Ellipse(
+            hdc,
+            cx - radius,
+            cy - radius,
+            cx + radius + 1,
+            cy + radius + 1,
+        );
+        SetDCBrushColor(hdc, old_color);
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
-        DeleteObject(brush as _);
+    }
+}
+
+#[test]
+fn drawing_restores_the_callers_brush_pen_and_colors() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetCurrentObject, GetDC, GetDCBrushColor, GetDCPenColor, GetPixel, OBJ_BRUSH, OBJ_PEN,
+        ReleaseDC,
+    };
+    unsafe {
+        let screen = GetDC(ptr::null_mut());
+        let buffer = DoubleBuffer::new(screen, 32, 32).unwrap();
+        ReleaseDC(ptr::null_mut(), screen);
+        let dc = buffer.hdc;
+        SetDCBrushColor(dc, rgb(14, 24, 34));
+        SetDCPenColor(dc, rgb(45, 55, 65));
+        let state = || {
+            (
+                GetCurrentObject(dc, OBJ_BRUSH as u32),
+                GetCurrentObject(dc, OBJ_PEN as u32),
+                GetDCBrushColor(dc),
+                GetDCPenColor(dc),
+            )
+        };
+        let before = state();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        fill_rect(dc, rect, BG_WINDOW);
+        assert_eq!(GetPixel(dc, 16, 16), BG_WINDOW);
+        assert_eq!(state(), before);
+        for edge in [None, Some(BORDER_FOCUS)] {
+            fill_round_rect(dc, rect, 5, BG_SELECTED, edge);
+            assert_eq!(GetPixel(dc, 16, 16), BG_SELECTED);
+            assert_eq!(state(), before);
+        }
+        draw_circle(dc, 16, 16, 5, STATUS_ON);
+        assert_eq!(GetPixel(dc, 16, 16), STATUS_ON);
+        assert_eq!(state(), before);
+        draw_line(dc, 0, 16, 31, 16, ACCENT);
+        assert_eq!(GetPixel(dc, 16, 16), ACCENT);
+        assert_eq!(state(), before);
     }
 }
 

@@ -114,21 +114,32 @@ pub trait ToolModule {
 /// 内置工具注册表。
 pub struct ModuleRegistry {
     modules: Vec<Box<dyn ToolModule>>,
+    // 只保存静态元信息，与注册顺序一一对应。启用和快捷启动状态始终读取当前配置。
+    search_text: Vec<String>,
 }
 
 impl ModuleRegistry {
     pub fn new() -> Self {
         Self {
             modules: Vec::new(),
+            search_text: Vec::new(),
         }
     }
 
     pub fn register<M: ToolModule + 'static>(&mut self, module: M) {
-        let id = module.meta().id;
+        let meta = module.meta();
+        let id = meta.id;
         debug_assert!(
             !self.modules.iter().any(|m| m.meta().id == id),
             "duplicate tool module id: {id}"
         );
+        // 用空格分隔字段，单个查询词不能跨名称、描述或关键词的边界命中。
+        let mut text = [id, meta.name, meta.description].join(" ");
+        for keyword in meta.keywords {
+            text.push(' ');
+            text.push_str(keyword);
+        }
+        self.search_text.push(text.to_lowercase());
         self.modules.push(Box::new(module));
     }
 
@@ -148,68 +159,39 @@ impl ModuleRegistry {
         self.find_index_by_id(id).and_then(|idx| self.get(idx))
     }
 
-    /// 按查询词定位匹配的工具索引；空查询返回全部工具。
-    pub fn search(&self, query: &str) -> Vec<usize> {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-
-        self.modules
+    fn matching_indices(&self, query: &str) -> impl Iterator<Item = usize> + '_ {
+        let query = query.to_lowercase();
+        self.search_text
             .iter()
             .enumerate()
-            .filter(|(_, module)| matches_tokens(&module.meta(), &tokens))
-            .map(|(idx, _)| idx)
-            .collect()
+            .filter_map(move |(idx, text)| {
+                query
+                    .split_whitespace()
+                    .all(|word| text.contains(word))
+                    .then_some(idx)
+            })
+    }
+
+    /// 按查询词定位匹配的工具索引；空查询返回全部工具。
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        self.matching_indices(query).collect()
     }
 
     /// 筛选已启用且加入“无选中快捷启动菜单”的内部工具索引。
     pub fn quick_launch_items(&self, config: &AppConfig, query: &str) -> Vec<usize> {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-
-        self.modules
-            .iter()
-            .enumerate()
-            .filter(|(_, module)| {
-                let meta = module.meta();
-                if !meta.supports_quick_launch {
-                    return false;
-                }
-                let enabled_for_quick_launch = config
-                    .tools
-                    .get(meta.id)
-                    .map(|cfg| cfg.enabled && cfg.quick_launch)
-                    .unwrap_or(meta.default_quick_launch);
-                enabled_for_quick_launch && matches_tokens(&meta, &tokens)
+        self.matching_indices(query)
+            .filter(|&idx| {
+                let meta = self.modules[idx].meta();
+                meta.supports_quick_launch
+                    && config
+                        .tools
+                        .get(meta.id)
+                        .map_or(meta.default_quick_launch, |cfg| {
+                            cfg.enabled && cfg.quick_launch
+                        })
             })
-            .map(|(idx, _)| idx)
             .collect()
     }
-}
-
-fn matches_tokens(meta: &ToolMeta, tokens: &[String]) -> bool {
-    if tokens.is_empty() {
-        return true;
-    }
-
-    let id_lower = meta.id.to_lowercase();
-    let name_lower = meta.name.to_lowercase();
-    let desc_lower = meta.description.to_lowercase();
-
-    tokens.iter().all(|token| {
-        id_lower.contains(token)
-            || name_lower.contains(token)
-            || desc_lower.contains(token)
-            || meta
-                .keywords
-                .iter()
-                .any(|kw| kw.to_lowercase().contains(token))
-    })
 }
 
 #[cfg(test)]
@@ -262,6 +244,10 @@ mod tests {
         assert_eq!(reg.search("jt"), vec![0]);
         assert_eq!(reg.search("截图"), vec![0]);
         assert_eq!(reg.search("AUX"), vec![1]);
+        assert_eq!(reg.search(" \t  "), vec![0, 1]);
+        assert_eq!(reg.search(" 截图  CaptURE\t描述 "), vec![0]);
+        assert!(reg.search("图 aux").is_empty());
+        assert!(reg.search("jtcap").is_empty());
         assert!(reg.search("不存在").is_empty());
     }
 
@@ -284,6 +270,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.ensure_tool_defaults(&reg);
         assert_eq!(reg.quick_launch_items(&cfg, ""), vec![0]);
+        assert_eq!(reg.quick_launch_items(&cfg, "JT 描述"), vec![0]);
+        assert!(reg.quick_launch_items(&cfg, "后台").is_empty());
 
         cfg.tools.get_mut("screenshot").unwrap().quick_launch = false;
         assert!(reg.quick_launch_items(&cfg, "").is_empty());

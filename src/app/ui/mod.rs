@@ -2,9 +2,9 @@ mod choices;
 pub mod config_window;
 pub mod main_window;
 pub mod popup;
-mod quick_icons;
 pub mod quick_launch;
 pub(crate) mod select;
+mod tool_icons;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -39,7 +39,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 
 pub fn module_handle() -> *mut c_void {
     // SAFETY: 传空指针获取当前可执行文件模块句柄。
-    unsafe { GetModuleHandleW(ptr::null()) as *mut c_void }
+    unsafe { GetModuleHandleW(ptr::null()) }
 }
 
 pub fn window_dpi(hwnd: HWND) -> u32 {
@@ -215,7 +215,7 @@ unsafe extern "system" fn search_edit_wndproc(
 
         let orig = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         if orig != 0 {
-            let proc_fn: WNDPROC = Some(std::mem::transmute(orig));
+            let proc_fn = std::mem::transmute::<isize, WNDPROC>(orig);
             CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
         } else {
             0

@@ -540,6 +540,14 @@ fn create_host_window() -> Result<HWND, String> {
     }
 }
 
+// 只在生成列表数据时借用配置。返回后再更新窗口，避免同步窗口消息重入。
+fn tool_list_data<T>(build: impl FnOnce(&ModuleRegistry, &AppConfig) -> T) -> Option<T> {
+    REGISTRY.with_borrow(|registry| {
+        let registry = registry.as_ref()?;
+        RUNTIME.with_borrow(|rt| Some(build(registry, &rt.as_ref()?.config)))
+    })
+}
+
 fn build_main_window_items(
     registry: &ModuleRegistry,
     config: &AppConfig,
@@ -550,14 +558,16 @@ fn build_main_window_items(
         .iter()
         .map(|module| {
             let meta = module.meta();
-            let cfg = config.tool_config(meta.id);
+            let cfg = config.tools.get(meta.id);
             ToolRowItem {
-                id: meta.id.to_string(),
-                name: meta.name.to_string(),
-                description: meta.description.to_string(),
-                enabled: cfg.enabled,
-                quick_launch: meta.supports_quick_launch && cfg.quick_launch,
-                hotkey: hotkey::format_trigger_for_display(&cfg.hotkey),
+                id: meta.id,
+                name: meta.name,
+                description: meta.description,
+                enabled: cfg.is_none_or(|c| c.enabled),
+                quick_launch: meta.supports_quick_launch && cfg.is_some_and(|c| c.quick_launch),
+                hotkey: cfg
+                    .map(|c| format_trigger_for_display(&c.hotkey))
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -576,12 +586,14 @@ fn build_quick_launch_items(
         .filter_map(|idx| {
             let module = registry.get(idx)?;
             let meta = module.meta();
-            let cfg = config.tool_config(meta.id);
+            let cfg = config.tools.get(meta.id);
             Some(QuickLaunchItem {
-                id: meta.id.to_string(),
-                name: meta.name.to_string(),
-                description: meta.description.to_string(),
-                hotkey: hotkey::format_trigger_for_display(&cfg.hotkey),
+                id: meta.id,
+                name: meta.name,
+                description: meta.description,
+                hotkey: cfg
+                    .map(|c| format_trigger_for_display(&c.hotkey))
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -631,7 +643,12 @@ fn execute_action(action: AppAction) {
             main_window::show_and_focus();
         }
         AppAction::MainSearchChanged => {
-            refresh_main_window();
+            let query = main_window::current_query();
+            if let Some(indices) =
+                REGISTRY.with_borrow(|reg| reg.as_ref().map(|r| r.search(&query)))
+            {
+                main_window::refresh_items(None, indices);
+            }
         }
         AppAction::OpenAppConfig => {
             let registration = startup::registration();
@@ -698,30 +715,14 @@ fn execute_action(action: AppAction) {
             }
         }
         AppAction::ShowQuickLaunch => {
-            let config_opt = RUNTIME.with(|slot| slot.borrow().as_ref().map(|rt| rt.config.clone()));
-            let items = config_opt.and_then(|cfg| {
-                REGISTRY.with(|reg_slot| {
-                    reg_slot
-                        .borrow()
-                        .as_ref()
-                        .map(|reg| build_quick_launch_items(reg, &cfg, ""))
-                })
-            });
+            let items = tool_list_data(|reg, cfg| build_quick_launch_items(reg, cfg, ""));
             if let Some(items) = items {
                 quick_launch::open_with_items(items);
             }
         }
         AppAction::QuickLaunchQueryChanged => {
             let query = quick_launch::current_query();
-            let config_opt = RUNTIME.with(|slot| slot.borrow().as_ref().map(|rt| rt.config.clone()));
-            let items = config_opt.and_then(|cfg| {
-                REGISTRY.with(|reg_slot| {
-                    reg_slot
-                        .borrow()
-                        .as_ref()
-                        .map(|reg| build_quick_launch_items(reg, &cfg, &query))
-                })
-            });
+            let items = tool_list_data(|reg, cfg| build_quick_launch_items(reg, cfg, &query));
             if let Some(items) = items {
                 quick_launch::update_filtered_items(items);
             }
@@ -837,17 +838,9 @@ fn refresh_main_window() {
         return;
     }
     let query = main_window::current_query();
-    let cfg_opt = RUNTIME.with(|slot| slot.borrow().as_ref().map(|rt| rt.config.clone()));
-    let data = cfg_opt.and_then(|cfg| {
-        REGISTRY.with(|reg_slot| {
-            reg_slot
-                .borrow()
-                .as_ref()
-                .map(|reg| build_main_window_items(reg, &cfg, &query))
-        })
-    });
+    let data = tool_list_data(|reg, cfg| build_main_window_items(reg, cfg, &query));
     if let Some((items, filtered)) = data {
-        main_window::refresh_items(items, filtered);
+        main_window::refresh_items(Some(items), filtered);
     }
 }
 
