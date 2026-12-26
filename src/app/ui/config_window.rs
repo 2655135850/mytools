@@ -5,8 +5,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor, SetTextColor,
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor,
+    SetTextColor,
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -173,6 +174,10 @@ impl ConfigWindowState {
         let combo_class = to_wide("COMBOBOX");
         let hinstance = module_handle();
         for (idx, spec) in self.specs.iter().enumerate() {
+            if matches!(spec.kind, SettingKind::Unavailable) {
+                self.values.remove(spec.key);
+                continue;
+            }
             if let SettingKind::Text { .. }
             | SettingKind::Secret
             | SettingKind::EditableSelect { .. } = spec.kind
@@ -309,7 +314,11 @@ impl ConfigWindowState {
 
     fn row_height_for(&self, kind: &SettingKind) -> i32 {
         match kind {
-            SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
+            SettingKind::Unavailable
+            | SettingKind::Toggle
+            | SettingKind::ToggleSelect { .. }
+            | SettingKind::Hotkey { .. }
+            | SettingKind::Select { .. } => {
                 let height = if self.target == Some(ConfigTarget::AppCore) { 62 } else { 72 };
                 scale(height, self.dpi)
             }
@@ -343,19 +352,32 @@ impl ConfigWindowState {
             };
 
             let (primary_ctrl, secondary_ctrl) = match spec.kind {
-                SettingKind::Toggle => {
+                SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
                     let tw = scale(42, self.dpi);
                     let th = scale(24, self.dpi);
                     let top = row_rect.top + (h - th) / 2;
-                    (
+                    let toggle = RECT {
+                        left: row_rect.right - scale(14, self.dpi) - tw,
+                        top,
+                        right: row_rect.right - scale(14, self.dpi),
+                        bottom: top + th,
+                    };
+                    // 收起下拉框时一并移除命中区域，开关位置始终固定。
+                    let value = self.values.get(spec.key).unwrap_or(&spec.default);
+                    let show_select = matches!(spec.kind, SettingKind::ToggleSelect { .. })
+                        && matches!(value, SettingValue::Bool(true));
+                    let select = show_select.then(|| {
+                        let height = scale(30, self.dpi);
+                        let top = row_rect.top + (h - height) / 2;
+                        let right = toggle.left - scale(8, self.dpi);
                         RECT {
-                            left: row_rect.right - scale(14, self.dpi) - tw,
+                            left: right - scale(132, self.dpi),
                             top,
-                            right: row_rect.right - scale(14, self.dpi),
-                            bottom: top + th,
-                        },
-                        None,
-                    )
+                            right,
+                            bottom: top + height,
+                        }
+                    });
+                    (toggle, select)
                 }
                 SettingKind::Hotkey { .. } => {
                     let ctrl_h = scale(30, self.dpi);
@@ -376,7 +398,7 @@ impl ConfigWindowState {
                     };
                     (pill_rc, Some(clear_rc))
                 }
-                SettingKind::Select { .. } => {
+                SettingKind::Select { .. } | SettingKind::Unavailable => {
                     let ctrl_h = scale(30, self.dpi);
                     let ctrl_w = scale(150, self.dpi);
                     let top = row_rect.top + (h - ctrl_h) / 2;
@@ -545,6 +567,9 @@ impl ConfigWindowState {
             if row.row_rect.bottom < vp.top || row.row_rect.top > vp.bottom {
                 continue;
             }
+            if matches!(self.specs[row.spec_idx].kind, SettingKind::Unavailable) {
+                continue;
+            }
             if pt_in_rect(row.primary_ctrl, x, y) {
                 return HoverTarget::RowPrimary(row.spec_idx);
             }
@@ -555,6 +580,32 @@ impl ConfigWindowState {
             }
         }
         HoverTarget::None
+    }
+
+    fn selected_value(&self, idx: usize) -> &str {
+        let spec = &self.specs[idx];
+        let (key, fallback) = match spec.kind {
+            SettingKind::ToggleSelect { select_key, options } => {
+                (select_key, options.first().map_or("", |item| item.value))
+            }
+            _ => match &spec.default {
+                SettingValue::Select(value) => (spec.key, value.as_str()),
+                _ => (spec.key, ""),
+            },
+        };
+        match self.values.get(key) {
+            Some(SettingValue::Select(value)) => value,
+            _ => fallback,
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if self.recording_key.take().is_some() {
+            self.status_message = None;
+            unsafe { KillTimer(self.hwnd, TIMER_RECORD_RHOLD) };
+        }
+        self.recording_allow_mouse = false;
+        self.recording_rdown_mods = None;
     }
 
     fn paint(&self, hdc: HDC) {
@@ -579,6 +630,11 @@ impl ConfigWindowState {
         // 中部滚动设置项
         let vp = self.body_viewport();
         let (rows, content_h) = self.compute_rows();
+        let paint_select = |idx, options: &[SelectOption], rect, target| {
+            let value = self.selected_value(idx);
+            let label = options.iter().find(|o| o.value == value).map_or(value, |o| o.label);
+            draw_select(dc, rect, label, self.hover == target, self.dpi, &self.fonts);
+        };
         for row in &rows {
             if row.row_rect.bottom < vp.top || row.row_rect.top > vp.bottom {
                 continue;
@@ -593,7 +649,11 @@ impl ConfigWindowState {
             );
 
             let text_right = match spec.kind {
-                SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
+                SettingKind::ToggleSelect { .. } => {
+                    row.secondary_ctrl.unwrap_or(row.primary_ctrl).left - scale(10, self.dpi)
+                }
+                SettingKind::Unavailable | SettingKind::Toggle
+                | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
                     row.primary_ctrl.left - scale(10, self.dpi)
                 }
                 SettingKind::Text { .. }
@@ -644,9 +704,23 @@ impl ConfigWindowState {
             // 按控件类型渲染
             let val = self.values.get(spec.key).unwrap_or(&spec.default);
             match &spec.kind {
-                SettingKind::Toggle => {
+                SettingKind::Unavailable => {
+                    if let SettingValue::Text(status) = &spec.default {
+                        draw_text(
+                            dc, status, row.primary_ctrl, self.fonts.caption, TEXT_SECONDARY,
+                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                        );
+                    }
+                }
+                SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
                     let on = matches!(val, SettingValue::Bool(true));
                     draw_toggle(dc, row.primary_ctrl, on, self.dpi);
+                    if let SettingKind::ToggleSelect { options, .. } = spec.kind
+                        && let Some(rect) = row.secondary_ctrl
+                    {
+                        let target = HoverTarget::RowSecondary(row.spec_idx);
+                        paint_select(row.spec_idx, options, rect, target);
+                    }
                 }
                 SettingKind::Hotkey { allow_mouse } => {
                     let is_recording = self.recording_key.as_deref() == Some(spec.key);
@@ -717,17 +791,8 @@ impl ConfigWindowState {
                     }
                 }
                 SettingKind::Select { options } => {
-                    let cur_val = match val {
-                        SettingValue::Select(s) => s.as_str(),
-                        _ => "",
-                    };
-                    let label = options
-                        .iter()
-                        .find(|o| o.value == cur_val)
-                        .map(|o| o.label)
-                        .unwrap_or(cur_val);
-                    let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
-                    draw_select(dc, row.primary_ctrl, label, hovered, self.dpi, &self.fonts);
+                    let target = HoverTarget::RowPrimary(row.spec_idx);
+                    paint_select(row.spec_idx, options, row.primary_ctrl, target);
                 }
                 SettingKind::EditableSelect { .. } => {
                     if let Some(btn) = row.secondary_ctrl {
@@ -1367,15 +1432,10 @@ unsafe extern "system" fn wnd_proc(
                 if vk == VK_ESCAPE as u32 {
                     CONFIG_STATE.with(|slot| {
                         if let Some(state) = slot.borrow_mut().as_mut() {
-                            state.recording_key = None;
-                            state.recording_allow_mouse = false;
-                            state.recording_rdown_mods = None;
+                            state.stop_recording();
                             state.suppress_next_syschar = false;
                         }
                     });
-                    unsafe {
-                        KillTimer(hwnd, TIMER_RECORD_RHOLD);
-                    }
                     post_action(AppAction::SetHotkeyCapture(false));
                     unsafe {
                         InvalidateRect(hwnd, ptr::null(), 0);
@@ -1725,27 +1785,45 @@ unsafe extern "system" fn wnd_proc(
                 let was_recording = state.recording_key.is_some();
                 state.expand_when_ready = None;
                 let hit = state.hit_test(x, y);
+                let select_popup = |state: &mut ConfigWindowState, idx: usize, anchor: RECT| {
+                    let spec = &state.specs[idx];
+                    let (key, options) = match spec.kind {
+                        SettingKind::Select { options } => (spec.key, options),
+                        SettingKind::ToggleSelect { select_key, options } => (select_key, options),
+                        _ => return ClickOutcome::None,
+                    };
+                    state.stop_recording();
+                    ClickOutcome::SelectPopup {
+                        key: key.to_string(),
+                        anchor,
+                        options,
+                        current: state.selected_value(idx).to_owned(),
+                        stop_capture: was_recording,
+                    }
+                };
                 match hit {
                     HoverTarget::SaveBtn => {
-                        state.recording_key = None;
-                        state.recording_allow_mouse = false;
-                        state.recording_rdown_mods = None;
+                        state.stop_recording();
                         ClickOutcome::Save
                     }
                     HoverTarget::CancelBtn => ClickOutcome::Cancel,
                     HoverTarget::ResetBtn => {
                         state.clear_choices(None);
                         for spec in &state.specs {
+                            if matches!(spec.kind, SettingKind::Unavailable) {
+                                continue;
+                            }
                             state.values.insert(spec.key.to_string(), spec.default.clone());
+                            if let SettingKind::ToggleSelect { select_key, .. } = spec.kind {
+                                state.values.remove(select_key);
+                            }
                             if let (SettingValue::Text(v), Some(&edit_hwnd)) =
                                 (&spec.default, state.text_edits.get(spec.key))
                             {
                                 set_window_text(edit_hwnd, v);
                             }
                         }
-                        state.recording_key = None;
-                        state.recording_allow_mouse = false;
-                        state.recording_rdown_mods = None;
+                        state.stop_recording();
                         state.status_message = Some(("已还原默认值，点击“保存”生效".to_string(), false));
                         if was_recording {
                             ClickOutcome::RedrawWithCapture(false)
@@ -1756,12 +1834,14 @@ unsafe extern "system" fn wnd_proc(
                     HoverTarget::RowPrimary(idx) => {
                         let (rows, _) = state.compute_rows();
                         let row_rc = rows[idx].primary_ctrl;
-                        let key = state.specs[idx].key.to_string();
+                        let key = state.specs[idx].key;
                         match &state.specs[idx].kind {
-                            SettingKind::Toggle => {
-                                let cur = matches!(state.values.get(&key), Some(SettingValue::Bool(true)));
-                                state.values.insert(key, SettingValue::Bool(!cur));
-                                state.recording_key = None;
+                            SettingKind::Unavailable => ClickOutcome::None,
+                            SettingKind::Toggle | SettingKind::ToggleSelect { .. } => {
+                                let value = state.values.get(key).unwrap_or(&state.specs[idx].default);
+                                let cur = matches!(value, SettingValue::Bool(true));
+                                state.values.insert(key.into(), SettingValue::Bool(!cur));
+                                state.stop_recording();
                                 state.status_message = None;
                                 if was_recording {
                                     ClickOutcome::RedrawWithCapture(false)
@@ -1770,13 +1850,11 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                             SettingKind::Hotkey { allow_mouse } => {
-                                if state.recording_key.as_deref() == Some(key.as_str()) {
-                                    state.recording_key = None;
-                                    state.recording_allow_mouse = false;
-                                    state.recording_rdown_mods = None;
+                                if state.recording_key.as_deref() == Some(key) {
+                                    state.stop_recording();
                                     ClickOutcome::RedrawWithCapture(false)
                                 } else {
-                                    state.recording_key = Some(key);
+                                    state.recording_key = Some(key.into());
                                     state.recording_allow_mouse = *allow_mouse;
                                     state.recording_rdown_mods = None;
                                     state.status_message = Some((
@@ -1791,22 +1869,9 @@ unsafe extern "system" fn wnd_proc(
                                     ClickOutcome::RedrawWithCapture(true)
                                 }
                             }
-                            SettingKind::Select { options } => {
-                                state.recording_key = None;
-                                let current = match state.values.get(&key) {
-                                    Some(SettingValue::Select(s)) => s.clone(),
-                                    _ => String::new(),
-                                };
-                                ClickOutcome::SelectPopup {
-                                    key,
-                                    anchor: row_rc,
-                                    options,
-                                    current,
-                                    stop_capture: was_recording,
-                                }
-                            }
+                            SettingKind::Select { .. } => select_popup(state, idx, row_rc),
                             SettingKind::ReadOnlyPath => {
-                                let dir = match state.values.get(&key) {
+                                let dir = match state.values.get(key) {
                                     Some(SettingValue::ReadOnlyPath(p)) => {
                                         let pb = PathBuf::from(p);
                                         pb.parent().map(PathBuf::from).unwrap_or(pb)
@@ -1819,6 +1884,12 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     HoverTarget::RowSecondary(idx) => {
+                        if let SettingKind::ToggleSelect { .. } = state.specs[idx].kind {
+                            let Some(anchor) = state.compute_rows().0[idx].secondary_ctrl else {
+                                return ClickOutcome::None;
+                            };
+                            return select_popup(state, idx, anchor);
+                        }
                         let key = state.specs[idx].key.to_string();
                         if matches!(state.specs[idx].kind, SettingKind::EditableSelect { .. }) {
                             state.refresh_choices(idx);
@@ -1827,9 +1898,7 @@ unsafe extern "system" fn wnd_proc(
                             state
                                 .values
                                 .insert(key, SettingValue::Hotkey(String::new()));
-                            state.recording_key = None;
-                            state.recording_allow_mouse = false;
-                            state.recording_rdown_mods = None;
+                            state.stop_recording();
                             state.status_message = None;
                             if was_recording {
                                 ClickOutcome::RedrawWithCapture(false)
@@ -1842,9 +1911,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     HoverTarget::None => {
                         if was_recording {
-                            state.recording_key = None;
-                            state.recording_allow_mouse = false;
-                            state.recording_rdown_mods = None;
+                            state.stop_recording();
                             ClickOutcome::RedrawWithCapture(false)
                         } else {
                             ClickOutcome::None
@@ -1887,6 +1954,7 @@ unsafe extern "system" fn wnd_proc(
                 } => {
                     if stop_capture {
                         post_action(AppAction::SetHotkeyCapture(false));
+                        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
                     }
                     super::select::open(hwnd, anchor, options, &current, move |chosen| {
                         CONFIG_STATE.with_borrow_mut(|slot| {
@@ -1966,6 +2034,125 @@ mod tests {
                 assert_eq!(values["show_settings_on_relaunch"], SettingValue::Bool(true));
             });
         }
+        destroy();
+    }
+
+    #[test]
+    fn unavailable_startup_stays_visible_and_reset_does_not_submit_it() {
+        use crate::app::config::{CoreSettings, app_setting_specs, extract_app_setting_values};
+        ensure_created(ptr::null_mut()).unwrap();
+        let path = PathBuf::from("config.json");
+        let (hwnd, reset) = CONFIG_STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.load(
+                ConfigTarget::AppCore,
+                String::new(),
+                String::new(),
+                app_setting_specs(&path, None),
+                extract_app_setting_values(&CoreSettings::default(), &path, None),
+            );
+            let (rows, _) = state.compute_rows();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(state.specs[0].label, "开机自启动");
+            let status = rows[0].primary_ctrl;
+            assert_eq!(state.hit_test(status.left + 5, status.top + 5), HoverTarget::None);
+            assert_eq!(state.max_scroll(), 0);
+            (state.hwnd, state.footer_buttons().0)
+        });
+        let pt = (reset.left + 5) | ((reset.top + 5) << 16);
+        unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
+        CONFIG_STATE.with_borrow(|slot| {
+            let values = slot.as_ref().unwrap().collect_values_with_edits();
+            assert!(!values.contains_key("auto_start"));
+            assert!(values.contains_key("main_window_hotkey"));
+        });
+        destroy();
+    }
+
+    #[test]
+    fn release_startup_switch_controls_the_privilege_picker_without_saving() {
+        use crate::app::config::{
+            CoreSettings, app_setting_specs, apply_app_setting_values, extract_app_setting_values,
+            startup_setting,
+        };
+        use crate::app::startup::Registration::{Administrator, Current, Missing};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_RETURN};
+        use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
+
+        ensure_created(ptr::null_mut()).unwrap();
+        let path = PathBuf::from("config.json");
+        let mut specs = app_setting_specs(&path, Some(Missing));
+        // 在隐藏窗口加载正式版首行，整个测试只读写窗口内的草稿。
+        specs[0] = startup_setting(Missing, true);
+        let values = extract_app_setting_values(&CoreSettings::default(), &path, Some(Missing));
+        let (hwnd, toggle, reset) = CONFIG_STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.load(ConfigTarget::AppCore, String::new(), String::new(), specs, values);
+            let (rows, _) = state.compute_rows();
+            assert_eq!(rows.len(), 5);
+            assert!(rows[0].secondary_ctrl.is_none());
+            (state.hwnd, rows[0].primary_ctrl, state.footer_buttons().0)
+        });
+        let click = |rect: RECT| {
+            let pt = (rect.left + 5) | ((rect.top + 5) << 16);
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
+        };
+        let key = |vk: u16| {
+            let msg = MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: vk as usize,
+                ..unsafe { std::mem::zeroed() }
+            };
+            assert!(crate::app::ui::select::filter(&msg));
+        };
+        let mode = || CONFIG_STATE.with_borrow(|slot| {
+            let values = slot.as_ref().unwrap().collect_values_with_edits();
+            apply_app_setting_values(&mut CoreSettings::default(), &values).unwrap().unwrap()
+        });
+
+        click(toggle);
+        assert_eq!(mode(), Current);
+        let (picker, hotkey) = CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            let (rows, _) = state.compute_rows();
+            let picker = rows[0].secondary_ctrl.unwrap();
+            assert!(picker.right < toggle.left);
+            assert_eq!(state.max_scroll(), 0);
+            let hit = state.hit_test(picker.left + 5, picker.top + 5);
+            assert_eq!(hit, HoverTarget::RowSecondary(0));
+            (picker, rows[1].primary_ctrl)
+        });
+        click(picker);
+        key(VK_END);
+        key(VK_RETURN);
+        assert_eq!(mode(), Administrator);
+        click(hotkey);
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert!(state.recording_key.is_some() && state.status_message.is_some());
+        });
+        click(picker);
+        key(VK_HOME);
+        key(VK_ESCAPE);
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert!(state.recording_key.is_none() && state.status_message.is_none());
+            assert!(!state.recording_allow_mouse && state.recording_rdown_mods.is_none());
+        });
+        assert_eq!(mode(), Administrator);
+        click(toggle);
+        assert_eq!(mode(), Missing);
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert_eq!(state.hit_test(picker.left + 5, picker.top + 5), HoverTarget::None);
+        });
+        click(toggle);
+        assert_eq!(mode(), Administrator);
+        click(reset);
+        assert_eq!(mode(), Missing);
+        click(toggle);
+        assert_eq!(mode(), Current);
         destroy();
     }
 

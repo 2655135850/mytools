@@ -263,40 +263,32 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(src, dst).map_err(|e| format!("替换配置文件失败：{e}"))
 }
 
-fn startup_setting(registration: Registration, release: bool) -> (SettingSpec, SettingValue) {
-    let other = registration == Registration::Other;
-    let mut spec = SettingSpec {
+const STARTUP_PRIVILEGE: &str = "startup_privilege";
+
+pub(super) fn startup_setting(registration: Registration, release: bool) -> SettingSpec {
+    SettingSpec {
         key: "auto_start",
         label: "开机自启动",
-        description: if other {
-            "已有不同的启动命令，开启后将替换此启动项"
+        description: if registration == Registration::Other {
+            "普通权限会替换其他路径的启动项"
+        } else if release {
+            "登录后按所选权限启动整个工具箱"
         } else {
             "当前用户登录 Windows 后自动运行并驻留托盘"
         },
-        kind: SettingKind::Toggle,
+        kind: if release {
+            SettingKind::ToggleSelect {
+                select_key: STARTUP_PRIVILEGE,
+                options: &[
+                    SelectOption { value: "normal", label: "普通权限" },
+                    SelectOption { value: "admin", label: "管理员权限" },
+                ],
+            }
+        } else {
+            SettingKind::Toggle
+        },
         default: SettingValue::Bool(false),
-    };
-    if !release {
-        return (spec, SettingValue::Bool(registration.enabled()));
     }
-    spec.label = "登录启动方式";
-    spec.description = if other {
-        "普通权限将替换已有的其他启动项"
-    } else {
-        "管理员权限适用于整个工具箱"
-    };
-    spec.kind = SettingKind::Select { options: &[
-        SelectOption { value: "off", label: "关闭" },
-        SelectOption { value: "normal", label: "普通权限" },
-        SelectOption { value: "admin", label: "管理员权限" },
-    ] };
-    spec.default = SettingValue::Select("off".into());
-    let value = match registration {
-        Registration::Administrator => "admin",
-        Registration::Current => "normal",
-        _ => "off",
-    };
-    (spec, SettingValue::Select(value.into()))
 }
 
 /// 生成 App 本体设置的声明式配置项，与所有内置工具共用同一套统一配置窗口。
@@ -305,11 +297,18 @@ pub(super) fn app_setting_specs(
     startup: Option<Registration>,
 ) -> Vec<SettingSpec> {
     let default = CoreSettings::default();
-    let mut specs = Vec::with_capacity(5);
-    if let Some(registration) = startup {
-        specs.push(startup_setting(registration, !cfg!(debug_assertions)).0);
-    }
-    specs.extend([
+    let startup = match startup {
+        Some(registration) => startup_setting(registration, !cfg!(debug_assertions)),
+        None => SettingSpec {
+            key: "auto_start",
+            label: "开机自启动",
+            description: "无法读取启动项，请重新打开设置",
+            kind: SettingKind::Unavailable,
+            default: SettingValue::Text("暂不可用".into()),
+        },
+    };
+    vec![
+        startup,
         SettingSpec {
             key: "main_window_hotkey",
             label: "呼出主界面触发",
@@ -338,8 +337,7 @@ pub(super) fn app_setting_specs(
             kind: SettingKind::ReadOnlyPath,
             default: SettingValue::ReadOnlyPath(config_path.display().to_string()),
         },
-    ]);
-    specs
+    ]
 }
 
 /// 只用当前账户和程序路径的注册状态回显，避免沿用从其他设备复制的设置。
@@ -350,7 +348,11 @@ pub(super) fn extract_app_setting_values(
 ) -> BTreeMap<String, SettingValue> {
     let mut map = BTreeMap::new();
     if let Some(registration) = startup {
-        map.insert("auto_start".into(), startup_setting(registration, !cfg!(debug_assertions)).1);
+        map.insert("auto_start".into(), SettingValue::Bool(registration.enabled()));
+        // 只有已注册的管理员任务才回显高权限。普通启动使用下拉框首项。
+        if registration == Registration::Administrator {
+            map.insert(STARTUP_PRIVILEGE.into(), SettingValue::Select("admin".into()));
+        }
     }
     map.insert(
         "main_window_hotkey".to_string(),
@@ -378,13 +380,12 @@ pub(super) fn apply_app_setting_values(
 ) -> Result<Option<Registration>, String> {
     let requested = match values.get("auto_start") {
         None => None,
-        Some(SettingValue::Bool(true)) => Some(Registration::Current),
         Some(SettingValue::Bool(false)) => Some(Registration::Missing),
-        Some(SettingValue::Select(value)) => Some(match value.as_str() {
-            "off" => Registration::Missing,
-            "normal" => Registration::Current,
-            "admin" => Registration::Administrator,
-            _ => return Err("无效的登录启动方式".into()),
+        Some(SettingValue::Bool(true)) => Some(match values.get(STARTUP_PRIVILEGE) {
+            None => Registration::Current,
+            Some(SettingValue::Select(value)) if value == "normal" => Registration::Current,
+            Some(SettingValue::Select(value)) if value == "admin" => Registration::Administrator,
+            _ => return Err("无效的自启动权限".into()),
         }),
         _ => return Err("无效的登录启动设置".into()),
     };
@@ -630,7 +631,8 @@ mod tests {
         let specs = app_setting_specs(file, Some(Registration::Missing));
         assert_eq!(specs[0].key, "auto_start");
         assert_eq!(specs[0].default, SettingValue::Bool(false));
-        assert!(matches!(specs[0].kind, SettingKind::Toggle));
+        let debug = startup_setting(Registration::Missing, false);
+        assert!(matches!(debug.kind, SettingKind::Toggle));
         let on = extract_app_setting_values(&core, file, Some(Registration::Current));
         assert_eq!(on["auto_start"], SettingValue::Bool(true));
         core.auto_start = true;
@@ -638,27 +640,48 @@ mod tests {
             let values = extract_app_setting_values(&core, file, Some(state));
             assert_eq!(values["auto_start"], SettingValue::Bool(false));
         }
-        assert!(!app_setting_specs(file, None).iter().any(|s| s.key == "auto_start"));
+        let unavailable = app_setting_specs(file, None);
+        assert_eq!(unavailable[0].key, "auto_start");
+        assert!(matches!(unavailable[0].kind, SettingKind::Unavailable));
         let values = extract_app_setting_values(&core, file, None);
         assert!(!values.contains_key("auto_start"));
         assert_eq!(values["config_path"], SettingValue::ReadOnlyPath(file.display().to_string()));
     }
 
     #[test]
-    fn release_login_selection_uses_system_state_and_only_saves_an_enable_flag() {
+    fn release_login_switch_uses_system_state_and_only_saves_an_enable_flag() {
         use Registration::*;
         let mut core = CoreSettings::default();
-        for (actual, expected) in [(Missing, Missing), (Other, Missing), (Current, Current), (Administrator, Administrator)] {
-            let (spec, current) = startup_setting(actual, true);
-            assert!(matches!(spec.kind, SettingKind::Select { options } if options.len() == 3));
-            let values = BTreeMap::from([(spec.key.to_owned(), current)]);
+        for (actual, expected) in [
+            (Missing, Missing),
+            (Other, Missing),
+            (Current, Current),
+            (Administrator, Administrator),
+        ] {
+            let spec = startup_setting(actual, true);
+            assert_eq!(spec.label, "开机自启动");
+            assert_eq!(spec.default, SettingValue::Bool(false));
+            let SettingKind::ToggleSelect { select_key, options } = spec.kind else {
+                panic!("正式版应提供自启动开关和权限选择");
+            };
+            assert_eq!(select_key, STARTUP_PRIVILEGE);
+            assert_eq!(options.iter().map(|o| o.value).collect::<Vec<_>>(), ["normal", "admin"]);
+            let values = extract_app_setting_values(&core, Path::new("config.json"), Some(actual));
+            assert_eq!(values[spec.key], SettingValue::Bool(expected.enabled()));
             assert_eq!(apply_app_setting_values(&mut core, &values).unwrap(), Some(expected));
             assert_eq!(core.auto_start, expected.enabled());
         }
-        let empty = BTreeMap::new();
-        assert_eq!(apply_app_setting_values(&mut core, &empty).unwrap(), None);
-        let bad = BTreeMap::from([("auto_start".into(), SettingValue::Select("unknown".into()))]);
-        assert!(apply_app_setting_values(&mut core, &bad).is_err());
+        assert!(serde_json::to_value(&core).unwrap().get(STARTUP_PRIVILEGE).is_none());
+        let mut values = BTreeMap::from([
+            ("auto_start".into(), SettingValue::Bool(false)),
+            (STARTUP_PRIVILEGE.into(), SettingValue::Select("admin".into())),
+        ]);
+        assert_eq!(apply_app_setting_values(&mut core, &values).unwrap(), Some(Missing));
+        values.remove("auto_start");
+        assert_eq!(apply_app_setting_values(&mut core, &values).unwrap(), None);
+        values.insert("auto_start".into(), SettingValue::Bool(true));
+        values.insert(STARTUP_PRIVILEGE.into(), SettingValue::Select("unknown".into()));
+        assert!(apply_app_setting_values(&mut core, &values).is_err());
     }
 
     #[test]
