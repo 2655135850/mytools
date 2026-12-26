@@ -53,7 +53,7 @@ Get-ChildItem -LiteralPath .\dist -Force
 
 验证 `dist` 仅有 `mytools.exe`。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
 
-只分发 `dist\mytools.exe`，不附带图标、密钥、配置、构建缓存或安装程序。发布版使用[当前用户的漫游配置目录](../02-app/01-design.md)，不读取项目内的 `.dev\config.json`。打包后不自动运行或安装。
+只分发 `dist\mytools.exe`，不附带图标、密钥、配置、待办数据、构建缓存或安装程序。发布版使用[当前用户的漫游配置目录](../02-app/01-design.md)，不读取项目内的 `.dev\config.json` 和 `.dev\tasks.json`。打包后不自动运行或安装。
 
 单独试运行发布版前，先从托盘退出研发版。两个版本共用单实例互斥体。普通权限的重复启动可能无法唤醒管理员实例的设置窗，此时从已有托盘打开设置。可用 `Get-Process -Name mytools -ErrorAction SilentlyContinue | Select-Object Id, Path` 核对运行路径。
 
@@ -61,7 +61,7 @@ Get-ChildItem -LiteralPath .\dist -Force
 
 仓库的 [`.cargo/config.toml`](../../.cargo/config.toml) 指定 `.dev\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
 
-核对构建目录后，按需运行 `cargo clean`。保留同级的 `.dev\config.json` 和项目启动文件 `target\mytools.exe`。不要整体删除 `.dev\` 或将 `target\` 作为清理目标。
+核对构建目录后，按需运行 `cargo clean`。保留同级的 `.dev\config.json`、`.dev\tasks.json` 和项目启动文件 `target\mytools.exe`。不要整体删除 `.dev\` 或将 `target\` 作为清理目标。
 
 研发阶段允许将配置目录放在项目外。调试版从项目 `target\mytools.exe` 的实际位置定位 `.dev\config.json`，移动仓库无需为配置路径重新构建。独立运行时的目录规则见[主体设计](../02-app/01-design.md)。遇到配置写入被拒绝时，核对设置页显示的实际路径、写入权限和目录完整性标签，程序和构建缓存仍须留在项目内。
 

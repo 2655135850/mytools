@@ -47,7 +47,7 @@
 ### 仓库与当前状态
 
 - 项目为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 `mytools` 单二进制 crate，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
-- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。
+- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。[待办管理](docs/09-todo/01-tasks.md)支持从文字和图片创建草稿，通过托盘发送到期通知。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
 ### 目录分工
@@ -63,8 +63,9 @@
 | `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
 | `src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [src/file_search/mod.rs](src/file_search/mod.rs) · `FileSearch`, `shutdown` |
 | `src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [src/memory_cleaner/mod.rs](src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
+| `src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [src/todo/mod.rs](src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
-| `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |
+| `.dev/` | 本机配置 `config.json`、待办数据 `tasks.json` 和 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置和待办 |
 | `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |
 | `dist/` | 用户明确要求打包时生成的单文件发布目录，仅保留 `mytools.exe` | Git 忽略，见[单文件打包](docs/01-development/01-build.md#单文件打包) |
 
@@ -97,7 +98,7 @@
 
 1. **单一入口**。项目 `target\` 只保留实际的 `mytools.exe`。不放快捷方式、缓存、其他版本或备份，不从 Cargo 中间目录启动程序。
 2. **更新与清理**。替换前核实并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。只清理已确认的项目构建产物，禁止将 `.dev\` 整体或 `target\` 作为清理目标。
-3. **上线版本由用户单独维护**。日常研发默认不打包。未经明确要求，不执行 `cargo build --release`，不生成分发包，不安装、发布或覆盖上线版本。个人配置、凭据及构建缓存不得随程序分发。
+3. **上线版本由用户单独维护**。日常研发默认不打包。未经明确要求，不执行 `cargo build --release`，不生成分发包，不安装、发布或覆盖上线版本。个人配置、待办数据、凭据及构建缓存不得随程序分发。
 4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --release --locked`。成功后仅将项目内 `.dev\build\release\mytools.exe` 复制到 `dist\mytools.exe`。核对文件哈希、嵌入图标和目录内容。打包不替换 `target\` 研发入口，不自动运行发布版、注册自启动或写入用户配置。
 
 ## 技能索引

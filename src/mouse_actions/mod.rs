@@ -5,6 +5,7 @@ mod selection;
 mod target;
 mod window_pin;
 pub(crate) use actions::reveal;
+pub(crate) use selection::Source as SelectionSource;
 
 use crate::app::module::{LaunchContext, SettingSpec, ToolMeta, ToolModule};
 use crate::app::{clipboard, config::ToolConfig};
@@ -82,6 +83,9 @@ impl ToolModule for MouseActions {
         let mut actions = actions::enabled(ctx.tool_config);
         if !crate::ai::enabled() {
             actions.retain(|a| !a.online());
+        }
+        if !crate::app::tool_enabled("todo") {
+            actions.retain(|a| !matches!(a.icon, actions::Icon::Todo));
         }
         if !crate::app::tool_enabled("file_search") {
             actions.retain(|a| !a.searches_folder() && !a.searches_clipboard_folder());

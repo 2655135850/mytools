@@ -72,7 +72,7 @@ pub fn copy_text_async(image: Image) -> Result<(), String> {
         .map_err(|e| format!("无法启动文字识别：{e}"))
 }
 
-struct WindowsOcr;
+pub(crate) struct WindowsOcr;
 
 type Raw = *mut c_void;
 type Hr = i32;

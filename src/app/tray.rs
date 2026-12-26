@@ -2,7 +2,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, MF_SEPARATOR, MF_STRING,
@@ -18,12 +19,51 @@ const TRAY_UID: u32 = 1;
 const CMD_OPEN_SETTINGS: u32 = 1001;
 const CMD_OPEN_QUICK_LAUNCH: u32 = 1002;
 const CMD_EXIT: u32 = 1003;
+const CMD_TODO: u32 = 1004;
+
+/// 使用已有托盘图标投递 Windows 通知，不创建常驻提醒窗口。
+pub(crate) fn notify(hwnd: HWND, title: &str, body: &str) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = TRAY_UID;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    write_notice(&mut data.szInfoTitle, title);
+    write_notice(&mut data.szInfo, body);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+}
+
+fn write_notice(dst: &mut [u16], text: &str) {
+    let mut used = 0;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if used + ch.len_utf16() >= dst.len() {
+            break;
+        }
+        used += ch.encode_utf16(&mut dst[used..]).len();
+    }
+    dst[used] = 0;
+}
+
+#[test]
+fn notice_reserves_a_terminator_and_does_not_split_a_surrogate_pair() {
+    let mut buf = [1; 5];
+    write_notice(&mut buf, "审\n核📝中");
+    assert_eq!(String::from_utf16(&buf[..4]).unwrap(), "审核📝");
+    assert_eq!(buf[4], 0);
+    write_notice(&mut buf, "请审核📝");
+    assert_eq!(buf[3], 0);
+}
 
 /// 系统托盘右键菜单命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenSettings,
     OpenQuickLaunch,
+    Todo,
     Exit,
 }
 
@@ -69,6 +109,7 @@ impl TrayIcon {
         hwnd: HWND,
         main_window_trigger: &str,
         quick_launch_trigger: &str,
+        todo_enabled: bool,
     ) -> Option<TrayCommand> {
         let open_label = if main_window_trigger.trim().is_empty() {
             to_wide("打开主设置")
@@ -95,6 +136,9 @@ impl TrayIcon {
                 CMD_OPEN_QUICK_LAUNCH as usize,
                 quick_label.as_ptr(),
             );
+            if todo_enabled {
+                AppendMenuW(menu, MF_STRING, CMD_TODO as usize, to_wide("待办管理").as_ptr());
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, exit_label.as_ptr());
 
@@ -116,6 +160,7 @@ impl TrayIcon {
             match cmd {
                 CMD_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
                 CMD_OPEN_QUICK_LAUNCH => Some(TrayCommand::OpenQuickLaunch),
+                CMD_TODO => Some(TrayCommand::Todo),
                 CMD_EXIT => Some(TrayCommand::Exit),
                 _ => None,
             }

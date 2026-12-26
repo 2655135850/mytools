@@ -15,6 +15,7 @@ use crate::app::mouse_trigger::{self, MouseBinding};
 
 pub const TRIGGER_ID_QUICK_LAUNCH: i32 = 1;
 pub const TRIGGER_ID_MAIN_WINDOW: i32 = 2;
+const TRIGGER_ID_TODO_SELECTION: i32 = 3;
 const TRIGGER_ID_TOOL_BASE: i32 = 100;
 
 /// 支持绑定的鼠标触发类型（含侧键、中键与长按右键）。
@@ -122,6 +123,7 @@ pub fn format_trigger_for_display(raw: &str) -> String {
 pub enum HotkeyAction {
     ShowMainWindow,
     QuickLaunch,
+    TodoSelection,
     LaunchTool(String),
 }
 
@@ -411,6 +413,14 @@ impl HotkeyManager {
             }
         }
 
+        if let Some(todo) = config.tools.get("todo").filter(|t| t.enabled)
+            && let Some(key) = todo.settings.get("selection_hotkey").and_then(|v| v.as_str())
+        {
+            self.register_trigger(
+                hwnd, TRIGGER_ID_TODO_SELECTION, "划选建待办", key,
+                HotkeyAction::TodoSelection, &mut mouse_bindings,
+            );
+        }
         if let Err(err) = mouse_trigger::set_bindings(hwnd, mouse_bindings) {
             for (_, action) in self.registered_mouse.drain() {
                 self.registration_errors.push((action, err.clone()));
@@ -423,6 +433,7 @@ impl HotkeyManager {
         self.registration_errors.iter().find_map(|(action, error)| {
             let owner = match action {
                 HotkeyAction::LaunchTool(id) => Some(id.as_str()),
+                HotkeyAction::TodoSelection => Some("todo"),
                 HotkeyAction::QuickLaunch | HotkeyAction::ShowMainWindow => None,
             };
             (owner == tool_id).then_some(error.as_str())

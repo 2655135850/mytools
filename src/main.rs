@@ -7,6 +7,7 @@ mod file_search;
 mod memory_cleaner;
 mod mouse_actions;
 mod screenshot;
+mod todo;
 
 fn main() {
     app::run();

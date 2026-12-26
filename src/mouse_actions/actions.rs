@@ -75,6 +75,7 @@ pub enum Group {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Todo,
     Translate,
     Pin,
     Save,
@@ -118,6 +119,15 @@ const ACTIONS: &[Action] = &[
         icon: Icon::Name,
         available: |ctx| ctx.selected.is_some(),
         run: |hwnd, ctx| copy_text(hwnd, ctx.selected.as_deref().ok_or("未选中文字")?),
+    },
+    Action {
+        key: "todo_selection",
+        label: "选中文字建待办",
+        description: "将选中的文字带入待办草稿，核对后再保存",
+        group: Group::Text,
+        icon: Icon::Todo,
+        available: |ctx| ctx.selected.is_some(),
+        run: |_, ctx| crate::todo::from_text(ctx.selected.take().ok_or("未选中文字")?),
     },
     Action {
         key: "translate_clipboard",
@@ -203,6 +213,15 @@ const ACTIONS: &[Action] = &[
         icon: Icon::Ocr,
         available: |ctx| ctx.image.is_some(),
         run: |_, ctx| screenshot::recognition::copy_text_async(take_image(ctx)?),
+    },
+    Action {
+        key: "todo_image",
+        label: "图片建待办",
+        description: "先在本机识别剪贴板图片，再填写待办草稿",
+        group: Group::Image,
+        icon: Icon::Todo,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| crate::todo::from_image(take_image(ctx)?),
     },
     Action {
         key: "ai_extract_image",
@@ -415,7 +434,7 @@ mod tests {
             copied_text: Some("之前复制".into()),
             ..Default::default()
         };
-        assert_eq!(keys(&ctx), ["translate", "copy_selected"]);
+        assert_eq!(keys(&ctx), ["translate", "copy_selected", "todo_selection"]);
         ctx.selected = None;
         assert_eq!(keys(&ctx), ["translate_clipboard"]);
         ctx.items = sample().into();
@@ -441,7 +460,7 @@ mod tests {
             .filter(|a| (a.available)(&ctx))
             .map(|a| a.key)
             .collect::<Vec<_>>();
-        assert_eq!(keys, ["pin_image", "ocr_image", "ai_extract_image"]);
+        assert_eq!(keys, ["pin_image", "ocr_image", "todo_image", "ai_extract_image"]);
         assert_eq!(take_image(&mut ctx).unwrap().pixels, [1, 2, 3, 255]);
         assert!(take_image(&mut ctx).is_err());
     }

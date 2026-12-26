@@ -610,8 +610,9 @@ impl Menu {
                 fill_round_rect(dc, rect(19, 0, 30, 2), s(1), TEXT, None);
                 fill_rect(dc, rect(24, 2, 25, 7), TEXT);
             }
-            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai => {
+            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai | Icon::Todo => {
                 let (label, color) = match icon {
+                    Icon::Todo => ("办", rgb(19, 134, 103)),
                     Icon::Pin => ("贴", rgb(36, 123, 211)),
                     Icon::Save => ("存", rgb(47, 146, 108)),
                     Icon::Ocr => ("文", rgb(21, 140, 150)),
@@ -875,14 +876,16 @@ mod tests {
         let m = build(None, true);
         assert!(m.title.contains("3 × 1"));
         assert_eq!(m.image_header, Some(22));
-        assert_eq!(m.rows.len(), 5);
+        assert_eq!(m.rows.len(), 6);
         assert_eq!(m.rows.iter().filter(|r| r.separator).count(), 1);
-        assert!(m.rows[3].separator && m.rows[3].action.online());
+        assert!(matches!(m.rows[3].action.icon, Icon::Todo));
+        assert!(m.rows[4].separator && m.rows[4].action.online());
         let local = build(Some("选中文字".into()), false);
-        assert_eq!(local.rows.len(), 4);
-        assert!(local.rows[1].separator && local.rows[1].action.uses_image());
+        assert_eq!(local.rows.len(), 6);
+        assert!(matches!(local.rows[1].action.icon, Icon::Todo));
+        assert!(local.rows[2].separator && local.rows[2].action.uses_image());
         let y = local.image_header.unwrap();
-        assert!(y > local.rows[0].rect.bottom && y < local.rows[1].rect.top);
+        assert!(y > local.rows[1].rect.bottom && y < local.rows[2].rect.top);
         assert!(local.rows.iter().all(|r| !r.action.online()));
     }
 

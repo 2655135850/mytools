@@ -64,6 +64,8 @@ pub enum AppAction {
     ShowQuickLaunch,
     QuickLaunchQueryChanged,
     LaunchTool(String, Option<(i32, i32)>),
+    TodoSelection,
+    TodoReminder,
     Ai(crate::ai::Request),
     ConfigSaved {
         target: ConfigTarget,
@@ -175,16 +177,17 @@ pub fn run() {
     RUNTIME.with(|slot| {
         *slot.borrow_mut() = Some(runtime);
     });
+    configure_todo();
     if restarting {
         post_action(AppAction::LaunchTool("memory_cleaner".into(), None));
     }
 
-    // 标准 Win32 消息循环：纯后台常驻，空闲时零 CPU 轮询。
+    // 工具窗口按需创建，后台工作由事件和按需启用的计时器唤醒。
     // SAFETY: 标准线程消息泵。
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            if ui::select::filter(&msg) {
+            if ui::select::filter(&msg) || crate::todo::handle_key(&msg) {
                 continue;
             }
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
@@ -210,7 +213,47 @@ fn build_registry() -> ModuleRegistry {
     registry.register(crate::clipboard_history::ClipboardHistory);
     registry.register(crate::file_search::FileSearch);
     registry.register(crate::memory_cleaner::MemoryCleaner);
+    registry.register(crate::todo::Todo);
     registry
+}
+
+fn configure_todo() {
+    let snapshot = RUNTIME.with_borrow(|rt| {
+        rt.as_ref().map(|rt| (rt.host_hwnd, rt.config_dir.clone(), rt.config.tool_config("todo")))
+    });
+    if let Some((host, dir, config)) = snapshot {
+        crate::todo::configure(host, &dir, &config);
+    }
+}
+
+#[test]
+fn tray_reminder_click_queues_the_todo_list() {
+    use windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+    unsafe {
+        host_wnd_proc(ptr::null_mut(), WM_TRAY_ICON, 1, NIN_BALLOONUSERCLICK as isize);
+    }
+    assert!(matches!(
+        ACTION_QUEUE.with_borrow_mut(|queue| queue.pop_front()),
+        Some(AppAction::TodoReminder)
+    ));
+}
+
+#[test]
+fn todo_is_available_without_reserving_any_global_shortcut() {
+    let registry = build_registry();
+    let mut cfg = config::AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let todo = cfg.tool_config("todo");
+    assert!(todo.enabled && todo.quick_launch && todo.hotkey.is_empty());
+    assert_eq!(todo.settings["selection_hotkey"], "");
+    assert_eq!(todo.settings["reminders"], true);
+    for query in ["待办", "代办", "todo", "daiban"] {
+        let items = build_quick_launch_items(&registry, &cfg, query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "todo");
+    }
+    cfg.tools.get_mut("todo").unwrap().enabled = false;
+    assert!(build_quick_launch_items(&registry, &cfg, "todo").is_empty());
 }
 
 #[test]
@@ -610,6 +653,16 @@ fn execute_action(action: AppAction) {
                 show_info_message(main_window::hwnd(), "mytools · 启动模块失败", &err);
             }
         }
+        AppAction::TodoSelection => {
+            if tool_enabled("todo") && let Err(err) = crate::todo::capture_selection() {
+                show_info_message(main_window::hwnd(), "划选建待办", &err);
+            }
+        }
+        AppAction::TodoReminder => {
+            if tool_enabled("todo") && let Err(err) = crate::todo::open_reminders() {
+                show_info_message(main_window::hwnd(), "待办提醒", &err);
+            }
+        }
         AppAction::Ai(request) => crate::ai::run(request),
         AppAction::ConfigSaved { target, values } => {
             handle_config_save(target, values);
@@ -644,11 +697,14 @@ fn execute_action(action: AppAction) {
                 })
             });
             if let Some((host_hwnd, main_hint, quick_hint)) = menu_ctx
-                && let Some(cmd) = TrayIcon::show_context_menu(host_hwnd, &main_hint, &quick_hint)
+                && let Some(cmd) = TrayIcon::show_context_menu(
+                    host_hwnd, &main_hint, &quick_hint, tool_enabled("todo"),
+                )
             {
                 match cmd {
                     TrayCommand::OpenSettings => post_action(AppAction::ShowMainWindow),
                     TrayCommand::OpenQuickLaunch => post_action(AppAction::ShowQuickLaunch),
+                    TrayCommand::Todo => post_action(AppAction::LaunchTool("todo".into(), None)),
                     TrayCommand::Exit => post_action(AppAction::Exit),
                 }
             }
@@ -752,6 +808,9 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
 
     refresh_main_window();
 
+    if result.is_ok() && matches!(&target, ConfigTarget::Tool(id) if id == "todo") {
+        configure_todo();
+    }
     if result.is_ok()
         && matches!(&target, ConfigTarget::Tool(id) if id == "file_search")
     {
@@ -791,6 +850,7 @@ fn destroy_icon_safe(icon: HICON) {
 }
 
 fn shutdown_runtime() {
+    crate::todo::shutdown();
     crate::file_search::shutdown();
     crate::clipboard_history::shutdown(HOST_HWND.get());
     crate::ai::close_if_active();
@@ -823,6 +883,7 @@ fn dispatch_trigger_id(id: i32, point: Option<(i32, i32)>) {
         match hk_action {
             HotkeyAction::ShowMainWindow => post_action(AppAction::ShowMainWindow),
             HotkeyAction::QuickLaunch => post_action(AppAction::ToggleQuickLaunch),
+            HotkeyAction::TodoSelection => post_action(AppAction::TodoSelection),
             HotkeyAction::LaunchTool(tool_id) => post_action(AppAction::LaunchTool(tool_id, point)),
         }
     }
@@ -850,6 +911,9 @@ unsafe extern "system" fn host_wnd_proc(
         WM_TRAY_ICON => {
             let mouse_event = (lparam & 0xFFFF) as u32;
             match mouse_event {
+                windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
+                    post_action(AppAction::TodoReminder);
+                }
                 WM_LBUTTONDBLCLK => post_action(AppAction::ShowMainWindow),
                 WM_RBUTTONUP | WM_CONTEXTMENU => post_action(AppAction::ShowTrayMenu),
                 _ => {}
@@ -870,6 +934,9 @@ unsafe extern "system" fn host_wnd_proc(
             0
         }
         WM_TIMER => {
+            if crate::todo::timer(wparam) {
+                return 0;
+            }
             if wparam == TIMER_ID_RHOLD {
                 if let Some((id, point)) = mouse_trigger::on_host_rhold_timer(hwnd) {
                     dispatch_trigger_id(id, Some(point));
