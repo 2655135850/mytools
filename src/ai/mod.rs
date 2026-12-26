@@ -1,4 +1,5 @@
 mod http;
+mod language;
 mod models;
 mod preview;
 mod result;
@@ -24,31 +25,13 @@ const PROVIDERS: &[SelectOption] = &[
         label: "OpenAI",
     },
 ];
-const LANGUAGES: &[SelectOption] = &[
-    SelectOption {
-        value: "auto",
-        label: "中英互译",
-    },
-    SelectOption {
-        value: "zh-Hans",
-        label: "简体中文",
-    },
-    SelectOption {
-        value: "en",
-        label: "英语",
-    },
-    SelectOption {
-        value: "ja",
-        label: "日语",
-    },
-];
 
 impl ToolModule for Assistant {
     fn meta(&self) -> ToolMeta {
         ToolMeta {
             id: "ai",
             name: "AI 助手",
-            description: "截图识字、图片翻译与选中文字翻译",
+            description: "截图识字、图片与选中文字多语言翻译",
             keywords: &["翻译", "文字", "识别", "api", "openai", "deepseek"],
             supports_quick_launch: false,
             default_quick_launch: false,
@@ -81,10 +64,12 @@ impl ToolModule for Assistant {
             },
             SettingSpec {
                 key: "language",
-                label: "翻译目标",
-                description: "中英互译时，中文译英，其余译中",
-                kind: SettingKind::Select { options: LANGUAGES },
-                default: SettingValue::Select("auto".into()),
+                label: "目标语言",
+                description: "自动检测。互译时中译英，其余译中",
+                kind: SettingKind::Select {
+                    options: language::TARGETS,
+                },
+                default: SettingValue::Select(language::SMART.value.into()),
             },
             key("deepseek_key", "DeepSeek API Key"),
             key("openai_key", "OpenAI API Key"),
@@ -164,6 +149,17 @@ impl Request {
         }
     }
 
+    fn execute(&self, config: &ToolConfig, target: &str) -> Result<String, String> {
+        let client = Client::new(config)?;
+        match self {
+            Self::Extract(img) => client.recognize(img),
+            Self::TranslateImage(img) => client.translate(img, target),
+            Self::TranslateText(text) => {
+                client.complete(&language::prompt(target), Value::String(text.clone()))
+            }
+        }
+    }
+
     fn title(&self) -> &'static str {
         match self {
             Self::Extract(_) => "AI 提取文字",
@@ -190,18 +186,7 @@ pub fn run(request: Request) {
         .find(|p| p.value == provider)
         .map_or("AI", |p| p.label);
     let title = format!("{}  ·  {name}", request.title());
-    let start = result::show(&title, request, move |request| {
-        let client = Client::new(&config)?;
-        let language = setting(&config, "language");
-        match request {
-            Request::Extract(img) => client.recognize(img),
-            Request::TranslateImage(img) => client.translate(img, language),
-            Request::TranslateText(text) => {
-                client.complete(translation_prompt(language), Value::String(text.clone()))
-            }
-        }
-    });
-    if let Err(err) = start {
+    if let Err(err) = result::show(&title, request, config) {
         app::ui::show_info_message(std::ptr::null_mut(), "AI 助手", &err)
     }
 }
@@ -339,15 +324,6 @@ fn parse_response(bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-fn translation_prompt(language: &str) -> &'static str {
-    match language {
-        "zh-Hans" => "将所有文字翻译为简体中文。",
-        "en" => "将所有文字翻译为英语。",
-        "ja" => "将所有文字翻译为日语。",
-        _ => "将所有文字翻译为简体中文。如果原文主要为中文，则翻译为英语。",
-    }
-}
-
 impl ImageRecognizer for Client {
     fn recognize(&self, image: &Image) -> Result<String, String> {
         self.image(
@@ -359,7 +335,7 @@ impl ImageRecognizer for Client {
 
 impl ImageTranslator for Client {
     fn translate(&self, image: &Image, target_language: &str) -> Result<String, String> {
-        self.image(translation_prompt(target_language), image)
+        self.image(&language::prompt(target_language), image)
     }
 }
 
@@ -374,6 +350,52 @@ mod tests {
         let mut app = AppConfig::default();
         app.ensure_tool_defaults(&registry);
         app.tool_config("ai")
+    }
+
+    #[test]
+    fn text_and_image_targets_share_the_saved_choice_and_provider_instructions() {
+        let cfg = defaults();
+        assert_eq!(setting(&cfg, "language"), "auto");
+        let specs = Assistant.config_specs();
+        let mut values = extract_tool_setting_values(&cfg, &specs);
+        let mut next = cfg.clone();
+        for target in language::TARGETS {
+            let selection = SettingValue::Select(target.value.into());
+            values.insert("language".into(), selection.clone());
+            apply_tool_setting_values(&mut next, &values, false);
+            Assistant.prepare_save(&mut next, &cfg).unwrap();
+            assert_eq!(
+                extract_tool_setting_values(&next, &specs)["language"],
+                selection
+            );
+        }
+        let img = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        };
+        for openai in [true, false] {
+            let client = Client {
+                host: if openai {
+                    "api.openai.com"
+                } else {
+                    "api.deepseek.com"
+                },
+                path: "",
+                model: "test".into(),
+                key: String::new(),
+            };
+            let prompt = language::prompt(setting(&next, "language"));
+            for content in [json!("Bonjour 世界"), image_content(&img, openai).unwrap()] {
+                let payload = client.payload(&prompt, content);
+                let instruction = if openai {
+                    &payload["instructions"]
+                } else {
+                    &payload["messages"][0]["content"]
+                };
+                assert!(instruction.as_str().unwrap().starts_with(&prompt));
+            }
+        }
     }
 
     #[test]
@@ -404,7 +426,7 @@ mod tests {
             let client = Client::new(conf).unwrap();
             assert_eq!(client.host, host);
             assert_eq!(client.key, key);
-            let payload = client.payload(translation_prompt("auto"), json!("selected text"));
+            let payload = client.payload(&language::prompt("auto"), json!("selected text"));
             assert!(!payload.to_string().contains(key));
             if host == "api.openai.com" {
                 assert_eq!(client.path, "/v1/responses");

@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBS_AUTOHSCROLL, CBS_DROPDOWN, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect,
     GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW, IsChild, IsWindowVisible, KillTimer,
-    LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE,
+    LoadCursorW, MF_CHECKED, MF_MENUBARBREAK, MF_STRING, MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE,
     SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -724,39 +724,7 @@ impl ConfigWindowState {
                         .map(|o| o.label)
                         .unwrap_or(cur_val);
                     let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
-                    fill_round_rect(
-                        dc,
-                        row.primary_ctrl,
-                        scale(6, self.dpi),
-                        if hovered { BG_HOVER } else { BG_WINDOW },
-                        Some(BORDER_STRONG),
-                    );
-                    draw_text(
-                        dc,
-                        label,
-                        RECT {
-                            left: row.primary_ctrl.left + scale(10, self.dpi),
-                            top: row.primary_ctrl.top,
-                            right: row.primary_ctrl.right - scale(22, self.dpi),
-                            bottom: row.primary_ctrl.bottom,
-                        },
-                        self.fonts.caption,
-                        TEXT_PRIMARY,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                    draw_text(
-                        dc,
-                        "▾",
-                        RECT {
-                            left: row.primary_ctrl.right - scale(20, self.dpi),
-                            top: row.primary_ctrl.top,
-                            right: row.primary_ctrl.right - scale(6, self.dpi),
-                            bottom: row.primary_ctrl.bottom,
-                        },
-                        self.fonts.caption,
-                        TEXT_SECONDARY,
-                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-                    );
+                    draw_select(dc, row.primary_ctrl, label, hovered, self.dpi, &self.fonts);
                 }
                 SettingKind::EditableSelect { .. } => {
                     if let Some(btn) = row.secondary_ctrl {
@@ -1182,7 +1150,55 @@ pub fn destroy() {
     }
 }
 
-fn show_select_popup(hwnd: HWND, anchor_rc: RECT, options: &[SelectOption], current: &str) -> Option<String> {
+pub(crate) fn draw_select(
+    dc: HDC,
+    rect: RECT,
+    label: &str,
+    hovered: bool,
+    dpi: u32,
+    fonts: &FontSet,
+) {
+    fill_round_rect(
+        dc,
+        rect,
+        scale(6, dpi),
+        if hovered { BG_HOVER } else { BG_WINDOW },
+        Some(BORDER_STRONG),
+    );
+    draw_text(
+        dc,
+        label,
+        RECT {
+            left: rect.left + scale(10, dpi),
+            top: rect.top,
+            right: rect.right - scale(22, dpi),
+            bottom: rect.bottom,
+        },
+        fonts.caption,
+        TEXT_PRIMARY,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    draw_text(
+        dc,
+        "▾",
+        RECT {
+            left: rect.right - scale(20, dpi),
+            top: rect.top,
+            right: rect.right - scale(6, dpi),
+            bottom: rect.bottom,
+        },
+        fonts.caption,
+        TEXT_SECONDARY,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+pub(crate) fn show_select_popup(
+    hwnd: HWND,
+    anchor_rc: RECT,
+    options: &[SelectOption],
+    current: &str,
+) -> Option<String> {
     // SAFETY: 在下拉框正下方弹出原生极简选择菜单并返回选中项。
     unsafe {
         let menu = CreatePopupMenu();
@@ -1192,6 +1208,10 @@ fn show_select_popup(hwnd: HWND, anchor_rc: RECT, options: &[SelectOption], curr
         for (idx, opt) in options.iter().enumerate() {
             let label_w = to_wide(opt.label);
             let mut flags = MF_STRING;
+            // 长列表分列，缩放较大时也能直接看到常用选项。
+            if idx > 0 && idx % 10 == 0 {
+                flags |= MF_MENUBARBREAK;
+            }
             if opt.value == current {
                 flags |= MF_CHECKED;
             }

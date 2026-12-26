@@ -12,14 +12,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
-use super::{Request, preview::Preview};
-use crate::app::{self, clipboard, theme::*, ui::*};
+use super::{Request, language, preview::Preview, setting};
+use crate::app::{self, clipboard, config::ToolConfig, module::SelectOption, theme::*, ui::*};
 
 const READY: u32 = WM_APP + 71;
 const COPIED: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
+    Language,
     Settings,
     Compare,
     Close,
@@ -32,6 +33,8 @@ struct Panel {
     edit: HWND,
     original: HWND,
     request: Arc<Request>,
+    config: ToolConfig,
+    target: SelectOption,
     fonts: FontSet,
     dpi: u32,
     receiver: mpsc::Receiver<Result<String, String>>,
@@ -69,11 +72,43 @@ impl Panel {
     }
 
     fn hit(&self, pt: POINT) -> Option<Action> {
-        self.layout()
+        let layout = self.layout();
+        if self.can_switch() && pt_in_rect(layout.language, pt.x, pt.y) {
+            return Some(Action::Language);
+        }
+        layout
             .buttons
             .into_iter()
             .find(|(_, r)| pt_in_rect(*r, pt.x, pt.y))
             .map(|(a, _)| a)
+    }
+
+    fn can_switch(&self) -> bool {
+        self.result.is_some() && !matches!(&*self.request, Request::Extract(_))
+    }
+
+    fn retranslate(
+        &mut self,
+        target: SelectOption,
+        active: Option<&ToolConfig>,
+    ) -> Result<Option<HWND>, String> {
+        if !self.can_switch() || target == self.target {
+            return Ok(None);
+        }
+        if active != Some(&self.config) {
+            return Err("AI 设置已更改，请重新发起翻译".into());
+        }
+        self.receiver = start(
+            self.hwnd,
+            Arc::clone(&self.request),
+            self.config.clone(),
+            target,
+        )?;
+        self.target = target;
+        self.result = None;
+        self.copied = false;
+        self.hover = None;
+        Ok(Some(self.edit))
     }
 
     fn paint(&self, target: HDC) {
@@ -110,9 +145,14 @@ impl Panel {
                 BORDER_LIGHT,
             );
             if let Some(image) = self.request.image() {
+                let label = if matches!(&*self.request, Request::TranslateImage(_)) {
+                    "原图  ·  自动检测"
+                } else {
+                    "原图"
+                };
                 heading(
                     r,
-                    &format!("原图   {} × {}", image.width, image.height),
+                    &format!("{label}   {} × {}", image.width, image.height),
                     TEXT_PRIMARY,
                 );
                 fill_round_rect(dc, r, s(6), BG_HOVER, Some(BORDER_LIGHT));
@@ -130,7 +170,7 @@ impl Panel {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             } else {
-                heading(r, "原文", TEXT_PRIMARY);
+                heading(r, "原文  ·  自动检测", TEXT_PRIMARY);
             }
         }
         let (label, color) = match &self.result {
@@ -141,7 +181,19 @@ impl Panel {
             }
             _ => ("译文", TEXT_PRIMARY),
         };
-        heading(layout.output, label, color);
+        let mut header = layout.output;
+        if self.can_switch() {
+            header.right = layout.language.left - s(6);
+            config_window::draw_select(
+                dc,
+                layout.language,
+                self.target.label,
+                self.hover == Some(Action::Language),
+                self.dpi,
+                &self.fonts,
+            );
+        }
+        heading(header, label, color);
         draw_buttons(
             dc,
             &layout,
@@ -159,6 +211,7 @@ struct Layout {
     area: RECT,
     source: RECT,
     output: RECT,
+    language: RECT,
     buttons: Vec<(Action, RECT)>,
 }
 
@@ -181,6 +234,12 @@ impl Layout {
             bottom: area.bottom - s(84),
             ..output
         };
+        let language = RECT {
+            left: output.right - s(114),
+            right: output.right,
+            top: s(7),
+            bottom: s(35),
+        };
         let button = |left, right| RECT {
             left,
             right,
@@ -202,6 +261,7 @@ impl Layout {
             area,
             source,
             output,
+            language,
             buttons,
         }
     }
@@ -220,6 +280,7 @@ fn draw_buttons(
     draw_line(dc, 0, y, layout.area.right, y, BORDER_LIGHT);
     for &(action, r) in &layout.buttons {
         let label = match action {
+            Action::Language => continue,
             Action::Settings => "AI 设置",
             Action::Compare => {
                 if compare {
@@ -278,11 +339,26 @@ fn line_breaks(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-pub(super) fn show(
-    title: &str,
-    request: Request,
-    work: impl FnOnce(&Request) -> Result<String, String> + Send + 'static,
-) -> Result<(), String> {
+fn start(
+    hwnd: HWND,
+    request: Arc<Request>,
+    config: ToolConfig,
+    target: SelectOption,
+) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+    let (send, receiver) = mpsc::channel();
+    let dest = hwnd as isize;
+    thread::Builder::new()
+        .name("ai-request".into())
+        .spawn(move || {
+            if send.send(request.execute(&config, target.value)).is_ok() {
+                unsafe { PostMessageW(dest as HWND, READY, 0, 0) };
+            }
+        })
+        .map_err(|_| "无法启动 AI 请求")?;
+    Ok(receiver)
+}
+
+pub(super) fn show(title: &str, request: Request, config: ToolConfig) -> Result<(), String> {
     close();
     unsafe {
         let class = WNDCLASSEXW {
@@ -363,7 +439,12 @@ pub(super) fn show(
             }
             edit
         };
-        let edit = create("正在处理，请稍候…");
+        let target = language::target(setting(&config, "language"));
+        let edit = if matches!(&request, Request::Extract(_)) {
+            create("正在提取文字…")
+        } else {
+            create(&format!("正在翻译（{}）…", target.label))
+        };
         let original = match &request {
             Request::TranslateText(text) => create(&line_breaks(text)),
             _ => ptr::null_mut(),
@@ -372,14 +453,21 @@ pub(super) fn show(
             DestroyWindow(hwnd);
             return Err("无法创建文字视图".into());
         }
-        let (send, receiver) = mpsc::channel();
-        let dest = hwnd as isize;
         let request = Arc::new(request);
+        let receiver = match start(hwnd, Arc::clone(&request), config.clone(), target) {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                DestroyWindow(hwnd);
+                return Err(err);
+            }
+        };
         PANEL.replace(Some(Panel {
             hwnd,
             edit,
             original,
-            request: Arc::clone(&request),
+            request,
+            config,
+            target,
             fonts,
             dpi,
             receiver,
@@ -394,18 +482,6 @@ pub(super) fn show(
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(edit);
-        if thread::Builder::new()
-            .name("ai-request".into())
-            .spawn(move || {
-                if send.send(work(&request)).is_ok() {
-                    PostMessageW(dest as HWND, READY, 0, 0);
-                }
-            })
-            .is_err()
-        {
-            close();
-            return Err("无法启动 AI 请求".into());
-        }
     }
     Ok(())
 }
@@ -446,8 +522,50 @@ fn arrange() {
     }
 }
 
+fn choose_language() {
+    let Some((hwnd, anchor, current, request)) = PANEL.with_borrow(|slot| {
+        let p = slot.as_ref()?;
+        p.can_switch().then(|| {
+            (
+                p.hwnd,
+                p.layout().language,
+                p.target,
+                Arc::clone(&p.request),
+            )
+        })
+    }) else {
+        return;
+    };
+    let Some(code) =
+        config_window::show_select_popup(hwnd, anchor, language::TARGETS, current.value)
+    else {
+        return;
+    };
+    let target = language::target(&code);
+    // 原生菜单有嵌套消息循环，返回时可能已打开另一张图或修改了服务商。
+    let change = PANEL.with_borrow_mut(|slot| {
+        let Some(p) = slot else { return Ok(None) };
+        if !Arc::ptr_eq(&p.request, &request) || p.target != current {
+            return Ok(None);
+        }
+        p.retranslate(target, app::tool_config("ai").as_ref())
+    });
+    match change {
+        Ok(Some(edit)) => {
+            set_window_text(edit, &format!("正在重新翻译（{}）…", target.label));
+            unsafe {
+                KillTimer(hwnd, COPIED);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+        }
+        Err(err) => show_info_message(hwnd, "重新翻译", &err),
+        Ok(None) => {}
+    }
+}
+
 fn invoke(action: Action) {
     match action {
+        Action::Language => choose_language(),
         Action::Settings => {
             close();
             app::post_action(app::AppAction::OpenToolConfig("ai".into()));
@@ -719,6 +837,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_reuses_the_source_and_never_changes_saved_settings() {
+        use crate::screenshot::recognition::Image;
+        let image = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+        };
+        // 无密钥的测试配置使工作线程在本机返回，绝不调用生成接口。
+        let mut config = ToolConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.settings.insert("provider".into(), "openai".into());
+        config.settings.insert("language".into(), "en".into());
+        for req in [
+            Request::TranslateText("Hello こんにちは".into()),
+            Request::TranslateImage(image.clone()),
+            Request::Extract(image.clone()),
+        ] {
+            let request = Arc::new(req);
+            let mut p = Panel {
+                hwnd: ptr::null_mut(),
+                edit: ptr::null_mut(),
+                original: ptr::null_mut(),
+                request: Arc::clone(&request),
+                config: config.clone(),
+                target: language::target("en"),
+                fonts: FontSet::new(96),
+                dpi: 96,
+                receiver: mpsc::channel().1,
+                result: Some(Ok("previous result".into())),
+                compare: false,
+                preview: Preview::default(),
+                hover: Some(Action::Language),
+                pressed: None,
+                copied: true,
+            };
+            let next = language::target("fr");
+            assert_eq!(p.retranslate(p.target, Some(&config)), Ok(None));
+            if matches!(&*request, Request::Extract(_)) {
+                assert_eq!(p.retranslate(next, Some(&config)), Ok(None));
+                continue;
+            }
+            assert!(p.retranslate(next, Some(&ToolConfig::default())).is_err());
+            assert!(p.text().is_some());
+            assert!(p.retranslate(next, Some(&config)).unwrap().is_some());
+            assert!(Arc::ptr_eq(&request, &p.request));
+            assert_eq!(p.target, next);
+            assert_eq!(p.config, config);
+            assert!(!p.copied && !p.compare && p.result.is_none());
+            assert_eq!(
+                p.retranslate(language::target("de"), Some(&config)),
+                Ok(None)
+            );
+            let reply = p
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(reply.unwrap_err().contains("API Key"));
+        }
+    }
+
+    #[test]
     fn only_successful_results_offer_copy_and_layout_has_no_overlap() {
         for dpi in [96, 120, 144, 192] {
             for ready in [false, true] {
@@ -730,6 +911,9 @@ mod tests {
                 };
                 let view = Layout::new(area, dpi, true, ready);
                 assert!(view.source.right < view.output.left);
+                assert!(view.language.bottom < view.output.top);
+                assert!(view.language.left >= view.output.left + scale(76, dpi));
+                assert!(view.language.right <= view.output.right);
                 for (i, (action, r)) in view.buttons.iter().enumerate() {
                     assert!(r.left >= 0 && r.right <= area.right && r.top > view.output.bottom);
                     for (_, prev) in &view.buttons[..i] {
@@ -756,7 +940,7 @@ mod tests {
             let dc = canvas.as_ref().unwrap().hdc;
             SetBkMode(dc, OPAQUE as i32);
             SetBkColor(dc, BG_SURFACE);
-            for dpi in [96, 144] {
+            for dpi in [96, 120, 144] {
                 let fonts = FontSet::new(dpi);
                 let area = RECT {
                     left: 0,
@@ -766,9 +950,23 @@ mod tests {
                 };
                 let layout = Layout::new(area, dpi, true, true);
                 let buffer = DoubleBuffer::new(dc, area.right, area.bottom).unwrap();
+                let width = layout.language.right - layout.language.left - scale(32, dpi);
+                for lang in language::TARGETS {
+                    assert!(measure_text_width(dc, lang.label, fonts.caption) <= width);
+                }
+                config_window::draw_select(
+                    buffer.hdc,
+                    layout.language,
+                    "印度尼西亚语",
+                    false,
+                    dpi,
+                    &fonts,
+                );
                 draw_buttons(buffer.hdc, &layout, dpi, &fonts, true, false, None);
                 buffer.present(dc);
-                for &(action, button) in &layout.buttons {
+                let mut buttons = layout.buttons;
+                buttons.push((Action::Language, layout.language));
+                for (action, button) in buttons {
                     if matches!(action, Action::Settings | Action::Compare) {
                         continue;
                     }

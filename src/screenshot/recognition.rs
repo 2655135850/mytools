@@ -13,7 +13,7 @@ pub trait ImageRecognizer {
     fn recognize(&self, image: &Image) -> Result<String, String>;
 }
 
-/// 目标语言使用 BCP-47 标签或 auto 中英互译。
+/// 自动识别原文语言，目标使用 BCP 47 语言标签或 auto 智能互译。
 pub trait ImageTranslator {
     fn translate(&self, image: &Image, target_language: &str) -> Result<String, String>;
 }
