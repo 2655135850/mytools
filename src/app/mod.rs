@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::app::config::{
     AppConfig, apply_app_setting_values, apply_tool_setting_values, app_setting_specs,
     extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_config_dir,
-    CONFIG_FILE_NAME, save_atomic, sync_auto_start, tool_setting_specs,
+    CONFIG_FILE_NAME, save_atomic, tool_setting_specs,
 };
 use crate::app::hotkey::{
     HotkeyAction, HotkeyManager, format_trigger_for_display, parse_trigger,
@@ -573,14 +573,9 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
             };
 
             let mut next_config = rt.config.clone();
-            let mut need_sync_auto_start = None;
-
             match &target {
                 ConfigTarget::AppCore => {
                     apply_app_setting_values(&mut next_config.app, &values);
-                    if next_config.app.auto_start != rt.config.app.auto_start {
-                        need_sync_auto_start = Some(next_config.app.auto_start);
-                    }
                 }
                 ConfigTarget::Tool(tool_id) => {
                     let Some(module) = registry.find_by_id(tool_id) else {
@@ -593,8 +588,9 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
             }
 
             save_atomic(&rt.config_path, &next_config)?;
-            if let Some(auto_start) = need_sync_auto_start
-                && let Err(err) = sync_auto_start(auto_start)
+            #[cfg(not(debug_assertions))]
+            if next_config.app.auto_start != rt.config.app.auto_start
+                && let Err(err) = config::sync_auto_start(next_config.app.auto_start)
             {
                 save_atomic(&rt.config_path, &rt.config)
                     .map_err(|rollback| format!("{err}。恢复配置失败：{rollback}"))?;

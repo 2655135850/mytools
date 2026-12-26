@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+# Project-local development settings and Cargo cache
+/.dev/
 **/*.rs.bk
 *.pdb
 

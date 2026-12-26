@@ -549,7 +549,11 @@ impl MainWindowState {
         );
         draw_text(
             dc,
-            "开机自启 · 全局快捷键 · 配置目录",
+            if cfg!(debug_assertions) {
+                "全局快捷键 · 重复启动 · 配置目录"
+            } else {
+                "开机自启 · 全局快捷键 · 配置目录"
+            },
             RECT {
                 left: btn_rc.left + scale(10, self.dpi),
                 top: btn_rc.top + scale(22, self.dpi),

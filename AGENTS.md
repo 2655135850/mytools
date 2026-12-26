@@ -60,34 +60,36 @@
 | `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
 | `src/mouse_actions/` | 鼠标快捷操作（读取 Shell 选择与复制的地址、注册操作与独立菜单窗口） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
-| `target/` | 本机唯一启动入口，仅保留 `mytools.lnk` | Git 忽略，构建与打包规则见下文 |
+| `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |
+| `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |
 
 两个工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和 `close_if_active` 调用。
 
 ### 硬性开发约束
 
-- **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。除非用户明确要求，无需保留旧接口、适配旧配置或旧数据，也无需编写迁移逻辑或旧版本兼容性测试。
+- **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。确认废弃的旧配置可以删除，保留仍在使用的设置。仅在确有必要时再与用户确认适配范围，默认不保留旧接口、不写迁移逻辑或旧版本兼容性测试。
+- **研发阶段不安装程序**。源码、可执行文件、构建缓存和验证产物都必须留在项目内。不得把程序复制到项目外、创建外部启动入口或注册开机自启。不要为了绕过权限问题把构建目录移到用户目录或修改系统环境。
+- **配置目录允许外置**。研发阶段也可使用项目外的配置目录，例如 `%APPDATA%\mytools\`。该例外只适用于配置，禁止在外部配置目录放置源码、程序或构建缓存。当前研发版使用项目内的 `.dev\config.json`，只读写一份有效配置，原子保存，禁止多处写入或将个人配置纳入 Git。
 - **技术栈与形态**：使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能；目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
 - **严格模块目录管理**：严格遵守“一个模块一个目录”。主体程序位于 `src/app/`，其余工具模块统一与 `app` 同级放在 `src/<模块名>/`。除单 crate 必需的 `src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
 - **范围边界**。当前工具模块为 `src/screenshot/` 和 `src/mouse_actions/`。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
-- **极简配置与界面**：用户区只允许存在唯一规范配置文件 `%APPDATA%\mytools\config.json`，严禁在其他位置产生垃圾配置；本体设置界面与各工具配置界面共用同一套统一配置窗口引擎（`src/app/ui/config_window.rs`）。
+- **统一设置界面**。本体设置与各工具配置共用同一套配置窗口引擎（`src/app/ui/config_window.rs`）。
 
 ### 构建与验证
 
 所有命令均在项目根目录（`c:\Users\SGKJ\Desktop\Pan_Work\Temp\mytools`）执行；`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
 
-本机每个 PowerShell 会话执行 Cargo 命令前，先设置 `$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'`。检查、测试、调试、发布和清理均使用这个独立构建目录。项目所在的 `Temp` 目录带低完整性标签，直接在项目内构建和运行可能导致配置写入失败。
+项目的 `.cargo/config.toml` 将 Cargo 产物放入 `.dev\build\`。构建和清理前核对实际目录，避免终端环境变量或命令行参数覆盖项目配置。
 
 1. 运行 `cargo check` 检查类型。
 2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
-3. 运行 `cargo build` 构建调试版，产物为构建目录内的 `debug\mytools.exe`。重新链接正在运行的版本前从托盘退出。
+3. 运行 `cargo build` 构建调试版。成功后按[构建与验证](docs/01-development/01-build.md)更新项目内的唯一启动文件。
 
 ### 单版本目录与打包规范
 
-1. **项目启动入口**固定为 `target\mytools.lnk`，指向当前使用的可执行文件。项目 `target\` 中不放 Cargo 缓存、调试与发布副本、版本号目录、压缩包或备份。禁止将该目录用作 `cargo clean` 的目标。
-2. **日常开发默认不打包**。调试入口指向独立构建目录的 `debug\mytools.exe`。临时验证目录只用于验证，不作为启动入口。不要从 `build\...\out\` 等中间目录启动或交付。
-3. **仅用户明确要求打包时**运行 `cargo build --release`。唯一发布文件为 `%USERPROFILE%\source\mytools-build\release\mytools.exe`，更新时沿用同名路径。交付实际的 `mytools.exe`，不得把快捷方式、用户配置、凭据或构建缓存一同分发。
-4. **更新与清理**。替换前核实托盘实例路径并正常退出被占用的版本。构建成功后核对文件和启动情况，再将同一个快捷方式指向选定版本。失败时保留可用入口。清理仅限已核实的本项目旧构建产物，保留用户文件和配置。完成后核对 `target\` 内容、快捷方式目标及实际可执行文件路径。
+1. **单一入口**。项目 `target\` 只保留实际的 `mytools.exe`。不放快捷方式、缓存、其他版本或备份，不从 Cargo 中间目录启动程序。
+2. **更新与清理**。替换前核实并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。只清理已确认的项目构建产物，禁止将 `.dev\` 整体或 `target\` 作为清理目标。
+3. **上线版本由用户单独维护**。日常研发默认不打包。未经明确要求，不执行 `cargo build --release`，不生成分发包，不安装、发布或覆盖上线版本。个人配置、凭据及构建缓存不得随程序分发。
 
 ## 技能索引
 

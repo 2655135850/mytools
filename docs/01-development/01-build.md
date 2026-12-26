@@ -10,9 +10,12 @@
 
 ## 2. 常用命令
 
-本机先按下节设置独立构建目录，再从项目根目录执行以下命令。
+在项目根目录执行以下命令。先确认 `target_directory` 和 `build_directory` 均指向项目下的 `.dev\build`，再按需检查、测试或构建。
 
 ```powershell
+# 核对构建路径
+cargo metadata --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
+
 # 静态类型检查
 cargo check
 
@@ -26,27 +29,17 @@ cargo test -- --include-ignored
 cargo build
 ```
 
-仅在用户明确要求打包时执行下方命令。发布文件位置和单版本管理规则见[启动与打包位置](../../README.md#启动与打包位置)。
+调试构建成功后，按[编译与运行](../../README.md#编译与运行)将 `.dev\build\debug\mytools.exe` 移到 `target\mytools.exe`，同名替换旧版本。失败时保留原入口。日常研发默认不打包，上线版本由用户单独维护。
 
-```powershell
-cargo build --release
-```
+## 3. 项目内构建与清理
 
-## 3. 本机独立构建目录
+仓库的 [`.cargo/config.toml`](../../.cargo/config.toml) 指定 `.dev\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
 
-本机的 `Desktop\Pan_Work\Temp` 目录带低完整性标签。直接在该目录生成并运行的可执行文件曾因 `os error 5` 无法写入用户配置。项目内的 `target\mytools.lnk` 只用于启动独立构建目录中的程序。每次新开 PowerShell 时，先执行下方第一行设置构建目录，再按需构建或运行。
+核对构建目录后，按需运行 `cargo clean`。保留同级的 `.dev\config.json` 和项目启动文件 `target\mytools.exe`。不要整体删除 `.dev\` 或将 `target\` 作为清理目标。
 
-```powershell
-$env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE 'source\mytools-build'
-cargo build
-& (Join-Path $env:CARGO_TARGET_DIR 'debug\mytools.exe')
-```
-
-Cargo 在同一目录复用增量产物。后续启动只需最后一行。需要重新链接正在运行的调试版时，先右键托盘选择「退出 mytools」。
-
-若要保留正在运行的托盘实例，可执行 `cargo build --target-dir (Join-Path $env:CARGO_TARGET_DIR 'verify')` 单独验证调试构建。本机使用默认目标即可，显式传入 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
+研发阶段允许将配置目录放在项目外。当前调试版按构建时的项目根目录定位配置，移动仓库后需要重新构建。遇到配置写入被拒绝时，核对设置页显示的实际路径、写入权限和目录完整性标签，程序和构建缓存仍须留在项目内。
 
 ## 4. 运行与调试注意事项
 
 - 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`：运行 `mytools.exe` 时不会弹出控制台黑窗，而执行 `cargo test` 时仍正常输出测试日志。
-- 若正在构建的 `mytools.exe` 已在后台托盘运行，再次执行 `cargo build` 覆盖二进制文件会报 `拒绝访问 (os error 5)`；请先右键系统托盘选择「退出 mytools」后再重新构建。
+- 更新入口时若遇到 `拒绝访问 (os error 5)`，先检查 `target\mytools.exe` 是否仍在运行。右键托盘选择「退出 mytools」后再替换。研发版手动启动，不注册开机自启。

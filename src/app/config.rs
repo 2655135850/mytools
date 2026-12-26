@@ -10,10 +10,11 @@ use crate::app::hotkey::parse_trigger;
 use crate::app::module::{ModuleRegistry, SettingKind, SettingSpec, SettingValue};
 
 pub const CONFIG_VERSION: u32 = 1;
+#[cfg(not(debug_assertions))]
 pub const CONFIG_DIR_NAME: &str = "mytools";
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
-/// 主配置文件根结构，存储于 `%APPDATA%\mytools\config.json`。
+/// 研发版和发布版共用数据结构，各自只访问当前模式的配置文件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -117,7 +118,14 @@ impl AppConfig {
     }
 }
 
-/// 计算用户区唯一配置目录：`%APPDATA%\mytools`。
+/// 研发配置与 Cargo 构建目录同级，清理编译缓存不会清掉个人设置。
+#[cfg(debug_assertions)]
+pub fn resolve_config_dir() -> Result<PathBuf, String> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(".dev"))
+}
+
+/// 仅发布版使用当前用户的漫游配置目录。
+#[cfg(not(debug_assertions))]
 pub fn resolve_config_dir() -> Result<PathBuf, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -244,6 +252,7 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
 pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
     let default = CoreSettings::default();
     vec![
+        #[cfg(not(debug_assertions))]
         SettingSpec {
             key: "auto_start",
             label: "开机自启动",
@@ -275,7 +284,11 @@ pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
         SettingSpec {
             key: "config_path",
             label: "配置文件路径",
-            description: "用户区唯一配置目录，便于备份与手动查看",
+            description: if cfg!(debug_assertions) {
+                "当前使用项目内配置，点击可打开所在目录"
+            } else {
+                "用户区唯一配置目录，便于备份与手动查看"
+            },
             kind: SettingKind::ReadOnlyPath,
             default: SettingValue::ReadOnlyPath(config_path.display().to_string()),
         },
@@ -288,6 +301,7 @@ pub fn extract_app_setting_values(
     config_path: &Path,
 ) -> BTreeMap<String, SettingValue> {
     let mut map = BTreeMap::new();
+    #[cfg(not(debug_assertions))]
     map.insert("auto_start".to_string(), SettingValue::Bool(settings.auto_start));
     map.insert(
         "main_window_hotkey".to_string(),
@@ -313,6 +327,7 @@ pub fn apply_app_setting_values(
     settings: &mut CoreSettings,
     values: &BTreeMap<String, SettingValue>,
 ) {
+    #[cfg(not(debug_assertions))]
     if let Some(SettingValue::Bool(v)) = values.get("auto_start") {
         settings.auto_start = *v;
     }
@@ -457,7 +472,7 @@ fn json_to_setting_value(raw: &Value, default: &SettingValue) -> SettingValue {
 }
 
 /// 同步 Windows 当前用户的开机自启注册表项（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
-#[cfg(windows)]
+#[cfg(all(windows, not(debug_assertions)))]
 pub fn sync_auto_start(enabled: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -537,7 +552,7 @@ pub fn sync_auto_start(enabled: bool) -> Result<(), String> {
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(debug_assertions)))]
 pub fn sync_auto_start(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
@@ -578,6 +593,27 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn development_config_stays_in_project_and_omits_startup_registration() {
+        let dir = resolve_config_dir().unwrap();
+        assert_eq!(dir, Path::new(env!("CARGO_MANIFEST_DIR")).join(".dev"));
+        let file = dir.join(CONFIG_FILE_NAME);
+        assert!(!app_setting_specs(&file).iter().any(|s| s.key == "auto_start"));
+        let mut settings = CoreSettings {
+            auto_start: true,
+            ..CoreSettings::default()
+        };
+        let values = extract_app_setting_values(&settings, &file);
+        assert!(!values.contains_key("auto_start"));
+        assert_eq!(
+            values["config_path"],
+            SettingValue::ReadOnlyPath(file.display().to_string())
+        );
+        apply_app_setting_values(&mut settings, &values);
+        assert!(settings.auto_start, "保留已有值，不在研发版中修改自启设置");
     }
 
     #[test]
@@ -635,7 +671,7 @@ mod tests {
             SettingValue::Hotkey("Ctrl+Space".to_string()),
         );
         apply_app_setting_values(&mut core, &app_vals);
-        assert!(core.auto_start);
+        assert_eq!(core.auto_start, !cfg!(debug_assertions));
         assert_eq!(core.main_window_hotkey, "MouseX2");
         assert_eq!(core.quick_launch_hotkey, "Ctrl+Space");
 
