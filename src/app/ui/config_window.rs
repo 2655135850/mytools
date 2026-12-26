@@ -313,7 +313,8 @@ impl ConfigWindowState {
     fn row_height_for(&self, kind: &SettingKind) -> i32 {
         match kind {
             SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
-                scale(72, self.dpi)
+                let height = if self.target == Some(ConfigTarget::AppCore) { 62 } else { 72 };
+                scale(height, self.dpi)
             }
             SettingKind::Text { .. }
             | SettingKind::Secret
@@ -325,9 +326,14 @@ impl ConfigWindowState {
     fn compute_rows(&self) -> (Vec<RowLayout>, i32) {
         let vp = self.body_viewport();
         let pad_x = scale(16, self.dpi);
-        let gap = scale(8, self.dpi);
-        let mut y = vp.top + scale(12, self.dpi) - self.scroll_y;
-        let mut content_h = scale(12, self.dpi);
+        // 本体设置的五项在同一屏内显示，保留工具页原有的滚动布局。
+        let (gap, pad_y) = if self.target == Some(ConfigTarget::AppCore) {
+            (scale(6, self.dpi), scale(8, self.dpi))
+        } else {
+            (scale(8, self.dpi), scale(12, self.dpi))
+        };
+        let mut y = vp.top + pad_y - self.scroll_y;
+        let mut content_h = pad_y;
         let mut rows = Vec::with_capacity(self.specs.len());
 
         for (idx, spec) in self.specs.iter().enumerate() {
@@ -438,7 +444,7 @@ impl ConfigWindowState {
             content_h += h + gap;
         }
 
-        content_h += scale(12, self.dpi);
+        content_h += pad_y;
         (rows, content_h)
     }
 
@@ -1995,6 +2001,42 @@ mod tests {
     use super::*;
     use crate::app::module::ToolModule;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWindowLongW};
+
+    #[test]
+    fn core_settings_keep_startup_and_config_path_visible_together() {
+        use crate::app::config::{CoreSettings, app_setting_specs, extract_app_setting_values};
+        use crate::app::startup::Registration;
+
+        ensure_created(ptr::null_mut()).unwrap();
+        let path = PathBuf::from("config.json");
+        let startup = Some(Registration::Missing);
+        let (hwnd, button) = CONFIG_STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.load(
+                ConfigTarget::AppCore,
+                "App 本体设置".into(),
+                String::new(),
+                app_setting_specs(&path, startup),
+                extract_app_setting_values(&CoreSettings::default(), &path, startup),
+            );
+            let (rows, _) = state.compute_rows();
+            assert_eq!(state.specs[rows[0].spec_idx].key, "auto_start");
+            assert_eq!(state.specs[rows.last().unwrap().spec_idx].key, "config_path");
+            assert_eq!(state.max_scroll(), 0);
+            (state.hwnd, rows[0].primary_ctrl)
+        });
+        let pt = (button.left + 5) | ((button.top + 5) << 16);
+        for enabled in [true, false] {
+            // 只点击隐藏窗口的开关，不发送保存命令。
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize) };
+            CONFIG_STATE.with_borrow(|slot| {
+                let values = slot.as_ref().unwrap().collect_values_with_edits();
+                assert_eq!(values["auto_start"], SettingValue::Bool(enabled));
+                assert_eq!(values["show_settings_on_relaunch"], SettingValue::Bool(true));
+            });
+        }
+        destroy();
+    }
 
     #[test]
     fn hidden_ai_window_masks_secrets_and_clears_edits_on_close() {

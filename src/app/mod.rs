@@ -3,6 +3,7 @@ pub mod config;
 pub mod hotkey;
 pub mod module;
 pub mod mouse_trigger;
+mod startup;
 pub mod theme;
 pub mod tray;
 pub mod ui;
@@ -79,6 +80,7 @@ struct AppRuntime {
     config_dir: PathBuf,
     config_path: PathBuf,
     config: AppConfig,
+    startup: Option<startup::Registration>,
     load_warning: Option<String>,
     hotkeys: HotkeyManager,
     taskbar_created_msg: u32,
@@ -110,7 +112,9 @@ pub fn run() {
     enable_per_monitor_dpi();
 
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
-    let Some(_instance_guard) = acquire_single_instance(wakeup_msg) else {
+    // 登录启动遇到已有实例时静默退出，仍保留手动重复启动时的唤醒能力。
+    let notify = if startup::is_login_launch() { 0 } else { wakeup_msg };
+    let Some(_instance_guard) = acquire_single_instance(notify) else {
         return;
     };
 
@@ -149,6 +153,7 @@ pub fn run() {
         config_dir,
         config_path,
         config,
+        startup: None,
         load_warning,
         hotkeys,
         taskbar_created_msg,
@@ -245,7 +250,7 @@ impl Drop for MutexGuard {
     }
 }
 
-/// 确保单实例运行；若已有后台实例运行，则通知其按配置唤醒主设置窗口并退出新进程。
+/// 确保单实例运行，只有手动重复启动时才通知已有实例按配置唤醒主窗口。
 fn acquire_single_instance(wakeup_msg: u32) -> Option<MutexGuard> {
     let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
     // SAFETY: 创建会话级命名互斥体判断单实例。
@@ -405,10 +410,12 @@ fn execute_action(action: AppAction) {
             refresh_main_window();
         }
         AppAction::OpenAppConfig => {
+            let registration = startup::registration();
             let payload = RUNTIME.with(|slot| {
-                slot.borrow().as_ref().map(|rt| {
-                    let specs = app_setting_specs(&rt.config_path);
-                    let values = extract_app_setting_values(&rt.config.app, &rt.config_path);
+                slot.borrow_mut().as_mut().map(|rt| {
+                    rt.startup = registration.as_ref().ok().copied();
+                    let specs = app_setting_specs(&rt.config_path, rt.startup);
+                    let values = extract_app_setting_values(&rt.config.app, &rt.config_path, rt.startup);
                     (specs, values)
                 })
             });
@@ -417,11 +424,15 @@ fn execute_action(action: AppAction) {
                     ConfigTarget::AppCore,
                     "App 本体设置 · mytools",
                     "App 本体设置",
-                    "基础驻留行为、全局快捷键与唯一配置目录",
+                    "开机自启动、全局快捷键与配置目录",
                     specs,
                     values,
                 );
-                show_config_warning(None);
+                if let Err(err) = registration {
+                    config_window::set_status(Some((err, true)));
+                } else {
+                    show_config_warning(None);
+                }
             }
         }
         AppAction::OpenToolConfig(tool_id) => {
@@ -615,6 +626,9 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
             match &target {
                 ConfigTarget::AppCore => {
                     apply_app_setting_values(&mut next_config.app, &values);
+                    config::save_app_settings(
+                        &rt.config_path, &rt.config, &next_config, &mut rt.startup, startup::sync,
+                    )?;
                 }
                 ConfigTarget::Tool(tool_id) => {
                     let Some(module) = registry.find_by_id(tool_id) else {
@@ -624,17 +638,8 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
                     let entry = next_config.tools.entry(tool_id.clone()).or_default();
                     apply_tool_setting_values(entry, &values, supports_ql);
                     module.prepare_save(entry, &rt.config.tool_config(tool_id))?;
+                    save_atomic(&rt.config_path, &next_config)?;
                 }
-            }
-
-            save_atomic(&rt.config_path, &next_config)?;
-            #[cfg(not(debug_assertions))]
-            if next_config.app.auto_start != rt.config.app.auto_start
-                && let Err(err) = config::sync_auto_start(next_config.app.auto_start)
-            {
-                save_atomic(&rt.config_path, &rt.config)
-                    .map_err(|rollback| format!("{err}。恢复配置失败：{rollback}"))?;
-                return Err(err);
             }
             rt.config = next_config;
             rt.load_warning = None;

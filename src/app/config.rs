@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app::hotkey::parse_trigger;
+use crate::app::startup::Registration;
 use crate::app::module::{ModuleRegistry, SettingKind, SettingSpec, SettingValue};
 
 pub const CONFIG_VERSION: u32 = 1;
-#[cfg(not(debug_assertions))]
 pub const CONFIG_DIR_NAME: &str = "mytools";
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const SECRET_MASK: &str = "••••••••";
@@ -38,13 +38,13 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CoreSettings {
-    /// 是否随 Windows 开机自启。
+    /// 上次保存的自启动选择。打开设置时以当前用户实际注册项为准。
     pub auto_start: bool,
     /// 呼出主设置界面的触发方式（支持键盘组合键或鼠标侧键/中键/长按右键）。
     pub main_window_hotkey: String,
     /// 无选中时呼出内部模块快捷启动菜单的触发方式（支持组合键或鼠标按钮/侧键）。
     pub quick_launch_hotkey: String,
-    /// 重复启动程序时是否自动唤醒主设置界面。
+    /// 手动重复启动程序时是否自动唤醒主设置界面。
     pub show_settings_on_relaunch: bool,
 }
 
@@ -119,15 +119,29 @@ impl AppConfig {
     }
 }
 
-/// 研发配置与 Cargo 构建目录同级，清理编译缓存不会清掉个人设置。
+/// 只在项目内的调试入口使用 .dev，独立运行时不依赖构建机器的目录。
 #[cfg(debug_assertions)]
-pub fn resolve_config_dir() -> Result<PathBuf, String> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(".dev"))
+fn project_config_dir(exe: &Path) -> Option<PathBuf> {
+    let target = exe.parent()?;
+    let root = target.parent()?;
+    (target.file_name()?.eq_ignore_ascii_case("target")
+        && root.join("Cargo.toml").is_file()
+        && root.join("src/main.rs").is_file())
+        .then(|| root.join(".dev"))
 }
 
-/// 仅发布版使用当前用户的漫游配置目录。
-#[cfg(not(debug_assertions))]
 pub fn resolve_config_dir() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    {
+        let exe = std::env::current_exe().map_err(|err| format!("无法获取当前程序路径：{err}"))?;
+        if let Some(dir) = project_config_dir(&exe) {
+            return Ok(dir);
+        }
+    }
+    roaming_config_dir()
+}
+
+fn roaming_config_dir() -> Result<PathBuf, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::ptr;
@@ -250,17 +264,26 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// 生成 App 本体设置的声明式配置项，与所有内置工具共用同一套统一配置窗口。
-pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
+pub(super) fn app_setting_specs(
+    config_path: &Path,
+    startup: Option<Registration>,
+) -> Vec<SettingSpec> {
     let default = CoreSettings::default();
-    vec![
-        #[cfg(not(debug_assertions))]
-        SettingSpec {
+    let mut specs = Vec::with_capacity(5);
+    if let Some(registration) = startup {
+        specs.push(SettingSpec {
             key: "auto_start",
             label: "开机自启动",
-            description: "随 Windows 登录自动静默驻留后台托盘",
+            description: if registration == Registration::Other {
+                "已有不同的启动命令，开启后将替换此启动项"
+            } else {
+                "当前用户登录 Windows 后自动运行并驻留托盘"
+            },
             kind: SettingKind::Toggle,
             default: SettingValue::Bool(default.auto_start),
-        },
+        });
+    }
+    specs.extend([
         SettingSpec {
             key: "main_window_hotkey",
             label: "呼出主界面触发",
@@ -285,25 +308,24 @@ pub fn app_setting_specs(config_path: &Path) -> Vec<SettingSpec> {
         SettingSpec {
             key: "config_path",
             label: "配置文件路径",
-            description: if cfg!(debug_assertions) {
-                "当前使用项目内配置，点击可打开所在目录"
-            } else {
-                "用户区唯一配置目录，便于备份与手动查看"
-            },
+            description: "点击可打开当前配置文件所在目录",
             kind: SettingKind::ReadOnlyPath,
             default: SettingValue::ReadOnlyPath(config_path.display().to_string()),
         },
-    ]
+    ]);
+    specs
 }
 
-/// 从 App 本体配置提取统一配置窗口所需键值表。
-pub fn extract_app_setting_values(
+/// 只用当前账户和程序路径的注册状态回显，避免沿用从其他设备复制的设置。
+pub(super) fn extract_app_setting_values(
     settings: &CoreSettings,
     config_path: &Path,
+    startup: Option<Registration>,
 ) -> BTreeMap<String, SettingValue> {
     let mut map = BTreeMap::new();
-    #[cfg(not(debug_assertions))]
-    map.insert("auto_start".to_string(), SettingValue::Bool(settings.auto_start));
+    if let Some(registration) = startup {
+        map.insert("auto_start".into(), SettingValue::Bool(registration == Registration::Current));
+    }
     map.insert(
         "main_window_hotkey".to_string(),
         SettingValue::Hotkey(settings.main_window_hotkey.clone()),
@@ -328,7 +350,6 @@ pub fn apply_app_setting_values(
     settings: &mut CoreSettings,
     values: &BTreeMap<String, SettingValue>,
 ) {
-    #[cfg(not(debug_assertions))]
     if let Some(SettingValue::Bool(v)) = values.get("auto_start") {
         settings.auto_start = *v;
     }
@@ -484,89 +505,26 @@ fn json_to_setting_value(raw: &Value, default: &SettingValue) -> SettingValue {
     }
 }
 
-/// 同步 Windows 当前用户的开机自启注册表项（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
-#[cfg(all(windows, not(debug_assertions)))]
-pub fn sync_auto_start(enabled: bool) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
-    };
-
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-        .encode_utf16()
-        .collect();
-    let value_name: Vec<u16> = "mytools\0".encode_utf16().collect();
-
-    let mut hkey: HKEY = ptr::null_mut();
-    // 首次启用时 Run 键可能尚不存在；关闭自启时无须创建空键。
-    let open_res = if enabled {
-        unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER, subkey.as_ptr(), 0, ptr::null(), REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE, ptr::null(), &mut hkey, ptr::null_mut(),
-            )
+/// 比较打开窗口时看到的状态，仅在开关发生变化时更新系统，失败则恢复原配置。
+pub(super) fn save_app_settings(
+    path: &Path,
+    old: &AppConfig,
+    next: &AppConfig,
+    startup: &mut Option<Registration>,
+    sync: impl FnOnce(Registration, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    save_atomic(path, next)?;
+    let enabled = next.app.auto_start;
+    if let Some(previous) = *startup
+        && (previous == Registration::Current) != enabled
+    {
+        if let Err(err) = sync(previous, enabled) {
+            save_atomic(path, old).map_err(|rollback| format!("{err}。恢复配置失败：{rollback}"))?;
+            return Err(err);
         }
-    } else {
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) }
-    };
-    if !enabled && open_res == ERROR_FILE_NOT_FOUND {
-        return Ok(());
+        // 热键冲突时窗口仍打开，下次保存以刚完成的修改为准。
+        *startup = Some(if enabled { Registration::Current } else { Registration::Missing });
     }
-    if open_res != ERROR_SUCCESS {
-        return Err(format!("无法打开开机自启注册表项（错误码 {open_res}）"));
-    }
-
-    let result = if enabled {
-        match std::env::current_exe() {
-            Ok(exe_path) => {
-                let mut cmd: Vec<u16> = Vec::new();
-                cmd.push(b'"' as u16);
-                cmd.extend(exe_path.as_os_str().encode_wide());
-                cmd.push(b'"' as u16);
-                cmd.push(0);
-
-                // SAFETY: 写入以 NUL 结尾的 UTF-16 REG_SZ 字符串，字节长度为 len * 2。
-                let set_res = unsafe {
-                    RegSetValueExW(
-                        hkey,
-                        value_name.as_ptr(),
-                        0,
-                        REG_SZ,
-                        cmd.as_ptr() as *const u8,
-                        (cmd.len() * std::mem::size_of::<u16>()) as u32,
-                    )
-                };
-                if set_res == ERROR_SUCCESS {
-                    Ok(())
-                } else {
-                    Err(format!("写入开机自启项失败（错误码 {set_res}）"))
-                }
-            }
-            Err(e) => Err(format!("获取当前程序路径失败：{e}")),
-        }
-    } else {
-        // SAFETY: 删除当前用户的 mytools 自启值；键不存在视为已关闭成功。
-        let del_res = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
-        if del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND {
-            Ok(())
-        } else {
-            Err(format!("移除开机自启项失败（错误码 {del_res}）"))
-        }
-    };
-
-    // SAFETY: 配对关闭已成功打开的注册表句柄。
-    unsafe {
-        RegCloseKey(hkey);
-    }
-
-    result
-}
-
-#[cfg(all(not(windows), not(debug_assertions)))]
-pub fn sync_auto_start(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -610,23 +568,74 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    fn development_config_stays_in_project_and_omits_startup_registration() {
-        let dir = resolve_config_dir().unwrap();
-        assert_eq!(dir, Path::new(env!("CARGO_MANIFEST_DIR")).join(".dev"));
-        let file = dir.join(CONFIG_FILE_NAME);
-        assert!(!app_setting_specs(&file).iter().any(|s| s.key == "auto_start"));
-        let mut settings = CoreSettings {
-            auto_start: true,
-            ..CoreSettings::default()
-        };
-        let values = extract_app_setting_values(&settings, &file);
+    fn development_config_follows_the_project_not_the_build_machine() {
+        let root = test_directory("移动 工程");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        fs::write(root.join("src/main.rs"), "").unwrap();
+        let exe = root.join("target/mytools.exe");
+        assert_eq!(project_config_dir(&exe), Some(root.join(".dev")));
+        assert_eq!(project_config_dir(&root.join("mytools.exe")), None);
+        fs::remove_file(root.join("src/main.rs")).unwrap();
+        assert_eq!(project_config_dir(&exe), None);
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        fs::remove_dir(root.join("src")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn startup_switch_uses_local_registration_even_with_a_copied_config() {
+        let file = Path::new("config.json");
+        let mut core = CoreSettings::default();
+        let specs = app_setting_specs(file, Some(Registration::Missing));
+        assert_eq!(specs[0].key, "auto_start");
+        assert_eq!(specs[0].default, SettingValue::Bool(false));
+        assert!(matches!(specs[0].kind, SettingKind::Toggle));
+        let on = extract_app_setting_values(&core, file, Some(Registration::Current));
+        assert_eq!(on["auto_start"], SettingValue::Bool(true));
+        core.auto_start = true;
+        for state in [Registration::Missing, Registration::Other] {
+            let values = extract_app_setting_values(&core, file, Some(state));
+            assert_eq!(values["auto_start"], SettingValue::Bool(false));
+        }
+        assert!(!app_setting_specs(file, None).iter().any(|s| s.key == "auto_start"));
+        let values = extract_app_setting_values(&core, file, None);
         assert!(!values.contains_key("auto_start"));
-        assert_eq!(
-            values["config_path"],
-            SettingValue::ReadOnlyPath(file.display().to_string())
-        );
-        apply_app_setting_values(&mut settings, &values);
-        assert!(settings.auto_start, "保留已有值，不在研发版中修改自启设置");
+        assert_eq!(values["config_path"], SettingValue::ReadOnlyPath(file.display().to_string()));
+    }
+
+    #[test]
+    fn startup_changes_only_on_explicit_save_and_rolls_back_on_error() {
+        let dir = test_directory("auto-start");
+        let path = dir.join(CONFIG_FILE_NAME);
+        let mut copied = AppConfig::default();
+        copied.app.auto_start = true;
+        let mut local = copied.clone();
+        local.app.auto_start = false;
+        let mut state = Some(Registration::Other);
+        let no_change = |_, _| panic!("未切换自启开关时不应写入注册表");
+        save_app_settings(&path, &copied, &local, &mut state, no_change).unwrap();
+        save_app_settings(&path, &local, &copied, &mut state, |old, enabled| {
+            assert_eq!(old, Registration::Other);
+            assert!(enabled);
+            Ok(())
+        }).unwrap();
+        assert_eq!(state, Some(Registration::Current));
+        save_app_settings(&path, &copied, &copied, &mut state, no_change).unwrap();
+        let err = save_app_settings(&path, &copied, &local, &mut state, |_, enabled| {
+            assert!(!enabled);
+            Err("拒绝访问".into())
+        }).unwrap_err();
+        assert_eq!(err, "拒绝访问");
+        assert_eq!(state, Some(Registration::Current));
+        assert_eq!(serde_json::from_slice::<AppConfig>(&fs::read(&path).unwrap()).unwrap(), copied);
+        save_app_settings(&path, &copied, &local, &mut state, |_, enabled| {
+            assert!(!enabled);
+            Ok(())
+        }).unwrap();
+        assert_eq!(state, Some(Registration::Missing));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -673,7 +682,7 @@ mod tests {
     fn unified_setting_values_roundtrip_for_app_and_tools() {
         let mut core = CoreSettings::default();
         let cfg_path = PathBuf::from(r"C:\Users\demo\AppData\Roaming\mytools\config.json");
-        let mut app_vals = extract_app_setting_values(&core, &cfg_path);
+        let mut app_vals = extract_app_setting_values(&core, &cfg_path, Some(Registration::Missing));
         app_vals.insert("auto_start".to_string(), SettingValue::Bool(true));
         app_vals.insert(
             "main_window_hotkey".to_string(),
@@ -684,7 +693,7 @@ mod tests {
             SettingValue::Hotkey("Ctrl+Space".to_string()),
         );
         apply_app_setting_values(&mut core, &app_vals);
-        assert_eq!(core.auto_start, !cfg!(debug_assertions));
+        assert!(core.auto_start);
         assert_eq!(core.main_window_hotkey, "MouseX2");
         assert_eq!(core.quick_launch_hotkey, "Ctrl+Space");
 
