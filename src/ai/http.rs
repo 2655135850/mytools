@@ -104,7 +104,7 @@ fn request(
     let size = body.len() as u32;
     unsafe {
         let session = handle(WinHttpOpen(
-            w!("mytools/1"),
+            w!("PanTools/1"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             ptr::null(),
             ptr::null(),

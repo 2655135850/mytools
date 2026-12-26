@@ -41,7 +41,7 @@ use crate::app::ui::{
 use crate::file_search::SearchIcon;
 use crate::screenshot::recognition::Image;
 
-const CLASS_NAME: &str = "MyToolsMouseActions";
+const CLASS_NAME: &str = "PanToolsMouseActions";
 const WM_READY: u32 = WM_APP + 31;
 const WM_CHECK_MINIMIZED: u32 = WM_APP + 32;
 const NAV_KEYS: [u16; 4] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN];

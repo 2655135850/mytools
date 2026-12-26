@@ -1065,7 +1065,7 @@ fn create(scope: Scope) -> Result<(), String> {
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             hInstance: module_handle(),
             lpfnWndProc: Some(proc),
-            lpszClassName: w!("MyToolsFileSearch"),
+            lpszClassName: w!("PanToolsFileSearch"),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             ..mem::zeroed()
         };

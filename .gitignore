@@ -1,9 +1,8 @@
-# Rust build artifacts
+# PanTools executable, Cargo cache, test files and optional package
 /target/
-# Standalone EXE produced only when packaging is requested
-/dist/
-# Project-local development settings and Cargo cache
+# Protect personal files restored from older builds
 /.dev/
+/dist/
 **/*.rs.bk
 *.pdb
 

@@ -384,8 +384,8 @@ unsafe extern "system" fn top_window_enum_proc(hwnd: HWND, lparam: LPARAM) -> i3
             class_name.as_str(),
             "Progman"
                 | "WorkerW"
-                | "MyToolsTrayHostWindow"
-                | "MyToolsScreenshotOverlay"
+                | "PanToolsTrayHostWindow"
+                | "PanToolsScreenshotOverlay"
                 | "Windows.UI.Core.CoreWindow"
                 | "EdgeUiInputTopWndClass"
                 | "Shell_Dim"

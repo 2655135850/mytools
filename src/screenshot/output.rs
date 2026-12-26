@@ -153,7 +153,7 @@ pub fn from_dc(dc: HDC, x: i32, y: i32, width: i32, height: i32) -> Result<Image
 }
 
 pub fn default_folder() -> Result<PathBuf, String> {
-    crate::app::config::app_folder(&FOLDERID_Pictures, "图片")
+    Ok(crate::app::config::known_folder(&FOLDERID_Pictures, "系统图片目录")?.join("PanTools"))
 }
 
 pub fn save_to_folder(image: &Image, configured: Option<&Path>) -> Result<PathBuf, String> {
@@ -318,7 +318,7 @@ mod tests {
     fn png_round_trip_preserves_bgra_channels_and_row_order() {
         let exe = std::env::current_exe().unwrap();
         let folder = exe.parent().unwrap().join(format!(
-            "mytools-png-test-{}-{}",
+            "PanTools-png-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

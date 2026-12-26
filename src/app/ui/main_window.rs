@@ -34,7 +34,7 @@ use crate::app::ui::{
     window_dpi,
 };
 
-const CLASS_NAME: &str = "MyToolsMainSettingsWindow";
+const CLASS_NAME: &str = "PanToolsMainSettingsWindow";
 const ID_SEARCH_EDIT: isize = 201;
 
 // 固定逻辑尺寸（DIP）
@@ -630,7 +630,7 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
         return Ok(());
     }
     let class_w = to_wide(CLASS_NAME);
-    let title_w = to_wide("mytools");
+    let title_w = to_wide("PanTools");
     let hinstance = module_handle();
 
     // SAFETY: 注册固定大小主设置窗口类并创建初始隐藏窗口。

@@ -1,10 +1,10 @@
-# mytools
+# PanTools
 
 面向个人使用的 Windows 极简一体化后台效率工具箱。采用纯 Rust + Windows 原生 API（`windows-sys`）开发，无重型 GUI/WebView 依赖，目标编译为单个 `.exe` 可执行文件，由个人在源码中按模块直接维护，不做插件体系与多进程 IPC。
 
 ## 目录结构
 
-项目根目录是 Git 仓库，也是 `mytools` 单 crate 的构建目录。
+项目使用单个 Git 仓库。Rust 包 `pantools` 的唯一二进制目标为 `PanTools`。
 
 | 路径 | 用途 | 状态 |
 | --- | --- | --- |
@@ -18,9 +18,7 @@
 | `src/file_search/` | 本机文件和目录的即时搜索、筛选与定位 | 已实现 |
 | `src/memory_cleaner/` | 物理内存用量、手动整理进程工作集与系统缓存 | 已实现 |
 | `src/todo/` | 待办管理、图文导入、搜索筛选、重复任务和到期提醒 | 已实现 |
-| `.dev/` | Cargo 构建目录 `build/`，保留已有的旧版个人文件 | 本地生成，Git 忽略 |
-| `target/` | 本机启动目录，只保留 `mytools.exe` | 本地生成，Git 忽略 |
-| `dist/` | 免安装单文件 `mytools.exe` | 按需打包，Git 忽略 |
+| `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | 本地生成，Git 忽略 |
 | `docs/` | 项目文档目录（PanKit 两级索引） | 已维护 |
 | `AGENTS.md` | PanKit 开发规范与项目硬性约束 | 已维护 |
 
@@ -34,37 +32,44 @@
 
 ## 启动与打包位置
 
-日常调试双击 **`target\mytools.exe`**。仅在明确要求[单文件打包](docs/01-development/01-build.md#单文件打包)时生成 **`dist\mytools.exe`**。两个 EXE 都免安装，同一 Windows 用户共用设置和待办。切换入口前先从托盘退出正在运行的实例。
+日常调试双击 **`target\PanTools.exe`**。仅在明确要求[单文件打包](docs/01-development/01-build.md#单文件打包)时生成 **`target\package\PanTools.exe`**，保留研发入口。两个 EXE 都免安装，同一 Windows 用户共用设置和待办。切换入口前先从托盘退出正在运行的实例。
 
-程序通过 Windows 已知文件夹定位个人文件，移动 EXE 不会改变路径。在「App 本体设置」点击对应行的「打开目录」即可查看实际位置。目录不存在时会先创建。
+设置和待办都保存在当前用户的 `%USERPROFILE%\.PanTools\`，移动 EXE 不会改变路径。在「App 本体设置」点击以下任一入口，资源管理器会打开该目录并选中对应文件。文件尚未创建时只打开目录。程序保留旧目录中的个人文件。
 
 | 设置项 | 默认位置 | 内容 |
 | --- | --- | --- |
-| 配置文件路径 | `%APPDATA%\mytools\config.json` | 漫游设置，包括快捷键和工具偏好 |
-| 数据文件路径 | `%LOCALAPPDATA%\mytools\tasks.json` | 本机待办和提醒状态 |
+| 配置文件路径 | `%USERPROFILE%\.PanTools\config.json` | 快捷键和工具偏好 |
+| 数据文件路径 | `%USERPROFILE%\.PanTools\tasks.json` | 本机待办和提醒状态 |
 
 ## 编译与运行
 
-在项目根目录的 PowerShell 中执行。项目已配置 Cargo 输出到 `.dev\build\`。如有正在运行的版本，更新前先右键托盘图标选择「退出 mytools」。
+在项目根目录的 PowerShell 中核对 Cargo 输出目录和正在运行的程序路径。
+
+```powershell
+cargo metadata --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
+Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
+```
+
+确认两个 Cargo 目录均指向项目内的 `target\build\`。若研发入口正在运行，先右键托盘图标选择「退出 PanTools」。检查、测试和构建均成功后再更新研发入口。
 
 ```powershell
 cargo check
+if ($LASTEXITCODE -ne 0) { throw '类型检查失败' }
 cargo test
+if ($LASTEXITCODE -ne 0) { throw '测试失败' }
 cargo build
-if ($LASTEXITCODE -eq 0) {
-    New-Item -ItemType Directory -Path .\target -Force | Out-Null
-    Move-Item -LiteralPath .\.dev\build\debug\mytools.exe -Destination .\target\mytools.exe -Force
-}
+if ($LASTEXITCODE -ne 0) { throw '构建失败，保留原入口' }
+Move-Item -LiteralPath .\target\build\debug\PanTools.exe -Destination .\target\PanTools.exe -Force -ErrorAction Stop
 ```
 
-验证与清理步骤见[构建与验证](docs/01-development/01-build.md)。需要运行时手动启动 `.\target\mytools.exe`。
+验证与清理步骤见[构建与验证](docs/01-development/01-build.md)。需要运行时手动启动 `.\target\PanTools.exe`。
 
 - 启动后静默驻留系统托盘；**双击托盘图标**打开极简主设置界面，**右键托盘**可打开菜单或彻底退出。
 - 默认按 **`Alt + Space`** 呼出无选中内部模块快捷启动菜单（可在「App 本体设置」中修改）。
 
 在「App 本体设置」中可录制快捷键、调整重复启动行为。「开机自启动」默认关闭。只有手动打开并保存，才会为当前用户登记普通权限的登录启动项。关闭并保存可移除该项。启动时不会自动提权。
 
-「快捷启动入口触发」可录制为鼠标侧键。双击工具列表中的「截图工具」可设置截图触发键、长截图自动滚动速度和保存文件夹。锁定选区后按 `Enter` 复制，按 `Ctrl+S` 保存 PNG，或双击选区贴图。在贴图上按住 `Ctrl` 滚动滚轮可缩放并查看当前百分比。详见[截图工具操作说明](docs/03-screenshot/01-capture.md)。
+「快捷启动入口触发」可录制为鼠标侧键。双击工具列表中的「截图工具」可设置截图触发键、长截图自动滚动速度和保存文件夹。保存文件夹留空时，图片导出到系统「图片」目录下的 `PanTools` 子目录。锁定选区后按 `Enter` 复制，按 `Ctrl+S` 保存 PNG，或双击选区贴图。在贴图上按住 `Ctrl` 滚动滚轮可缩放并查看当前百分比。详见[截图工具操作说明](docs/03-screenshot/01-capture.md)。
 
 在桌面或资源管理器选中文件，或在任意应用复制一个本地路径或网页链接，默认按**鼠标侧键 2**呼出快捷操作。选择「前往文件夹」「定位文件」或「打开链接」执行导航。双击工具列表中的「鼠标快捷操作」可修改触发键、选择要显示的操作。
 

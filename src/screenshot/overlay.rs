@@ -38,7 +38,7 @@ use crate::app::theme::{FontSet, draw_text, fill_round_rect, measure_text_width,
 use crate::app::ui::{module_handle, to_wide, window_dpi};
 use crate::screenshot::detect::{RectDetector, contains_point, rect_eq, rect_height, rect_width};
 
-const OVERLAY_CLASS_NAME: &str = "MyToolsScreenshotOverlay";
+const OVERLAY_CLASS_NAME: &str = "PanToolsScreenshotOverlay";
 const DRAG_THRESHOLD_PX: i32 = 4;
 const HANDLE_HIT_RADIUS: i32 = 7;
 

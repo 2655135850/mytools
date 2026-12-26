@@ -374,7 +374,7 @@ pub(super) fn show(title: &str, request: Request, config: ToolConfig) -> Result<
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: w!("MyToolsAIResult"),
+            lpszClassName: w!("PanToolsAIResult"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);

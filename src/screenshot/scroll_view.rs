@@ -98,7 +98,7 @@ impl View {
             let mut wc: WNDCLASSW = mem::zeroed();
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
-            wc.lpszClassName = w!("MyToolsScrollFrame");
+            wc.lpszClassName = w!("PanToolsScrollFrame");
             wc.lpfnWndProc = Some(frame_proc);
             RegisterClassW(&wc);
             let mut info: MONITORINFO = mem::zeroed();
@@ -161,7 +161,7 @@ impl View {
                 || height < rect_height(rect) + 2 * line)
                 && SetWindowDisplayAffinity(view.frame, WDA_EXCLUDEFROMCAPTURE) == 0;
 
-            wc.lpszClassName = w!("MyToolsScrollCapture");
+            wc.lpszClassName = w!("PanToolsScrollCapture");
             wc.lpfnWndProc = proc;
             RegisterClassW(&wc);
             let panel = position(rect, info.rcWork, px(196), px(286), px(10));

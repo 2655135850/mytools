@@ -1,4 +1,4 @@
-//! 仅在用户保存开关变更时管理当前账户的 mytools 登录启动项。
+//! 仅在用户保存开关变更时管理当前账户的 PanTools 登录启动项。
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::core::{PCWSTR, w};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const NAME: PCWSTR = w!("mytools");
+const NAME: PCWSTR = w!("PanTools");
 const LOGIN_ARG: &str = "--autostart";
 const MAX_COMMAND: usize = 260;
 
@@ -82,7 +82,7 @@ fn classify(value: Option<&OsStr>, current: &OsStr) -> Result<Registration, Stri
     if !exe.ends_with(['\\', '/'])
         && path
             .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("mytools.exe"))
+            .is_some_and(|n| n.eq_ignore_ascii_case("PanTools.exe"))
     {
         return Ok(Registration::Other);
     }
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn quotes_the_executable_and_limits_the_command_in_utf16_units() {
-        let current = command(Path::new(r"D:\办公 软件\工具 🧰\mytools.exe"));
+        let current = command(Path::new(r"D:\办公 软件\工具 🧰\PanTools.exe"));
         assert_eq!(classify(None, &current), Ok(Off));
         assert_eq!(classify(Some(&current), &current), Ok(Current));
         let Change::Set(data) = change(Off, true, None, None, &current).unwrap() else {
@@ -204,7 +204,7 @@ mod tests {
         };
         assert_eq!(
             String::from_utf16(&data).unwrap(),
-            "\"D:\\办公 软件\\工具 🧰\\mytools.exe\" --autostart\0"
+            "\"D:\\办公 软件\\工具 🧰\\PanTools.exe\" --autostart\0"
         );
         let mut limit = OsString::from("🧰".repeat(130));
         assert!(change(Off, true, None, None, &limit).is_ok());
@@ -214,8 +214,8 @@ mod tests {
 
     #[test]
     fn only_an_explicit_switch_can_replace_a_previous_copy() {
-        let current = command(Path::new(r"D:\工具\mytools.exe"));
-        let other = command(Path::new(r"C:\App\MyTools.exe"));
+        let current = command(Path::new(r"D:\工具\PanTools.exe"));
+        let other = command(Path::new(r"C:\App\PANTOOLS.EXE"));
         let old = Some(other.as_os_str());
         let now = Some(current.as_os_str());
         assert_eq!(classify(old, &current), Ok(Other));
@@ -234,15 +234,15 @@ mod tests {
 
     #[test]
     fn rejects_unrelated_and_malformed_values() {
-        let current = command(Path::new(r"D:\tools\mytools.exe"));
+        let current = command(Path::new(r"D:\tools\PanTools.exe"));
         for raw in [
             r#""D:\tools\other.exe" --autostart"#,
-            r#""D:\tools\mytools.exe" --other"#,
-            r#""D:\tools\mytools.exe" --autostart --more"#,
-            r#""mytools.exe" --autostart"#,
-            r#""C:\bad\..\mytools.exe" --autostart"#,
-            r#""C:\bad.exe" "D:\mytools.exe" --autostart"#,
-            "\"D:\\tools\\mytools.exe\" --autostart\0more",
+            r#""D:\tools\PanTools.exe" --other"#,
+            r#""D:\tools\PanTools.exe" --autostart --more"#,
+            r#""PanTools.exe" --autostart"#,
+            r#""C:\bad\..\PanTools.exe" --autostart"#,
+            r#""C:\bad.exe" "D:\PanTools.exe" --autostart"#,
+            "\"D:\\tools\\PanTools.exe\" --autostart\0more",
         ] {
             let value = Some(OsStr::new(raw));
             assert!(classify(value, &current).is_err());
@@ -252,9 +252,9 @@ mod tests {
 
     #[test]
     fn rechecks_the_exact_command_even_when_both_paths_are_other() {
-        let current = command(Path::new(r"D:\tools\mytools.exe"));
-        let a = command(Path::new(r"E:\mytools.exe"));
-        let b = command(Path::new(r"F:\mytools.exe"));
+        let current = command(Path::new(r"D:\tools\PanTools.exe"));
+        let a = command(Path::new(r"E:\PanTools.exe"));
+        let b = command(Path::new(r"F:\PanTools.exe"));
         assert!(change(Other, true, Some(&a), Some(&b), &current).is_err());
         assert!(change(Off, true, None, Some(&a), &current).is_err());
         assert!(change(Current, false, Some(&current), Some(&b), &current).is_err());

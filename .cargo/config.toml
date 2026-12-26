@@ -1,6 +1,6 @@
 [build]
-# 研发缓存留在项目内，与本机配置和单文件运行入口分开。
-target-dir = ".dev/build"
+# 构建缓存与测试文件集中在 target 下，cargo clean 保留顶层启动文件。
+target-dir = "target/build"
 
 [target.x86_64-pc-windows-gnu]
 # 使用 Rust 工具链内置 MinGW 链接器与运行库，避免与系统 PATH 中的外部 GCC（如 w64devkit）产生库冲突

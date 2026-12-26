@@ -33,7 +33,7 @@ use crate::app::ui::{
 };
 use crate::app::{AppAction, post_action};
 
-const CLASS_NAME: &str = "MyToolsQuickLaunchWindow";
+const CLASS_NAME: &str = "PanToolsQuickLaunchWindow";
 const ID_FILTER_EDIT: isize = 301;
 
 const LAUNCHER_W: i32 = 440;

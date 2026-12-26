@@ -126,7 +126,7 @@ pub(super) fn listen(host: HWND, bindings: Vec<MouseBinding>) -> Result<Option<L
     let (tx, rx) = mpsc::sync_channel(0);
     let host = host as usize;
     thread::Builder::new()
-        .name("mytools-mouse".into())
+        .name("PanTools-mouse".into())
         .stack_size(256 * 1024)
         .spawn(move || unsafe {
             // 安装后立即进入阻塞式消息循环。没有鼠标操作时不轮询。

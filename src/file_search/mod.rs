@@ -150,9 +150,7 @@ mod tests {
     #[test]
     fn single_folder_validates_one_literal_local_directory() {
         let here = std::env::current_dir().unwrap();
-        let path = here
-            .join(".dev")
-            .join(format!("搜索 目录;{}", std::process::id()));
+        let path = Path::new(env!("OUT_DIR")).join(format!("搜索 目录;{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let valid = can_search_folder(&path);
         std::fs::remove_dir(&path).unwrap();

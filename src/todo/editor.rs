@@ -684,16 +684,16 @@ fn create(task: Task) -> Result<(HWND, HWND), String> {
             lpfnWndProc: Some(proc),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hInstance: module_handle(),
-            lpszClassName: w!("MyToolsTodoEditor"),
+            lpszClassName: w!("PanToolsTodoEditor"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let title = if task.id == 0 {
-            "新建待办 · mytools"
+            "新建待办 · PanTools"
         } else {
-            "编辑待办 · mytools"
+            "编辑待办 · PanTools"
         };
         let hwnd = CreateWindowExW(
             0,

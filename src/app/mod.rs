@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::config::{
     AppConfig, apply_app_setting_values, apply_tool_setting_values, app_setting_specs,
-    extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_user_dirs,
+    extract_app_setting_values, extract_tool_setting_values, load_or_init, resolve_user_dir,
     CONFIG_FILE_NAME, save_atomic, sync_startup_change,
 };
 use crate::app::hotkey::{
@@ -48,9 +48,9 @@ use crate::app::ui::main_window::{self, ToolRowItem};
 use crate::app::ui::quick_launch::{self, QuickLaunchItem};
 use crate::app::ui::{module_handle, show_info_message, to_wide};
 
-const HOST_CLASS_NAME: &str = "MyToolsTrayHostWindow";
-const SINGLE_INSTANCE_MUTEX: &str = "Local\\MyTools_SingleInstance_Mutex";
-const WAKEUP_MSG_NAME: &str = "MyTools_Wakeup_ShowSettings";
+const HOST_CLASS_NAME: &str = "PanToolsTrayHostWindow";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\PanTools_SingleInstance_Mutex";
+const WAKEUP_MSG_NAME: &str = "PanTools_Wakeup_ShowSettings";
 
 const WM_APP_DRAIN_ACTIONS: u32 = WM_APP + 10;
 
@@ -85,7 +85,6 @@ struct AppRuntime {
     tray: TrayIcon,
     config_dir: PathBuf,
     config_path: PathBuf,
-    data_dir: PathBuf,
     config: AppConfig,
     startup: Option<startup::Registration>,
     load_warning: Option<String>,
@@ -121,7 +120,7 @@ pub fn run() {
     let wakeup_msg = register_window_msg(WAKEUP_MSG_NAME);
     let restarting = elevation::is_restart();
     if restarting && !elevation::is_admin() {
-        show_info_message(ptr::null_mut(), "mytools", "重启未获得管理员权限。");
+        show_info_message(ptr::null_mut(), "PanTools", "重启未获得管理员权限。");
         return;
     }
     // 登录启动若遇到已有托盘实例，静默退出，手动双击仍可唤醒设置。
@@ -132,10 +131,10 @@ pub fn run() {
     };
 
     let registry = build_registry();
-    let (config_dir, data_dir) = match resolve_user_dirs() {
-        Ok(dirs) => dirs,
+    let config_dir = match resolve_user_dir() {
+        Ok(dir) => dir,
         Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 用户目录", &err);
+            show_info_message(ptr::null_mut(), "PanTools 用户目录", &err);
             return;
         }
     };
@@ -146,7 +145,7 @@ pub fn run() {
     let host_hwnd = match create_host_window() {
         Ok(h) => h,
         Err(err) => {
-            show_info_message(ptr::null_mut(), "mytools 启动失败", &err);
+            show_info_message(ptr::null_mut(), "PanTools 启动失败", &err);
             destroy_icon_safe(icon);
             return;
         }
@@ -165,7 +164,6 @@ pub fn run() {
         tray,
         config_dir,
         config_path,
-        data_dir,
         config,
         startup: None,
         load_warning,
@@ -222,7 +220,7 @@ fn build_registry() -> ModuleRegistry {
 
 fn configure_todo() {
     let snapshot = RUNTIME.with_borrow(|rt| {
-        rt.as_ref().map(|rt| (rt.host_hwnd, rt.data_dir.clone(), rt.config.tool_config("todo")))
+        rt.as_ref().map(|rt| (rt.host_hwnd, rt.config_dir.clone(), rt.config.tool_config("todo")))
     });
     if let Some((host, dir, config)) = snapshot {
         crate::todo::configure(host, &dir, &config);
@@ -348,8 +346,8 @@ fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Opt
             if wakeup_msg != 0 {
                 show_info_message(
                     ptr::null_mut(),
-                    "mytools",
-                    &format!("无法确认单实例状态，请检查托盘中是否已运行 mytools（错误码 {code}）"),
+                    "PanTools",
+                    &format!("无法确认单实例状态，请检查托盘中是否已运行 PanTools（错误码 {code}）"),
                 );
             }
             return None;
@@ -363,7 +361,7 @@ fn acquire_single_instance(name: &str, wakeup_msg: u32, restarting: bool) -> Opt
             if Instant::now() >= deadline {
                 show_info_message(
                     ptr::null_mut(),
-                    "mytools",
+                    "PanTools",
                     "等待原实例退出超时，请检查托盘后重试。",
                 );
                 return None;
@@ -404,14 +402,14 @@ fn wake_existing(message: u32) {
     }
     show_info_message(
         ptr::null_mut(),
-        "mytools",
-        "已有 mytools 实例运行，未能唤醒。请从托盘打开设置，或先退出已有实例再启动。",
+        "PanTools",
+        "已有 PanTools 实例运行，未能唤醒。请从托盘打开设置，或先退出已有实例再启动。",
     );
 }
 
 #[test]
 fn restart_waits_for_the_original_instance_to_release_its_guard() {
-    let name = format!("Local\\mytools-test-restart-{}", std::process::id());
+    let name = format!("Local\\PanTools-test-restart-{}", std::process::id());
     let old = acquire_single_instance(&name, 0, false).unwrap();
     assert!(acquire_single_instance(&name, 0, false).is_none());
     std::thread::scope(|scope| {
@@ -548,7 +546,7 @@ fn show_config_warning(tool_id: Option<&str>) {
 
 fn execute_action(action: AppAction) {
     if let Err(err) = prepare_action_window(&action) {
-        show_info_message(ptr::null_mut(), "mytools 窗口", &err);
+        show_info_message(ptr::null_mut(), "PanTools 窗口", &err);
         return;
     }
     match action {
@@ -564,7 +562,7 @@ fn execute_action(action: AppAction) {
             let payload = RUNTIME.with(|slot| {
                 slot.borrow_mut().as_mut().map(|rt| {
                     rt.startup = registration.as_ref().ok().copied();
-                    let data_path = crate::todo::data_path(&rt.data_dir);
+                    let data_path = crate::todo::data_path(&rt.config_dir);
                     let specs = app_setting_specs(&rt.config_path, &data_path, rt.startup);
                     let values = extract_app_setting_values(
                         &rt.config.app, &rt.config_path, &data_path, rt.startup,
@@ -575,7 +573,7 @@ fn execute_action(action: AppAction) {
             if let Some((specs, values)) = payload {
                 config_window::open(
                     ConfigTarget::AppCore,
-                    "App 本体设置 · mytools",
+                    "App 本体设置 · PanTools",
                     "App 本体设置",
                     "开机自启动、全局快捷键与文件目录",
                     specs,
@@ -682,7 +680,7 @@ fn execute_action(action: AppAction) {
                 module.launch(&ctx)
             });
             if let Err(err) = launch_res {
-                show_info_message(main_window::hwnd(), "mytools · 启动模块失败", &err);
+                show_info_message(main_window::hwnd(), "PanTools · 启动模块失败", &err);
             }
         }
         AppAction::TodoSelection => {

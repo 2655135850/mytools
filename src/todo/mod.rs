@@ -15,7 +15,7 @@ use std::{
 use store::{Store, Task};
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{KillTimer, MSG, SetTimer, WM_KEYDOWN},
+    UI::WindowsAndMessaging::{KillTimer, MSG, SetTimer, WM_KEYDOWN, WM_SYSKEYDOWN},
 };
 
 const REMINDER_TIMER: usize = 9101;
@@ -421,7 +421,11 @@ pub(crate) fn timer(id: usize) -> bool {
 }
 
 pub(crate) fn handle_key(msg: &MSG) -> bool {
-    msg.message == WM_KEYDOWN && (editor::handle_key(msg) || window::handle_key(msg))
+    match msg.message {
+        WM_KEYDOWN => editor::handle_key(msg) || window::handle_key(msg),
+        WM_SYSKEYDOWN => window::handle_key(msg),
+        _ => false,
+    }
 }
 
 pub(crate) fn shutdown() {

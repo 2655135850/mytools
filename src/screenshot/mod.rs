@@ -78,7 +78,7 @@ impl ToolModule for ScreenshotTool {
             SettingSpec {
                 key: "save_folder",
                 label: "截图保存目录",
-                description: "填写文件夹完整路径。留空时保存到系统图片目录的 mytools 子目录。",
+                description: "填写文件夹完整路径。留空时保存到系统图片目录的 PanTools 子目录。",
                 kind: SettingKind::Text {
                     placeholder: "默认使用图片目录",
                 },

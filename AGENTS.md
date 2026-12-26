@@ -46,7 +46,7 @@
 
 ### 仓库与当前状态
 
-- 项目为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 `mytools` 单二进制 crate，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
+- PanTools 为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 Rust 包 `pantools` 和唯一的二进制目标 `PanTools`，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
 - 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。[待办管理](docs/09-todo/01-tasks.md)支持从文字和图片创建草稿，通过托盘发送到期通知。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
@@ -65,17 +65,15 @@
 | `src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [src/memory_cleaner/mod.rs](src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
 | `src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [src/todo/mod.rs](src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
-| `.dev/` | Cargo 缓存目录 `build/` 和项目内临时验证文件 | Git 忽略，保留已有个人文件 |
-| `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |
-| `dist/` | 免安装 EXE 输出目录，仅打包 `mytools.exe` | Git 忽略，见[单文件打包](docs/01-development/01-build.md#单文件打包) |
+| `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | Git 忽略，见[构建与验证](docs/01-development/01-build.md) |
 
 各工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和资源清理。
 
 ### 硬性开发约束
 
-- **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。确认废弃的旧配置可以删除，保留仍在使用的设置。仅在确有必要时再与用户确认适配范围，默认不保留旧接口、不写迁移逻辑或旧版本兼容性测试。
+- **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。确认废弃的配置字段可以移除，保留仍在使用的设置。仅在确有必要时再与用户确认适配范围，默认不保留旧接口、不写迁移逻辑或旧版本兼容性测试。
 - **研发阶段不安装程序**。源码、可执行文件、构建缓存和验证产物都必须留在项目内。不得把程序复制到项目外、创建外部启动入口或在开发、验证或打包时注册开机自启。开机自启动默认关闭，仅允许用户在本体设置中主动开启并保存后登记当前用户的普通登录启动项。不要为了绕过权限问题把构建目录移到用户目录或修改系统环境。
-- **用户数据**。所有运行入口使用 Windows 已知文件夹，在当前用户的 `%APPDATA%\mytools\config.json` 保存设置，在 `%LOCALAPPDATA%\mytools\tasks.json` 保存待办。禁止按 EXE 或工作目录定位个人文件。设置窗为两者分别提供打开目录入口。只允许个人配置和数据外置，原子保存，禁止纳入 Git 或包内。
+- **用户数据**。所有入口通过 Windows 已知文件夹 `FOLDERID_Profile` 定位当前用户的 `%USERPROFILE%\.PanTools\`，在该目录原子保存 `config.json` 和 `tasks.json`。不按 EXE 或工作目录定位，不自动删除旧数据。设置窗的两个入口打开同一目录并选中对应文件，文件尚未创建时只打开目录。只允许个人配置和数据外置，禁止纳入 Git 或包内。截图等导出沿用用户指定位置，默认保存在系统「图片」目录下的 `PanTools` 子目录。
 - **技术栈与形态**：使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能；目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
 - **严格模块目录管理**：严格遵守“一个模块一个目录”。主体程序位于 `src/app/`，其余工具模块统一与 `app` 同级放在 `src/<模块名>/`。除单 crate 必需的 `src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
 - **范围边界**。当前工具模块以目录分工表为准。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
@@ -86,20 +84,20 @@
 
 所有命令均在项目根目录（`c:\Users\SGKJ\Desktop\Pan_Work\Temp\mytools`）执行；`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
 
-项目的 `.cargo/config.toml` 将 Cargo 产物放入 `.dev\build\`。构建和清理前核对实际目录，避免终端环境变量或命令行参数覆盖项目配置。
+项目的 `.cargo/config.toml` 将 Cargo 产物放入 `target\build\`。构建和清理前核对 `cargo metadata` 返回的 `target_directory` 和 `build_directory`，确保两者均指向该目录。测试临时文件也放在 `target\` 内，测试结束后清理本次创建的文件。
 
 构建需要 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
 
 1. 运行 `cargo check` 检查类型。
 2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
-3. 运行 `cargo build` 构建调试版。成功后按[构建与验证](docs/01-development/01-build.md)更新项目内的唯一启动文件。
+3. 运行 `cargo build` 构建调试版。成功后按[编译与运行](README.md#编译与运行)使用 `Move-Item` 将 `target\build\debug\PanTools.exe` 移至 `target\PanTools.exe`。
 
 ### 单版本目录与打包规范
 
-1. **单一入口**。项目 `target\` 只保留实际的 `mytools.exe`。不放快捷方式、缓存、其他版本或备份，不从 Cargo 中间目录启动程序。
-2. **更新与清理**。替换前核实并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。只清理已确认的项目构建产物，禁止将 `.dev\` 整体或 `target\` 作为清理目标。
+1. **单一入口**。研发只从 `target\PanTools.exe` 启动，不从 Cargo 中间目录启动程序，不另建快捷方式或备份版本。
+2. **更新与清理**。替换前核对进程路径并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。清理 Cargo 缓存只针对 `target\build\`，禁止整体删除 `target\`。
 3. **打包只生成免安装 EXE**。日常研发默认不打包。工程没有安装版、正式版或自动发布流程。用户要求打包时，仅以当前代码构建可独立运行的单文件。打包禁止创建系统启动项、计划任务、安装记录或项目外程序副本。
-4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --release --locked`。`release` 只是优化构建参数。成功后仅复制 `.dev\build\release\mytools.exe` 到 `dist\mytools.exe`，核对哈希、嵌入图标和目录内容。重复打包保留已有用户文件，个人配置、待办、凭据和构建缓存都不随 EXE 打包。打包不替换 `target\` 研发入口，不自动运行程序或写入用户配置。
+4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --release --locked`。`release` 只是优化构建参数。成功后仅复制 `target\build\release\PanTools.exe` 到 `target\package\PanTools.exe`，核对哈希、嵌入图标和目录内容。重复打包保留已有用户文件，个人配置、待办、凭据和构建缓存都不随 EXE 打包。打包不替换 `target\PanTools.exe`，不自动运行程序或写入用户配置。
 
 ## 技能索引
 

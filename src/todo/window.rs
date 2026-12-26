@@ -18,7 +18,7 @@ use windows_sys::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         UI::{
-            Controls::{EM_LIMITTEXT, EM_SETSEL},
+            Controls::{EM_LIMITTEXT, EM_SETSEL, WM_MOUSELEAVE},
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
@@ -59,6 +59,7 @@ struct Layout {
     top: i32,
     bottom: i32,
     row_height: i32,
+    expanded: Option<usize>,
 }
 
 impl Layout {
@@ -70,6 +71,7 @@ impl Layout {
             top: scale(104, dpi),
             bottom: height - scale(38, dpi),
             row_height: scale(64, dpi),
+            expanded: None,
         }
     }
     fn s(&self, n: i32) -> i32 {
@@ -98,34 +100,100 @@ impl Layout {
         rect(left, self.s(60), left + self.s(72), self.top)
     }
     fn page(&self) -> usize {
-        ((self.bottom - self.top) / self.row_height).max(1) as usize
+        ((self.bottom - self.top - self.extra_height()) / self.row_height).max(1) as usize
+    }
+    fn extra_height(&self) -> i32 {
+        if self.expanded.is_some() {
+            self.s(38)
+        } else {
+            0
+        }
+    }
+    fn in_actions(&self, y: i32) -> bool {
+        self.expanded.is_some_and(|n| {
+            let top = self.row(n).bottom;
+            y >= top && y < top + self.extra_height()
+        })
     }
     fn row(&self, n: usize) -> RECT {
-        let y = self.top + n as i32 * self.row_height;
+        let mut y = self.top + n as i32 * self.row_height;
+        if self.expanded.is_some_and(|expanded| n > expanded) {
+            y += self.extra_height();
+        }
         rect(0, y, self.width, y + self.row_height)
     }
-    fn hit(&self, first: usize, rows: &[Row], x: i32, y: i32, menu: bool) -> Option<Command> {
+    // 展开区只占用一行的额外高度。绘制和点击共用相同的标签位置。
+    fn chips(&self, row: &Row, top: i32) -> [(Command, &'static str, RECT); 5] {
+        let id = row.id;
+        let done = match row.status {
+            Status::Done => "重新打开",
+            _ if row.repeats => "完成并顺延",
+            _ => "完成",
+        };
+        let waiting = if row.status == Status::Waiting {
+            "移回待办"
+        } else {
+            "待回复"
+        };
+        let source = if row.has_source {
+            "只看此来源"
+        } else {
+            "无来源"
+        };
+        let mut left = self.s(50);
+        [
+            (Command::Edit(id), "编辑"),
+            (Command::Complete(id), done),
+            (Command::Waiting(id), waiting),
+            (Command::Source(id), source),
+            (Command::Delete(id), "删除"),
+        ]
+        .map(|(cmd, label)| {
+            let width = self.s(26 + 14 * label.chars().count() as i32);
+            let r = rect(left, top, left + width, top + self.s(27));
+            left = r.right + self.s(8);
+            (cmd, label, r)
+        })
+    }
+    fn hit(&self, first: usize, rows: &[Row], x: i32, y: i32, right: bool) -> Option<Command> {
         for (action, _, r) in self.buttons() {
             if pt_in_rect(r, x, y) {
-                return (!menu).then_some(action);
+                return (!right).then_some(action);
             }
         }
         for (i, (filter, _)) in FILTERS.iter().enumerate() {
             if pt_in_rect(self.tab(i), x, y) {
-                return (!menu).then_some(Command::Filter(*filter));
+                return (!right).then_some(Command::Filter(*filter));
             }
         }
         if y < self.top || y >= self.bottom {
             return None;
         }
-        let visible = ((y - self.top) / self.row_height) as usize;
+        let mut offset = y - self.top;
+        if let Some(n) = self.expanded {
+            let top = self.row(n).bottom;
+            if self.in_actions(y) {
+                let row = rows.get(first + n)?;
+                if right {
+                    return Some(Command::Actions(row.id));
+                }
+                return self.chips(row, top).into_iter().find_map(|(cmd, _, r)| {
+                    let disabled = matches!(cmd, Command::Source(_)) && !row.has_source;
+                    (pt_in_rect(r, x, y) && !disabled).then_some(cmd)
+                });
+            }
+            if y >= top + self.extra_height() {
+                offset -= self.extra_height();
+            }
+        }
+        let visible = (offset / self.row_height) as usize;
         if visible >= self.page() {
             return None;
         }
         let row = rows.get(first + visible)?;
         let id = row.id;
-        Some(if menu || x >= self.width - self.s(48) {
-            Command::Menu(id)
+        Some(if right || x >= self.width - self.s(48) {
+            Command::Actions(id)
         } else if x < self.s(48) {
             Command::Complete(id)
         } else {
@@ -144,7 +212,7 @@ enum Command {
     Complete(u64),
     Waiting(u64),
     Source(u64),
-    Menu(u64),
+    Actions(u64),
     Delete(u64),
 }
 
@@ -155,6 +223,8 @@ struct Row {
     when: String,
     status: Status,
     overdue: bool,
+    repeats: bool,
+    has_source: bool,
 }
 
 impl Row {
@@ -195,6 +265,8 @@ impl Row {
             when,
             status: task.status,
             overdue: task.overdue(now),
+            repeats: task.repeat != Repeat::None,
+            has_source: !task.source.trim().is_empty(),
         }
     }
 }
@@ -209,6 +281,8 @@ struct Panel {
     rows: Vec<Row>,
     first: usize,
     selected: usize,
+    expanded: Option<u64>,
+    hover: Option<Command>,
     minimized: bool,
     resume_id: Option<u64>,
     minute: String,
@@ -237,7 +311,11 @@ impl Panel {
     fn layout(&self) -> Layout {
         let mut rc = rect(0, 0, 0, 0);
         unsafe { GetClientRect(self.hwnd, &mut rc) };
-        Layout::new(rc.right, rc.bottom, self.dpi)
+        let mut layout = Layout::new(rc.right, rc.bottom, self.dpi);
+        if self.expanded.is_some() && self.expanded == self.selected_id() {
+            layout.expanded = Some(self.selected.saturating_sub(self.first));
+        }
+        layout
     }
     fn redraw(&self) {
         unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
@@ -245,6 +323,23 @@ impl Panel {
     fn selected_id(&self) -> Option<u64> {
         self.resume_id
             .or_else(|| self.rows.get(self.selected).map(|item| item.id))
+    }
+    fn collapse(&mut self) -> bool {
+        self.hover = None;
+        if self.expanded.take().is_none() {
+            return false;
+        }
+        self.navigate(0);
+        true
+    }
+    fn toggle_actions(&mut self, id: u64) {
+        let Some(index) = self.rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        self.selected = index;
+        self.hover = None;
+        self.expanded = (self.expanded != Some(id)).then_some(id);
+        self.navigate(0);
     }
     fn navigate(&mut self, step: isize) {
         let page = self.layout().page();
@@ -270,7 +365,7 @@ impl Panel {
             self.first = 0;
             self.selected = 0;
         }
-        // 从右键菜单带入的 @来源 作为整段匹配，保留客户名或团队名中的空格。
+        // 从操作标签带入的 @来源 作为整段匹配，保留客户名或团队名中的空格。
         let source = query
             .trim()
             .strip_prefix('@')
@@ -292,6 +387,10 @@ impl Panel {
         self.dirty = false;
         if let Some(i) = id.and_then(|id| self.rows.iter().position(|r| r.id == id)) {
             self.selected = i;
+        }
+        if self.expanded != self.selected_id() {
+            self.expanded = None;
+            self.hover = None;
         }
         self.navigate(0);
         Ok(())
@@ -388,9 +487,11 @@ impl Panel {
             let y = r.top;
             let cy = (r.top + r.bottom) / 2;
             let done = item.status == Status::Done;
+            let expanded = m.expanded == Some(n);
+            let bottom = r.bottom + if expanded { m.extra_height() } else { 0 };
             if self.first + n == self.selected {
-                fill_rect(dc, r, rgb(241, 249, 246));
-                fill_rect(dc, rect(0, y, s(3), r.bottom), GREEN);
+                fill_rect(dc, RECT { bottom, ..r }, rgb(241, 249, 246));
+                fill_rect(dc, rect(0, y, s(3), bottom), GREEN);
             }
             let box_rc = rect(s(18), cy - s(9), s(36), cy + s(9));
             if done {
@@ -446,24 +547,28 @@ impl Panel {
                     RIGHT,
                 );
             }
-            text(
-                "•••",
-                rect(w - s(48), y, w - s(5), r.bottom),
-                f.caption,
-                TEXT_SECONDARY,
-                CENTER,
-            );
-            draw_line(
-                dc,
-                s(18),
-                r.bottom - 1,
-                w - s(18),
-                r.bottom - 1,
-                BORDER_LIGHT,
-            );
+            let more = rect(w - s(48), y, w - s(5), r.bottom);
+            if expanded {
+                text("收起", more, f.caption, GREEN, CENTER);
+                for (cmd, label, bounds) in m.chips(item, r.bottom) {
+                    let (ink, bg, edge) = match cmd {
+                        Command::Complete(_) => (GREEN, rgb(224, 245, 235), rgb(186, 229, 211)),
+                        Command::Waiting(_) => (AMBER, rgb(255, 247, 228), rgb(246, 224, 176)),
+                        Command::Source(_) if !item.has_source => (TEXT_MUTED, BG_BADGE, BG_BADGE),
+                        Command::Delete(_) => (TEXT_DANGER, BG_DANGER, rgb(249, 216, 216)),
+                        _ => (TEXT_PRIMARY, BG_SURFACE, BORDER_STRONG),
+                    };
+                    let border = if self.hover == Some(cmd) { ink } else { edge };
+                    fill_round_rect(dc, bounds, s(13), bg, Some(border));
+                    text(label, bounds, f.caption, ink, CENTER);
+                }
+            } else {
+                text("•••", more, f.caption, TEXT_SECONDARY, CENTER);
+            }
+            draw_line(dc, s(18), bottom - 1, w - s(18), bottom - 1, BORDER_LIGHT);
         }
         if self.rows.len() > m.page() {
-            let track = m.row_height * m.page() as i32;
+            let track = m.row_height * m.page() as i32 + m.extra_height();
             let thumb = (track * m.page() as i32 / self.rows.len() as i32).max(s(18));
             let y = m.top
                 + ((track - thumb) as usize * self.first / (self.rows.len() - m.page())) as i32;
@@ -478,7 +583,11 @@ impl Panel {
         fill_rect(dc, rect(0, m.bottom, w, h), BG_WINDOW);
         draw_line(dc, 0, m.bottom, w, m.bottom, BORDER_LIGHT);
         text(
-            "↑↓ 选择     Enter 编辑     Ctrl+N 新建     Ctrl+V 导入     右键更多",
+            if m.expanded.is_some() {
+                "点击标签操作     Esc 收起     Enter 编辑     Ctrl+Enter 切换完成"
+            } else {
+                "↑↓ 选择     Enter 编辑     Ctrl+N 新建     Ctrl+V 导入     右键展开操作"
+            },
             rect(s(18), m.bottom, w - s(16), h),
             f.caption,
             TEXT_SECONDARY,
@@ -516,6 +625,7 @@ pub(super) fn refresh(id: Option<u64>) {
 // 从通知进入时清空旧筛选，回到按到期时间排序的列表顶部。
 pub(super) fn show_all(id: Option<u64>) {
     if let Some(edit) = panel(|p| {
+        p.collapse();
         p.filter = Filter::All;
         p.first = 0;
         p.selected = 0;
@@ -547,57 +657,6 @@ fn fetch(id: u64) -> Result<Task, String> {
     })
 }
 
-fn menu(hwnd: HWND, task: &Task) -> Option<Command> {
-    let id = task.id;
-    let complete = if task.status == Status::Done {
-        "重新打开"
-    } else if task.repeat == Repeat::None {
-        "标为完成"
-    } else {
-        "完成本次并顺延"
-    };
-    let waiting = if task.status == Status::Waiting {
-        "移回待办"
-    } else {
-        "标为待回复"
-    };
-    let items = [
-        ("编辑待办", Command::Edit(id)),
-        (complete, Command::Complete(id)),
-        (waiting, Command::Waiting(id)),
-        ("只看此来源", Command::Source(id)),
-        ("删除…", Command::Delete(id)),
-    ];
-    unsafe {
-        let popup = CreatePopupMenu();
-        if popup.is_null() {
-            return None;
-        }
-        for (idx, (label, _)) in items.iter().enumerate() {
-            if matches!(items[idx].1, Command::Source(_)) && task.source.trim().is_empty() {
-                continue;
-            }
-            if matches!(items[idx].1, Command::Delete(_)) {
-                AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
-            }
-            AppendMenuW(popup, MF_STRING, idx + 1, to_wide(label).as_ptr());
-        }
-        let mut pt: POINT = mem::zeroed();
-        GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(
-            popup,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(popup);
-        items.get((cmd as usize).wrapping_sub(1)).map(|item| item.1)
-    }
-}
-
 fn execute(command: Command) -> Result<(), String> {
     let Some(hwnd) = panel(|p| p.hwnd) else {
         return Ok(());
@@ -623,10 +682,8 @@ fn execute(command: Command) -> Result<(), String> {
                 refresh(Some(id));
             }
         }
-        Command::Menu(id) => {
-            if let Some(action) = menu(hwnd, &fetch(id)?) {
-                return execute(action);
-            }
+        Command::Actions(id) => {
+            panel(|p| p.toggle_actions(id));
         }
         Command::Complete(id) | Command::Waiting(id) | Command::Delete(id) => {
             if editor::active() {
@@ -679,16 +736,35 @@ fn click(lp: LPARAM, right: bool) {
         if p.dirty && y >= m.top {
             return None;
         }
-        let cmd = m.hit(p.first, &p.rows, x, y, right)?;
-        if let Command::Edit(id) | Command::Complete(id) | Command::Menu(id) = cmd {
+        let cmd = m.hit(p.first, &p.rows, x, y, right);
+        if cmd.is_none() && m.in_actions(y) {
+            return None;
+        }
+        if !matches!(cmd, Some(Command::Actions(_))) {
+            p.collapse();
+        }
+        let cmd = cmd?;
+        if let Command::Edit(id) | Command::Complete(id) = cmd {
             p.selected = p.rows.iter().position(|r| r.id == id)?;
-            p.redraw();
+            p.navigate(0);
         }
         Some(cmd)
     })
     .flatten();
     if let Some(c) = cmd {
         run(c)
+    }
+}
+
+fn list_key(msg: &MSG, shift: bool) -> Option<u16> {
+    let vk = msg.wParam as u16;
+    // F10 可能走系统按键消息。仅把 Shift+F10 当作菜单键，保留 Alt 组合键。
+    match (msg.message, vk) {
+        (WM_KEYDOWN | WM_SYSKEYDOWN, VK_F10) => {
+            (shift && msg.lParam & (1 << 29) == 0).then_some(VK_APPS)
+        }
+        (WM_KEYDOWN, _) => Some(vk),
+        _ => None,
     }
 }
 
@@ -699,12 +775,33 @@ pub(super) fn handle_key(msg: &MSG) -> bool {
     if msg.hwnd != hwnd && msg.hwnd != edit {
         return false;
     }
+    let Some(vk) = list_key(msg, unsafe { GetKeyState(VK_SHIFT as i32) } < 0) else {
+        return false;
+    };
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-    let vk = msg.wParam as u16;
-    if dirty && matches!(vk, VK_UP | VK_DOWN | VK_RETURN | VK_PRIOR | VK_NEXT) {
+    if dirty
+        && matches!(
+            vk,
+            VK_UP | VK_DOWN | VK_RETURN | VK_PRIOR | VK_NEXT | VK_APPS
+        )
+    {
         refresh(None);
     }
     let selected = || panel(|p| p.selected_id()).flatten();
+    if vk == VK_APPS {
+        if msg.lParam & (1 << 30) == 0
+            && let Some(id) = selected()
+        {
+            run(Command::Actions(id));
+        }
+        return true;
+    }
+    if matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU) {
+        return false;
+    }
+    if panel(Panel::collapse) == Some(true) && vk == VK_ESCAPE {
+        return true;
+    }
     match vk {
         VK_ESCAPE => {
             if get_window_text(edit).is_empty() {
@@ -803,6 +900,8 @@ fn resize(hwnd: HWND, minimized: bool) {
         }
         panel(|p| {
             p.resume_id = p.selected_id();
+            p.expanded = None;
+            p.hover = None;
             p.minimized = true;
             p.rows = Vec::new();
         });
@@ -842,6 +941,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => {
                 if panel(|p| {
+                    p.collapse();
                     p.dirty = true;
                     !p.minimized
                 }) == Some(true)
@@ -903,9 +1003,49 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 click(lp, msg == WM_RBUTTONUP);
                 return 0;
             }
+            WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
+                panel(Panel::collapse);
+            }
+            WM_MOUSEMOVE => {
+                panel(|p| {
+                    if p.expanded.is_none() {
+                        return;
+                    }
+                    let m = p.layout();
+                    let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+                    let hover = if m.in_actions(y) {
+                        m.hit(p.first, &p.rows, x, y, false)
+                    } else {
+                        None
+                    };
+                    if p.hover != hover {
+                        if p.hover.is_none() {
+                            let mut track = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            TrackMouseEvent(&mut track);
+                        }
+                        p.hover = hover;
+                        p.redraw();
+                    }
+                });
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                panel(|p| {
+                    if p.hover.take().is_some() {
+                        p.redraw();
+                    }
+                });
+                return 0;
+            }
             WM_MOUSEWHEEL => {
                 let delta = (wp >> 16) as i16;
                 panel(|p| {
+                    p.collapse();
                     let page = p.layout().page();
                     let movement = -3 * delta.signum() as isize;
                     p.first = p
@@ -945,7 +1085,7 @@ fn create() -> Result<(), String> {
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: w!("MyToolsTodoList"),
+            lpszClassName: w!("PanToolsTodoList"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);
@@ -954,7 +1094,7 @@ fn create() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             class.lpszClassName,
-            w!("待办管理 · mytools"),
+            w!("待办管理 · PanTools"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             pt.x,
             pt.y,
@@ -1018,6 +1158,8 @@ fn create() -> Result<(), String> {
             rows: vec![],
             first: 0,
             selected: 0,
+            expanded: None,
+            hover: None,
             minimized: false,
             resume_id: None,
             minute: String::new(),
@@ -1048,6 +1190,21 @@ pub(super) fn show() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn shift_f10_maps_to_menu_key_without_consuming_alt_shortcuts() {
+        let mut key: MSG = unsafe { mem::zeroed() };
+        key.wParam = VK_F10 as WPARAM;
+        for message in [WM_KEYDOWN, WM_SYSKEYDOWN] {
+            key.message = message;
+            assert_eq!(list_key(&key, true), Some(VK_APPS));
+            assert_eq!(list_key(&key, false), None);
+        }
+        key.lParam = 1 << 29;
+        assert_eq!(list_key(&key, true), None);
+        key.wParam = VK_RETURN as WPARAM;
+        assert_eq!(list_key(&key, true), None);
+    }
 
     #[test]
     fn scaled_header_tabs_and_row_controls_do_not_overlap() {
@@ -1085,18 +1242,65 @@ mod tests {
             assert_eq!(m.hit(0, &rows, m.s(120), y, false), Some(Command::Edit(11)));
             assert_eq!(
                 m.hit(0, &rows, m.width - m.s(25), y, false),
-                Some(Command::Menu(11))
+                Some(Command::Actions(11))
             );
             assert_eq!(m.hit(0, &rows, m.s(120), m.bottom, false), None);
         }
     }
 
     #[test]
+    fn inline_actions_share_layout_and_hit_targets_at_each_scale() {
+        let mut rows: Vec<_> = (1..=12)
+            .map(|id| {
+                Row::new(
+                    &Task {
+                        id,
+                        source: "项目组".into(),
+                        status: Status::Waiting,
+                        repeat: Repeat::Weekly,
+                        ..Default::default()
+                    },
+                    "2026-12-26 10:00",
+                )
+            })
+            .collect();
+        rows[0].has_source = false;
+        rows[0].status = Status::Done;
+        for dpi in [96, 120, 144, 168, 192] {
+            let mut m = Layout::new(scale(MIN_WIDTH - 20, dpi), scale(MIN_HEIGHT - 40, dpi), dpi);
+            m.expanded = Some(0);
+            let top = m.row(0).bottom;
+            let tags = m.chips(&rows[0], top);
+            assert_eq!(tags[1].1, "重新打开");
+            let disabled = tags[3].2;
+            assert_eq!(m.hit(0, &rows, disabled.left + 2, top + 2, false), None);
+            assert_eq!(
+                m.hit(0, &rows, m.s(80), m.row(1).top + 1, false),
+                Some(Command::Edit(2))
+            );
+            let n = m.page() - 1;
+            m.expanded = Some(n);
+            let first = rows.len() - m.page();
+            let current = &rows[first + n];
+            let top = m.row(n).bottom;
+            let tags = m.chips(current, top);
+            assert_eq!(tags[1].1, "完成并顺延");
+            assert_eq!(tags[2].1, "移回待办");
+            assert_eq!(current.id, 12);
+            let mut edge = 0;
+            for (cmd, _, r) in tags {
+                assert!(r.left > edge && r.right < m.width && r.bottom < m.bottom);
+                assert_eq!(m.hit(first, &rows, r.left + 2, r.top + 1, false), Some(cmd));
+                edge = r.right;
+            }
+        }
+    }
+
+    #[test]
     fn reminders_retry_with_current_privacy_and_return_to_the_due_list() {
         use crate::todo;
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".dev")
-            .join(format!("todo-notify-test-{}", std::process::id()));
+        let dir =
+            Path::new(env!("OUT_DIR")).join(format!("todo-notify-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let mut config = crate::app::config::ToolConfig {
             enabled: true,
@@ -1153,9 +1357,8 @@ mod tests {
     fn idle_reminders_reopen_at_deadline_and_recheck_after_sleep_without_duplicate_delivery() {
         use crate::todo;
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".dev")
-            .join(format!("todo-schedule-test-{}", std::process::id()));
+        let dir =
+            Path::new(env!("OUT_DIR")).join(format!("todo-schedule-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("tasks.json");
         let first = "2026-12-26 08:00";
@@ -1230,9 +1433,7 @@ mod tests {
 
     #[test]
     fn hidden_list_filters_changes_status_and_reopens_local_data() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".dev")
-            .join(format!("todo-list-test-{}", std::process::id()));
+        let dir = Path::new(env!("OUT_DIR")).join(format!("todo-list-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let mut config = crate::app::config::ToolConfig {
             enabled: true,
@@ -1261,7 +1462,45 @@ mod tests {
         let visible = || panel(|p| p.rows.iter().map(|r| r.id).collect::<Vec<_>>()).unwrap();
         assert_eq!(visible().len(), 2);
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
-        execute(Command::Source(id)).unwrap();
+        let press = |r: RECT, right: bool| {
+            let x = (r.left + r.right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            click((x | (y << 16)) as LPARAM, right);
+        };
+        let first = panel(|p| p.layout().row(0)).unwrap();
+        press(first, true);
+        assert_eq!(panel(|p| p.expanded), Some(Some(id)));
+        let mut key: MSG = unsafe { mem::zeroed() };
+        key.hwnd = edit;
+        key.message = WM_KEYDOWN;
+        key.wParam = VK_ESCAPE as WPARAM;
+        assert!(super::super::handle_key(&key));
+        assert_eq!(panel(|p| p.expanded), Some(None));
+        key.wParam = VK_APPS as WPARAM;
+        assert!(super::super::handle_key(&key));
+        assert_eq!(panel(|p| p.expanded), Some(Some(id)));
+        key.message = WM_SYSKEYDOWN;
+        key.wParam = VK_RETURN as WPARAM;
+        assert!(!super::super::handle_key(&key));
+        assert_eq!(panel(|p| p.expanded), Some(Some(id)));
+        key.message = WM_KEYDOWN;
+        key.wParam = VK_APPS as WPARAM;
+        assert!(super::super::handle_key(&key));
+        assert_eq!(panel(|p| p.expanded), Some(None));
+        let tag = |idx: usize| {
+            panel(|p| {
+                let m = p.layout();
+                m.chips(&p.rows[p.selected], m.row(m.expanded.unwrap()).bottom)[idx].2
+            })
+            .unwrap()
+        };
+        click(
+            ((first.right - 15) | ((first.top + 9) << 16)) as LPARAM,
+            false,
+        );
+        press(tag(3), false);
+        assert_eq!(get_window_text(edit), "@项目 A");
+        assert_eq!(panel(|p| p.expanded), Some(None));
         assert_eq!(visible(), vec![id]);
         resize(hwnd, true);
         assert!(visible().is_empty());
@@ -1269,10 +1508,12 @@ mod tests {
         resize(hwnd, false);
         assert_eq!(visible(), vec![id]);
         assert_eq!(panel(|p| p.selected_id()), Some(Some(id)));
-        execute(Command::Waiting(id)).unwrap();
+        press(first, true);
+        press(tag(2), false);
         execute(Command::Filter(Filter::Waiting)).unwrap();
         assert_eq!(visible(), vec![id]);
-        execute(Command::Complete(id)).unwrap();
+        press(first, true);
+        press(tag(1), false);
         assert!(visible().is_empty());
         execute(Command::Filter(Filter::Done)).unwrap();
         set_window_text(edit, "供应商 样品");

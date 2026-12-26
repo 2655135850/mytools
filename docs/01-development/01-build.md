@@ -7,16 +7,20 @@
 - 图标资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
 - 链接配置：仓库内 [`.cargo/config.toml`](../../.cargo/config.toml) 已为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
 
-调试配置保留行号信息（`profile.dev.debug = "line-tables-only"`），减少日常重编的符号数据。直接运行已构建的调试程序即可启动托盘。
+调试配置保留行号信息（`profile.dev.debug = "line-tables-only"`），减少日常重编的符号数据。研发时从 `target\PanTools.exe` 启动托盘。
 
 ## 2. 常用命令
 
-在项目根目录执行以下命令。先确认 `target_directory` 和 `build_directory` 均指向项目下的 `.dev\build`，再按需检查、测试或构建。
+在项目根目录打开 PowerShell。构建、打包和清理前，先核对实际输出目录以及运行中的程序路径。
 
 ```powershell
-# 核对构建路径
 cargo metadata --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
+Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
+```
 
+确认 `target_directory` 和 `build_directory` 均指向项目内的 `target\build\`。若待替换的 EXE 正在运行，从托盘选择「退出 PanTools」。进程路径为空时可能是权限不足，先核实对应实例。
+
+```powershell
 # 静态类型检查
 cargo check
 
@@ -26,46 +30,46 @@ cargo test
 # 本机已安装当前用户及简体中文 OCR 语言包时，同时运行 Windows 系统识别测试
 cargo test -- --include-ignored
 
-# 调试构建（在 Cargo 构建目录的 debug 子目录生成 mytools.exe）
+# 调试构建（在 Cargo 构建目录的 debug 子目录生成 PanTools.exe）
 cargo build
 ```
 
-调试构建成功后，按[编译与运行](../../README.md#编译与运行)将 `.dev\build\debug\mytools.exe` 移到 `target\mytools.exe`，同名替换旧版本。失败时保留原入口。日常研发默认不打包。
+Rust 包名为 `pantools`，二进制目标为 `PanTools`。调试构建成功后，按[编译与运行](../../README.md#编译与运行)使用 `Move-Item` 将 `target\build\debug\PanTools.exe` 移到 `target\PanTools.exe`，同名替换旧版本。失败时保留原入口。日常研发默认不打包。
 
 ### 单文件打包
 
-仅在用户明确要求时生成免安装单文件。打包前核实 Cargo 目录并通过检查和测试。确认 `dist` 是项目内普通目录，已有 `mytools.exe` 是上次打包的文件且未被占用。保留可能存在的旧版 `mytools-data` 和其他用户文件，不清空目录。
+仅在用户明确要求打包时生成免安装单文件。打包前核实 Cargo 目录并通过检查和测试。确认 `target\` 和已存在的 `target\package\` 是项目内普通目录。若已有 `target\package\PanTools.exe`，先确认是上次打包的文件且未被占用。保留用户文件，不清空目录。
 
 在项目根目录的 PowerShell 中执行。`release` 表示 Cargo 优化构建。打包只复制 EXE，完成后核对 SHA-256。
 
 ```powershell
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw '构建失败，保留旧文件' }
-$source = '.\.dev\build\release\mytools.exe'
-$package = '.\dist\mytools.exe'
-New-Item -ItemType Directory -Path .\dist -Force -ErrorAction Stop | Out-Null
+$source = '.\target\build\release\PanTools.exe'
+$package = '.\target\package\PanTools.exe'
+New-Item -ItemType Directory -Path .\target\package -Force -ErrorAction Stop | Out-Null
 Copy-Item -LiteralPath $source -Destination $package -ErrorAction Stop
 if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $package).Hash) {
     throw '打包文件校验失败'
 }
-Get-ChildItem -LiteralPath .\dist -Force
+Get-ChildItem -LiteralPath .\target\package -Force
 ```
 
-验证本次只生成 `dist\mytools.exe`，没有覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
+验证本次只向打包目录写入 `target\package\PanTools.exe`，没有替换研发入口 `target\PanTools.exe` 或覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
 
-只交付 `dist\mytools.exe`，避免将旧目录中的个人配置、加密密钥或待办原文一并分发。打包不启动程序、不安装、不注册启动项。
+只交付 `target\package\PanTools.exe`。构建缓存、个人配置、加密密钥和待办原文均不随程序分发。打包不启动程序、不安装、不注册启动项。
 
-`target\mytools.exe` 和 `dist\mytools.exe` 都是免安装单文件，共用单实例互斥体。切换入口前先从托盘退出原实例。普通权限的重复启动可能无法唤醒管理员实例的设置窗，此时从已有托盘打开设置。可用 `Get-Process -Name mytools -ErrorAction SilentlyContinue | Select-Object Id, Path` 核对运行路径，权限不足时路径可能为空。
+两个免安装入口共用单实例互斥体。切换入口前先从托盘退出原实例。普通权限的重复启动可能无法唤醒管理员实例的设置窗，此时从已有托盘打开设置。
 
 ## 3. 项目内构建与清理
 
-仓库的 [`.cargo/config.toml`](../../.cargo/config.toml) 指定 `.dev\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
+项目根目录只使用 `target\` 存放构建产物。[`.cargo/config.toml`](../../.cargo/config.toml) 指定 `target\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
 
-核对构建目录后，按需运行 `cargo clean`。不要整体删除 `.dev\` 或将 `target\` 作为清理目标。保留 `.dev\` 和 `dist\mytools-data\` 内已有的旧版配置和待办。
+测试临时目录也放在 `target\` 内，测试结束后只清理本次生成的临时文件。确认 Cargo 的两个目录均为 `target\build\` 后，可按需运行 `cargo clean` 清理缓存。保留研发入口和已有打包产物，禁止整体删除 `target\`。
 
 ### 核对用户目录和登录启动
 
-两个入口都使用当前用户的 Windows 已知文件夹。漫游设置通常在 `%APPDATA%\mytools\config.json`，本机待办通常在 `%LOCALAPPDATA%\mytools\tasks.json`。更换 EXE 位置或工作目录不影响这两个路径。打开「App 本体设置」，分别点击「配置文件路径」「数据文件路径」旁的「打开目录」可核对实际位置。缺失的目录会先创建。
+两个入口都通过 `FOLDERID_Profile` 定位当前用户的 `%USERPROFILE%\.PanTools\`。更换 EXE 位置或工作目录不影响该路径。在「App 本体设置」中，分别点击「配置文件路径」和「数据文件路径」，应打开同一目录并分别选中 `config.json` 和 `tasks.json`。文件尚未创建时应只打开目录。
 
 「开机自启动」默认关闭，只有用户主动开启并保存才会登记当前用户的普通权限登录启动项，不会自动提权。启动项记录 EXE 的实际路径。若已开启，移动或停用原入口前，先在该入口关闭开关并保存，再从托盘退出。需要继续使用时，可在新入口重新开启并保存。
 
@@ -73,6 +77,6 @@ Get-ChildItem -LiteralPath .\dist -Force
 
 ## 4. 运行与调试注意事项
 
-- 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`：运行 `mytools.exe` 时不会弹出控制台黑窗，而执行 `cargo test` 时仍正常输出测试日志。
-- 更新入口时若遇到 `拒绝访问 (os error 5)`，先检查 `target\mytools.exe` 是否仍在运行。右键托盘选择「退出 mytools」后再替换。
+- 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`。运行 `PanTools.exe` 时不会弹出控制台黑窗，执行 `cargo test` 时仍正常输出测试日志。
+- 更新入口时若遇到 `拒绝访问 (os error 5)`，先检查 `target\PanTools.exe` 是否仍在运行。右键托盘选择「退出 PanTools」后再替换。
 - 使用 `cargo test --locked -- --include-ignored` 检查快捷键、原子保存、启动与托盘逻辑以及已安装的 OCR 语言包。

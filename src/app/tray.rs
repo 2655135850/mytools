@@ -168,7 +168,7 @@ impl TrayIcon {
         } else {
             to_wide(&format!("快捷启动菜单\t{quick_launch_trigger}"))
         };
-        let exit_label = to_wide("退出 mytools");
+        let exit_label = to_wide("退出 PanTools");
 
         // SAFETY: Win32 托盘右键菜单标准流程（先 SetForegroundWindow，结束后投递 WM_NULL 关闭菜单焦点）。
         unsafe {
@@ -234,7 +234,7 @@ impl TrayIcon {
         data.uCallbackMessage = WM_TRAY_ICON;
         data.hIcon = self.icon;
 
-        let tip = "mytools（双击打开设置）";
+        let tip = "PanTools（双击打开设置）";
         for (dst, src) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }

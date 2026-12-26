@@ -192,7 +192,7 @@ mod tests {
             r"src\main.rs",
             r"\\host\share",
             r"\\.\C:",
-            r"C:\does-not-exist-mytools-8472",
+            r"C:\does-not-exist-PanTools-8472",
             "C:\\\nD:\\",
             "file:///C:/",
             "javascript:alert(1)",

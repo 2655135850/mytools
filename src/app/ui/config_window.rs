@@ -46,7 +46,7 @@ use crate::app::ui::{
 };
 use crate::app::{AppAction, post_action};
 
-const CLASS_NAME: &str = "MyToolsUnifiedConfigWindow";
+const CLASS_NAME: &str = "PanToolsUnifiedConfigWindow";
 const TIMER_RECORD_RHOLD: usize = 7101;
 const RECORD_RHOLD_MS: u32 = 280;
 
@@ -288,14 +288,14 @@ impl ConfigWindowState {
         out
     }
 
-    fn path_directory(&self, idx: usize) -> Option<PathBuf> {
+    fn path_target(&self, idx: usize) -> Option<PathBuf> {
         let spec = self.specs.get(idx)?;
         let SettingValue::ReadOnlyPath(file) = self.values.get(spec.key).unwrap_or(&spec.default)
         else {
             return None;
         };
-        let parent = Path::new(file).parent()?;
-        parent.is_absolute().then(|| parent.to_path_buf())
+        let path = Path::new(file);
+        path.is_absolute().then(|| path.to_path_buf())
     }
 
     fn fit_window(&mut self) {
@@ -1779,7 +1779,7 @@ unsafe extern "system" fn wnd_proc(
                 RedrawWithCapture(bool),
                 Save,
                 Cancel,
-                OpenDir(PathBuf),
+                RevealFile(PathBuf),
                 SelectPopup {
                     key: String,
                     anchor: RECT,
@@ -1880,8 +1880,8 @@ unsafe extern "system" fn wnd_proc(
                                     state.stop_recording();
                                     post_action(AppAction::SetHotkeyCapture(false));
                                 }
-                                state.path_directory(idx)
-                                    .map_or(ClickOutcome::None, ClickOutcome::OpenDir)
+                                state.path_target(idx)
+                                    .map_or(ClickOutcome::None, ClickOutcome::RevealFile)
                             }
                             SettingKind::Text { .. } | SettingKind::Secret | SettingKind::EditableSelect { .. } => ClickOutcome::None,
                         }
@@ -1934,11 +1934,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 ClickOutcome::Save => trigger_save(),
                 ClickOutcome::Cancel => destroy(),
-                ClickOutcome::OpenDir(dir) => {
-                    let result = std::fs::create_dir_all(&dir)
-                        .map_err(|err| format!("无法创建目录：{err}"))
-                        .and_then(|()| open_directory_in_explorer(&dir));
-                    if let Err(err) = result {
+                ClickOutcome::RevealFile(file) => {
+                    if let Err(err) = reveal_setting_file(&file) {
                         super::show_info_message(hwnd, "打开目录", &err);
                     }
                 }
@@ -1980,6 +1977,18 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn reveal_setting_file(file: &Path) -> Result<(), String> {
+    if file.is_file() && crate::mouse_actions::reveal(file).is_ok() {
+        return Ok(());
+    }
+    // 未保存过待办时文件可能尚不存在。只保证目录可用，文件仍由各模块写入。
+    let dir = file.parent().ok_or("无法确定文件所在目录")?;
+    if !dir.is_dir() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("无法创建目录：{err}"))?;
+    }
+    open_directory_in_explorer(dir)
+}
+
 fn trigger_save() {
     let payload = CONFIG_STATE.with(|slot| {
         let guard = slot.borrow();
@@ -2002,8 +2011,8 @@ mod tests {
     use crate::app::startup::Registration;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWindowLongW};
 
-    const CONFIG_FILE: &str = r"C:\便携工具\配置\config.json";
-    const DATA_FILE: &str = r"C:\便携工具\数据\tasks.json";
+    const CONFIG_FILE: &str = r"C:\Users\Example\.PanTools\config.json";
+    const DATA_FILE: &str = r"C:\Users\Example\.PanTools\tasks.json";
 
     fn load_core(settings: &CoreSettings, startup: Option<Registration>) {
         ensure_created(ptr::null_mut()).unwrap();
@@ -2021,7 +2030,7 @@ mod tests {
     }
 
     #[test]
-    fn core_path_buttons_resolve_independent_directories_without_opening_them() {
+    fn core_path_buttons_target_distinct_files_in_the_same_directory() {
         load_core(&CoreSettings::default(), Some(Registration::Current));
         CONFIG_STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut().unwrap();
@@ -2039,7 +2048,7 @@ mod tests {
                 assert!(rows[idx].secondary_ctrl.unwrap().right < button.left);
                 let hit = state.hit_test(button.left + 5, button.top + 5);
                 assert_eq!(hit, HoverTarget::RowPrimary(idx));
-                assert_eq!(state.path_directory(idx).as_deref(), Path::new(file).parent());
+                assert_eq!(state.path_target(idx).as_deref(), Some(Path::new(file)));
             }
             state.load(
                 ConfigTarget::Tool("test".into()),

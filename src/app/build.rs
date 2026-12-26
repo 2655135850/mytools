@@ -65,8 +65,8 @@ fn main() {
     println!("cargo::rerun-if-changed=src/app/build.rs");
     println!("cargo::rerun-if-env-changed=WINDRES");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out.join("mytools.ico"), icon()).unwrap();
-    fs::write(out.join("mytools.rc"), "1 ICON \"mytools.ico\"\n").unwrap();
+    fs::write(out.join("PanTools.ico"), icon()).unwrap();
+    fs::write(out.join("PanTools.rc"), "1 ICON \"PanTools.ico\"\n").unwrap();
     let status = Command::new(env::var_os("WINDRES").unwrap_or_else(|| "windres".into()))
         .current_dir(&out)
         .env("TMPDIR", &out)
@@ -76,15 +76,15 @@ fn main() {
             "-O",
             "coff",
             "-i",
-            "mytools.rc",
+            "PanTools.rc",
             "-o",
-            "mytools-icon.o",
+            "PanTools-icon.o",
         ])
         .status()
         .expect("需要 GNU windres，请检查 PATH 或设置 WINDRES 指向资源编译器");
-    assert!(status.success(), "编译 mytools 程序图标失败");
+    assert!(status.success(), "编译 PanTools 程序图标失败");
     println!(
         "cargo::rustc-link-arg={}",
-        out.join("mytools-icon.o").display()
+        out.join("PanTools-icon.o").display()
     );
 }

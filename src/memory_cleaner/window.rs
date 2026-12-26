@@ -356,7 +356,7 @@ pub(super) fn show(plan: Vec<Action>, admin: bool) -> Result<(), String> {
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             lpfnWndProc: Some(proc),
-            lpszClassName: w!("MyToolsMemoryCleaner"),
+            lpszClassName: w!("PanToolsMemoryCleaner"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);

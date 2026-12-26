@@ -115,16 +115,16 @@ impl AppConfig {
     }
 }
 
-pub(super) fn resolve_user_dirs() -> Result<(PathBuf, PathBuf), String> {
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
-    Ok((
-        app_folder(&FOLDERID_RoamingAppData, "漫游配置")?,
-        app_folder(&FOLDERID_LocalAppData, "本地数据")?,
-    ))
+pub(super) fn resolve_user_dir() -> Result<PathBuf, String> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_Profile;
+    Ok(known_folder(&FOLDERID_Profile, "用户主目录")?.join(".PanTools"))
 }
 
 /// 由 Windows 解析当前用户的已知文件夹，支持文件夹重定向。仅在写入或浏览时建目录。
-pub(crate) fn app_folder(folder: &windows_sys::core::GUID, label: &str) -> Result<PathBuf, String> {
+pub(crate) fn known_folder(
+    folder: &windows_sys::core::GUID,
+    label: &str,
+) -> Result<PathBuf, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::{ptr, slice};
@@ -142,7 +142,7 @@ pub(crate) fn app_folder(folder: &windows_sys::core::GUID, label: &str) -> Resul
         );
         if hr < 0 || raw.is_null() {
             CoTaskMemFree(raw.cast());
-            return Err(format!("读取系统{label}目录失败（0x{hr:08X}）"));
+            return Err(format!("读取{label}失败（0x{hr:08X}）"));
         }
         let mut len = 0;
         while *raw.add(len) != 0 {
@@ -153,9 +153,9 @@ pub(crate) fn app_folder(folder: &windows_sys::core::GUID, label: &str) -> Resul
         path
     };
     if !path.is_absolute() {
-        return Err(format!("系统{label}目录未返回完整路径"));
+        return Err(format!("{label}未返回完整路径"));
     }
-    Ok(path.join("mytools"))
+    Ok(path)
 }
 
 /// 读取配置；若不存在则自动创建默认配置并落盘，确保目录与配置文件命名唯一且规范。
@@ -333,14 +333,14 @@ pub(super) fn app_setting_specs(
         SettingSpec {
             key: "config_path",
             label: "配置文件路径",
-            description: "快捷键和工具设置所在目录",
+            description: "打开目录并选中快捷键和工具设置文件",
             kind: SettingKind::ReadOnlyPath,
             default: SettingValue::ReadOnlyPath(config_path.display().to_string()),
         },
         SettingSpec {
             key: "data_path",
             label: "数据文件路径",
-            description: "本地待办和提醒数据所在目录",
+            description: "打开目录并选中待办和提醒数据文件",
             kind: SettingKind::ReadOnlyPath,
             default: SettingValue::ReadOnlyPath(data_path.display().to_string()),
         },
@@ -589,32 +589,29 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".dev")
-            .join(format!(
-                "mytools-config-{case}-{}-{nonce}",
-                std::process::id()
-            ));
+        let dir = Path::new(env!("OUT_DIR")).join(format!(
+            "pantools-config-{case}-{}-{nonce}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn settings_and_tasks_use_their_windows_known_folders() {
-        use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
-        let (config, data) = resolve_user_dirs().unwrap();
-        assert!(config.is_absolute() && data.is_absolute());
+    fn settings_and_tasks_share_one_folder_under_the_windows_profile() {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Profile;
+        let home = known_folder(&FOLDERID_Profile, "用户主目录").unwrap();
+        let dir = resolve_user_dir().unwrap();
+        assert!(dir.is_absolute());
+        assert_eq!(dir, home.join(".PanTools"));
         assert_eq!(
-            config,
-            app_folder(&FOLDERID_RoamingAppData, "配置").unwrap()
+            dir.join(CONFIG_FILE_NAME),
+            home.join(".PanTools/config.json")
         );
-        assert_eq!(data, app_folder(&FOLDERID_LocalAppData, "数据").unwrap());
-        assert!(
-            config
-                .join(CONFIG_FILE_NAME)
-                .ends_with("mytools/config.json")
+        assert_eq!(
+            crate::todo::data_path(&dir),
+            home.join(".PanTools/tasks.json")
         );
-        assert!(crate::todo::data_path(&data).ends_with("mytools/tasks.json"));
     }
 
     #[test]
@@ -760,8 +757,8 @@ mod tests {
     #[test]
     fn unified_setting_values_roundtrip_for_app_and_tools() {
         let mut core = CoreSettings::default();
-        let cfg_path = Path::new(r"D:\漫游\mytools\config.json");
-        let data_path = Path::new(r"D:\本地\mytools\tasks.json");
+        let cfg_path = Path::new(r"D:\用户\.PanTools\config.json");
+        let data_path = Path::new(r"D:\用户\.PanTools\tasks.json");
         let mut app_vals =
             extract_app_setting_values(&core, cfg_path, data_path, Some(Registration::Off));
         app_vals.insert(

@@ -286,7 +286,7 @@ pub(crate) fn open(
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: w!("MyToolsSelectList"),
+            lpszClassName: w!("PanToolsSelectList"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);

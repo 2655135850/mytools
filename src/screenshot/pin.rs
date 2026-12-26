@@ -25,7 +25,7 @@ use crate::app::ui::{
     get_window_text, module_handle, set_window_text, show_info_message, to_wide, window_dpi,
 };
 
-const CLASS: &str = "MyToolsPinnedScreenshot";
+const CLASS: &str = "PanToolsPinnedScreenshot";
 const EDIT: usize = 1;
 const UNDO: usize = 2;
 const COPY: usize = 3;
@@ -152,7 +152,7 @@ unsafe fn show_zoom_hint(owner: HWND, mut hint: HWND, cursor: POINT, label: &str
         if hint.is_null() {
             let mut wc: WNDCLASSW = mem::zeroed();
             wc.hInstance = module_handle();
-            wc.lpszClassName = w!("MyToolsPinZoom");
+            wc.lpszClassName = w!("PanToolsPinZoom");
             wc.lpfnWndProc = Some(zoom_hint_proc);
             RegisterClassW(&wc);
             hint = CreateWindowExW(
@@ -243,7 +243,7 @@ pub fn show(
 ) -> Result<(), String> {
     image.validate()?;
     let class = to_wide(CLASS);
-    let name = to_wide("mytools 贴图");
+    let name = to_wide("PanTools 贴图");
     unsafe {
         let instance = module_handle();
         let mut wc: WNDCLASSW = mem::zeroed();

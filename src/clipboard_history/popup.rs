@@ -281,7 +281,7 @@ pub(super) fn toggle() -> Result<(), String> {
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: w!("MyToolsClipboardHistory"),
+            lpszClassName: w!("PanToolsClipboardHistory"),
             ..mem::zeroed()
         };
         RegisterClassExW(&class);

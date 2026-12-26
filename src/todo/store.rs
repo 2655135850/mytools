@@ -541,9 +541,8 @@ mod tests {
     }
 
     fn with_store(case: &str, test: impl FnOnce(&mut Store)) {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".dev")
-            .join(format!("todo-test-{case}-{}", std::process::id()));
+        let dir =
+            Path::new(env!("OUT_DIR")).join(format!("todo-test-{case}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("tasks.json");
         let mut store = Store::open(path.clone()).unwrap();

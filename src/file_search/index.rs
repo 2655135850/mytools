@@ -627,10 +627,7 @@ mod tests {
 
     #[test]
     fn live_updates_rename_subtrees_refresh_and_discard_old_queries() {
-        let root = std::env::current_dir()
-            .unwrap()
-            .join(".dev")
-            .join(format!("search-test-{}", std::process::id()));
+        let root = Path::new(env!("OUT_DIR")).join(format!("search-test-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Clean(PathBuf);
         impl Drop for Clean {
