@@ -2,6 +2,7 @@
 name = "mytools"
 version = "0.1.0"
 edition = "2024"
+build = "src/app/build.rs"
 description = "Windows 个人一体化极简效率工具"
 
 [dependencies]

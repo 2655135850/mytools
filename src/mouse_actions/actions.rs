@@ -13,9 +13,11 @@ use crate::screenshot::{self, recognition::Image};
 
 use super::selection::{Apartment, Item};
 use super::target::Target;
+use super::window_pin::WindowPin;
 
 #[derive(Default)]
 pub struct Context {
+    pub window: Option<WindowPin>,
     pub items: Vec<Item>,
     pub copied: Option<Target>,
     pub selected: Option<String>,
@@ -68,6 +70,7 @@ pub enum Group {
     Clipboard,
     Image,
     ImageAi,
+    Window,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +86,7 @@ pub enum Icon {
     Search,
     Locate,
     Web,
+    WindowPin,
 }
 
 pub struct Action {
@@ -258,6 +262,15 @@ const ACTIONS: &[Action] = &[
         available: |ctx| matches!(ctx.copied, Some(Target::Web { .. })),
         run: |_, ctx| ctx.copied.as_ref().ok_or("未识别到链接")?.open_web(),
     },
+    Action {
+        key: "pin_window",
+        label: "置顶窗口",
+        description: "切换鼠标指针下程序窗口的置顶状态",
+        group: Group::Window,
+        icon: Icon::WindowPin,
+        available: |ctx| ctx.window.is_some(),
+        run: |_, ctx| ctx.window.as_ref().ok_or("未找到目标窗口")?.apply(),
+    },
 ];
 
 fn take_image(ctx: &mut Context) -> Result<Image, String> {
@@ -265,6 +278,14 @@ fn take_image(ctx: &mut Context) -> Result<Image, String> {
 }
 
 impl Action {
+    pub fn menu_label(&self, ctx: &Context) -> &'static str {
+        if self.group == Group::Window && ctx.window.as_ref().is_some_and(WindowPin::is_topmost) {
+            "取消置顶"
+        } else {
+            self.label
+        }
+    }
+
     pub fn uses_image(&self) -> bool {
         matches!(self.group, Group::Image | Group::ImageAi)
     }

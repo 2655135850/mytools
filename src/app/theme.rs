@@ -303,51 +303,19 @@ pub fn draw_toggle(hdc: HDC, rect: RECT, on: bool, dpi: u32) {
     fill_round_rect(hdc, knob_rect, knob_d / 2, BG_SURFACE, None);
 }
 
-/// 在内存中直接合成 32x32 极简图标，无需任何外部 `.ico` 文件依赖。
+/// 托盘和设置窗口从 EXE 的第一个图标组读取原生 32 像素图标。
 pub fn create_app_icon() -> HICON {
-    const SIZE: usize = 32;
-    let mut pixels = vec![0u32; SIZE * SIZE];
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LoadImageW};
+    // 不使用 LR_SHARED，退出时由宿主统一释放。
+    unsafe { LoadImageW(super::ui::module_handle(), 1u16 as _, IMAGE_ICON, 32, 32, 0) }
+}
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            // 深炭黑圆角底板（四象限极简工具箱网格意象）
-            let fx = x as f32 + 0.5 - 16.0;
-            let fy = y as f32 + 0.5 - 16.0;
-            let half = 13.5_f32;
-            let radius = 6.5_f32;
-            let qx = fx.abs() - (half - radius);
-            let qy = fy.abs() - (half - radius);
-            let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
-
-            if dist <= 0.6 {
-                let alpha = if dist <= -0.5 {
-                    255u32
-                } else {
-                    (((0.6 - dist) / 1.1).clamp(0.0, 1.0) * 255.0) as u32
-                };
-
-                // 中心 2x2 极简白色几何块，代表一体化多模块工具集
-                let in_tl = (8..=14).contains(&x) && (8..=14).contains(&y);
-                let in_tr = (17..=23).contains(&x) && (8..=14).contains(&y);
-                let in_bl = (8..=14).contains(&x) && (17..=23).contains(&y);
-                let in_br = (17..=23).contains(&x) && (17..=23).contains(&y);
-
-                let (r, g, b) = if in_tl || in_bl || in_br {
-                    (250u32, 250u32, 250u32)
-                } else if in_tr {
-                    // 右上角微点缀翠绿，呼应极简状态点
-                    (52u32, 211u32, 153u32)
-                } else {
-                    (24u32, 24u32, 27u32)
-                };
-
-                // BGRA（顶行优先）
-                pixels[y * SIZE + x] = (alpha << 24) | (r << 16) | (g << 8) | b;
-            }
-        }
-    }
-
-    icon_from_pixels(SIZE, &pixels)
+#[test]
+fn app_icon_loads_from_the_executable() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    let icon = create_app_icon();
+    assert!(!icon.is_null(), "未能从 EXE 加载图标资源");
+    assert_ne!(unsafe { DestroyIcon(icon) }, 0);
 }
 
 /// 从自顶向下的方形 BGRA 像素创建图标。调用方负责 DestroyIcon。

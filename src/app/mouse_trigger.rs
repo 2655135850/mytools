@@ -23,6 +23,15 @@ pub const TIMER_ID_RHOLD: usize = 9001;
 const RHOLD_DELAY_MS: u32 = 320;
 const RHOLD_DRAG_TOLERANCE: i32 = 8;
 
+// x64 的 LPARAM 可完整携带两个有符号屏幕坐标，避免异步调度后读到已移动的指针。
+fn pack_point(pt: POINT) -> LPARAM {
+    ((pt.x as u32 as u64) | ((pt.y as u64) << 32)) as LPARAM
+}
+
+pub fn unpack_point(value: LPARAM) -> (i32, i32) {
+    (value as i32, (value as i64 >> 32) as i32)
+}
+
 /// 单条活动全局鼠标触发绑定。
 #[derive(Debug, Clone, Copy)]
 pub struct MouseBinding {
@@ -131,8 +140,8 @@ pub fn on_host_rhold_cancel(host_hwnd: HWND) {
     }
 }
 
-/// 计时器到期时确认右键仍按下且未被拖拽取消，返回待触发的绑定 ID。
-pub fn on_host_rhold_timer(host_hwnd: HWND) -> Option<i32> {
+/// 计时器到期时确认右键仍按下且未被拖拽取消，返回绑定 ID 和按下位置。
+pub fn on_host_rhold_timer(host_hwnd: HWND) -> Option<(i32, (i32, i32))> {
     // SAFETY: 一次性计时器触发后立即销毁。
     unsafe {
         KillTimer(host_hwnd, TIMER_ID_RHOLD);
@@ -144,7 +153,7 @@ pub fn on_host_rhold_timer(host_hwnd: HWND) -> Option<i32> {
         let mut st = slot.borrow_mut();
         if st.rhold_active && !st.rhold_triggered && rbutton_down {
             st.rhold_triggered = true;
-            Some(st.rhold_binding_id)
+            Some((st.rhold_binding_id, (st.rhold_down_pt.x, st.rhold_down_pt.y)))
         } else {
             st.rhold_active = false;
             None
@@ -214,7 +223,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     let host = st.host_hwnd;
                     // SAFETY: 异步投递触发消息，绝不在低级钩子中同步执行 UI 逻辑。
                     unsafe {
-                        PostMessageW(host, WM_APP_MOUSE_TRIGGER, id as WPARAM, 0);
+                        PostMessageW(host, WM_APP_MOUSE_TRIGGER, id as WPARAM, pack_point(info.pt));
                     }
                     return true;
                 }
@@ -237,7 +246,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     let host = st.host_hwnd;
                     st.suppress_x_up = xbtn;
                     unsafe {
-                        PostMessageW(host, WM_APP_MOUSE_TRIGGER, id as WPARAM, 0);
+                        PostMessageW(host, WM_APP_MOUSE_TRIGGER, id as WPARAM, pack_point(info.pt));
                     }
                     return true;
                 }
@@ -306,5 +315,12 @@ unsafe extern "system" fn low_level_mouse_proc(
     } else {
         // SAFETY: 未命中的鼠标事件继续传递给系统下一钩子。
         unsafe { CallNextHookEx(ptr::null_mut(), n_code, wparam, lparam) }
+    }
+}
+
+#[test]
+fn trigger_preserves_signed_virtual_screen_coordinates() {
+    for (x, y) in [(0, 0), (-1920, 310), (28, -760), (-35400, -45200), (42100, 24)] {
+        assert_eq!(unpack_point(pack_point(POINT { x, y })), (x, y));
     }
 }

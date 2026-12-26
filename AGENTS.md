@@ -58,13 +58,14 @@
 | `src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [src/main.rs](src/main.rs) · `main` |
 | `src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [src/app/mod.rs](src/app/mod.rs) · `run`, `build_registry` |
 | `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
-| `src/mouse_actions/` | 鼠标快捷操作（选词、文件选择、剪贴板图片与地址导航） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
+| `src/mouse_actions/` | 鼠标快捷操作（窗口置顶、选词、文件选择、剪贴板图片与地址导航） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
 | `src/ai/` | 服务商、模型列表、密钥、识别翻译与结果对照窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
 | `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
 | `src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [src/file_search/mod.rs](src/file_search/mod.rs) · `FileSearch`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |
 | `target/` | 研发版启动目录，仅保留 `mytools.exe` | Git 忽略，构建与打包规则见下文 |
+| `dist/` | 用户明确要求打包时生成的单文件发布目录，仅保留 `mytools.exe` | Git 忽略，见[单文件打包](docs/01-development/01-build.md#单文件打包) |
 
 各工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和资源清理。
 
@@ -85,6 +86,8 @@
 
 项目的 `.cargo/config.toml` 将 Cargo 产物放入 `.dev\build\`。构建和清理前核对实际目录，避免终端环境变量或命令行参数覆盖项目配置。
 
+构建需要 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试版和发布版都必须内嵌同一套多尺寸程序图标。
+
 1. 运行 `cargo check` 检查类型。
 2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
 3. 运行 `cargo build` 构建调试版。成功后按[构建与验证](docs/01-development/01-build.md)更新项目内的唯一启动文件。
@@ -94,6 +97,7 @@
 1. **单一入口**。项目 `target\` 只保留实际的 `mytools.exe`。不放快捷方式、缓存、其他版本或备份，不从 Cargo 中间目录启动程序。
 2. **更新与清理**。替换前核实并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。只清理已确认的项目构建产物，禁止将 `.dev\` 整体或 `target\` 作为清理目标。
 3. **上线版本由用户单独维护**。日常研发默认不打包。未经明确要求，不执行 `cargo build --release`，不生成分发包，不安装、发布或覆盖上线版本。个人配置、凭据及构建缓存不得随程序分发。
+4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --release --locked`。成功后仅将项目内 `.dev\build\release\mytools.exe` 复制到 `dist\mytools.exe`。核对文件哈希、嵌入图标和目录内容。打包不替换 `target\` 研发入口，不自动运行发布版、注册自启动或写入用户配置。
 
 ## 技能索引
 

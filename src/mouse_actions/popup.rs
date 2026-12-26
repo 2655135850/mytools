@@ -28,6 +28,7 @@ use windows_sys::core::w;
 use super::actions::{Action, Context, Group, Icon};
 use super::selection::Source;
 use super::target::Target;
+use super::window_pin::WindowPin;
 use crate::app::clipboard;
 use crate::app::theme::{
     DoubleBuffer, FontSet, draw_circle, draw_line, draw_text, fill_rect, fill_round_rect,
@@ -87,7 +88,10 @@ pub fn is_foreground() -> bool {
     !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
 }
 
-pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
+pub fn toggle(
+    actions: Vec<&'static Action>,
+    trigger_point: Option<(i32, i32)>,
+) -> Result<(), String> {
     if !WINDOW.get().is_null() {
         destroy();
         return Ok(());
@@ -98,8 +102,21 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     if actions.is_empty() {
         return Ok(());
     }
-    let mut point = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut point) };
+    let point = if let Some((x, y)) = trigger_point {
+        POINT { x, y }
+    } else {
+        let mut point = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return Ok(());
+        }
+        point
+    };
+    // 先命中原窗口，再创建菜单和查询选区。点菜单时指针已不在原来的位置。
+    let pin = if actions.iter().any(|a| a.group == Group::Window) {
+        WindowPin::at_point(point)
+    } else {
+        None
+    };
     let hwnd = window(point)?;
     let target = hwnd as isize;
     let (tx, result) = mpsc::channel();
@@ -121,7 +138,10 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
                 return;
             }
             let snapshot = clipboard::snapshot(read_clipboard, read_image, search_clipboard);
-            let mut ctx = Context::default();
+            let mut ctx = Context {
+                window: pin,
+                ..Default::default()
+            };
             let mut file = None;
             if read_text && !stop.load(Ordering::Relaxed) {
                 ctx.selected = source.selected_text();
@@ -345,8 +365,13 @@ impl Menu {
         } else {
             "项目"
         };
-        let title = if let Some(image) = &context.image
-            && actions.iter().all(|a| a.uses_image())
+        // 窗口操作独立排在底部，保留选区、图片或剪贴板原有的来源标题。
+        let title = if actions.iter().all(|a| a.group == Group::Window) {
+            "窗口操作".to_owned()
+        } else if let Some(image) = &context.image
+            && actions
+                .iter()
+                .all(|a| a.uses_image() || a.group == Group::Window)
         {
             format!("图片  {} × {}", image.width, image.height)
         } else if let Some(text) = &context.selected {
@@ -355,7 +380,9 @@ impl Menu {
             && items.is_empty()
         {
             format!("已复制文字  {} 字", text.chars().count())
-        } else if actions.iter().all(|a| a.group == Group::Clipboard)
+        } else if actions
+            .iter()
+            .all(|a| matches!(a.group, Group::Clipboard | Group::Window))
             && let Some(target) = &context.copied
         {
             target.title().to_owned()
@@ -381,8 +408,9 @@ impl Menu {
                 });
             }
             // 同一组只预览一次。两个目录同时可搜索时，分别标注来源。
-            let preview = if action.group == Group::Clipboard && previous != Some(Group::Clipboard)
-            {
+            let preview = if action.group == Group::Window {
+                context.window.as_ref().map(WindowPin::label)
+            } else if action.group == Group::Clipboard && previous != Some(Group::Clipboard) {
                 context.copied.as_ref().map(|target| {
                     let mut text = target.preview();
                     if separator {
@@ -510,7 +538,7 @@ impl Menu {
             if self.selected == Some(i) {
                 fill_round_rect(dc, r, s(6), rgb(65, 69, 76), None);
             }
-            let mut label = row.action.label;
+            let mut label = row.action.menu_label(&self.context);
             let mut icon = row.action.icon;
             let mut label_rect = RECT { left: s(44), ..r };
             if let Some(preview) = &row.preview {
@@ -522,7 +550,9 @@ impl Menu {
                 }
                 label_rect.top += s(4);
                 label_rect.bottom = r.top + s(26);
-                let ellipsis = if matches!(&self.context.copied, Some(Target::Path(_))) {
+                let ellipsis = if row.action.group != Group::Window
+                    && matches!(&self.context.copied, Some(Target::Path(_)))
+                {
                     DT_PATH_ELLIPSIS
                 } else {
                     DT_END_ELLIPSIS
@@ -563,6 +593,23 @@ impl Menu {
             bottom: y + s(b + 10) - s(10),
         };
         match icon {
+            Icon::WindowPin => {
+                let pinned = self
+                    .context
+                    .window
+                    .as_ref()
+                    .is_some_and(WindowPin::is_topmost);
+                let color = if pinned {
+                    rgb(211, 124, 54)
+                } else {
+                    rgb(20, 155, 134)
+                };
+                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), color, None);
+                fill_round_rect(dc, rect(20, -6, 29, -4), s(1), TEXT, None);
+                fill_rect(dc, rect(22, -4, 27, 0), TEXT);
+                fill_round_rect(dc, rect(19, 0, 30, 2), s(1), TEXT, None);
+                fill_rect(dc, rect(24, 2, 25, 7), TEXT);
+            }
             Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai => {
                 let (label, color) = match icon {
                     Icon::Pin => ("贴", rgb(36, 123, 211)),
@@ -733,6 +780,55 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_pin_is_a_separate_toggle_and_preserves_the_source_title() {
+        use super::super::actions;
+        use crate::app::config::ToolConfig;
+        let build = |ctx: Context| {
+            let actions = actions::enabled(&ToolConfig::default())
+                .into_iter()
+                .filter(|a| (a.available)(&ctx))
+                .collect();
+            Menu::new(ctx, actions, 96)
+        };
+        for (pinned, label) in [(false, "置顶窗口"), (true, "取消置顶")] {
+            let menu = build(Context {
+                window: Some(WindowPin::sample(pinned)),
+                ..Default::default()
+            });
+            assert_eq!(menu.title, "窗口操作");
+            assert_eq!(menu.rows.len(), 1);
+            let row = &menu.rows[0];
+            assert!(!row.separator && !row.action.online() && !row.action.uses_image());
+            assert_eq!(row.preview.as_deref(), Some("测试窗口"));
+            assert_eq!(row.action.menu_label(&menu.context), label);
+        }
+        let link = build(Context {
+            window: Some(WindowPin::sample(false)),
+            copied: Target::parse("https://example.org/"),
+            ..Default::default()
+        });
+        assert_eq!(link.title, "已复制网页链接");
+        assert_eq!(link.rows.len(), 2);
+        assert!(link.rows[1].separator && link.rows[1].action.group == Group::Window);
+        let image = build(Context {
+            window: Some(WindowPin::sample(true)),
+            image: Some(Image {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            }),
+            ..Default::default()
+        });
+        assert!(image.title.contains("1 × 1"));
+        assert_eq!(image.image_header, Some(22));
+        assert!(image.rows.last().unwrap().separator);
+        assert_eq!(
+            image.rows.last().unwrap().preview.as_deref(),
+            Some("测试窗口")
+        );
+    }
 
     #[test]
     fn closing_cancels_pending_context_and_destroys_the_hidden_window() {

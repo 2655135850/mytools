@@ -13,7 +13,8 @@
 | `src/app/hotkey.rs` | 统一触发器（键盘组合键 + 鼠标中键/侧键/长按右键）解析、规范化显示与注册管理 |
 | `src/app/mouse_trigger.rs` | 低级鼠标钩子 `WH_MOUSE_LL`（仅存在鼠标触发绑定时按需挂载，支持侧键/中键与右键长按判定） |
 | `src/app/clipboard.rs` | 剪贴板文字、图片和文件快照读取，以及统一的剪贴板写入接口 |
-| `src/app/theme.rs` | 极简配色规范、DPI 缩放、ClearType 字体、双缓冲绘制辅助与内存合成 32x32 程序图标 |
+| [`src/app/build.rs`](../../src/app/build.rs) | 构建时生成 16 至 256 像素的 10 档图标并链接到 EXE，供资源管理器、托盘及设置窗共用 |
+| `src/app/theme.rs` | 极简配色规范、DPI 缩放、ClearType 字体、双缓冲绘制辅助及程序图标资源加载 |
 | `src/app/tray.rs` | 系统托盘图标管理、资源管理器重启恢复（`TaskbarCreated`）与极简右键菜单 |
 | `src/app/ui/main_window.rs` | 固定大小可滚动极简主设置窗（顶部定位搜索、中部工具列表双击进配置、底部 App 本体设置） |
 | `src/app/ui/config_window.rs` | 统一极简配置窗口引擎（App 本体设置与所有内置工具配置共用） |
@@ -104,7 +105,8 @@
         "open_url": true,
         "reveal": true,
         "search_folder": true,
-        "search_clipboard_folder": true
+        "search_clipboard_folder": true,
+        "pin_window": true
       }
     },
     "screenshot": {
@@ -120,7 +122,7 @@
 }
 ```
 
-鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。文件菜单开关见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
+鼠标侧键保存为 `"MouseX1"` 或 `"MouseX2"`，可叠加修饰键，如 `"Ctrl+MouseX1"`。截图保存目录与滚动间隔见[截图工具设置](../03-screenshot/01-capture.md)。窗口置顶等菜单开关见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
 
 出现写入错误时，设置窗会显示失败路径。[AI 助手](../05-ai/01-assistant.md)使用 Windows 当前用户 DPAPI 保护密钥，JSON 只保存密文或空字符串。[剪贴板](../06-clipboard-history/01-history.md)与[文件搜索](../07-file-search/01-search.md)只保存工具设置，历史记录和索引仅在内存中使用。
 
@@ -132,5 +134,7 @@
 2. 在 `src/main.rs` 声明 `mod <模块名>;`，并在 `src/app/mod.rs` 的 `build_registry()` 中增加一行 `registry.register(...)`。
 
 接入后，该工具将自动获得主设置窗搜索/列表管理、统一风格配置界面、JSON 配置持久化、独立触发键绑定。`ToolMeta.default_hotkey` 用于首次初始化与恢复默认设置。只有 `supports_quick_launch` 为真的工具支持无选中快捷启动。注册时 `ToolModule::mouse_scope` 根据工具配置返回过滤函数。低级钩子只检查前台窗口与剪贴板格式标志，在工具线程读取选中项、剪贴板文字和图片。
+
+侧键、中键和长按右键触发时，`LaunchContext.trigger_point` 随动作队列传递按下时的虚拟屏幕坐标，保留负坐标。键盘或快捷启动入口调用时该值为空。窗口命中检测在钩子返回后执行。
 
 `ToolModule::config_specs` 默认组合公共项与工具项。AI 助手只从截图和鼠标菜单调用，覆盖该方法隐藏无独立用途的触发键。`prepare_save` 在原子写入前校验待保存副本，负责密钥加密或容量检查，失败时不应用新配置。

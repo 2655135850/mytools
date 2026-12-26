@@ -4,6 +4,7 @@
 
 - 操作系统：Windows 10 / 11（x64）
 - Rust 工具链：已核实 `rustc 1.100.1`（`stable-x86_64-pc-windows-gnu`）
+- 图标资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
 - 链接配置：仓库内 [`.cargo/config.toml`](../../.cargo/config.toml) 已为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
 
 调试配置保留行号信息（`profile.dev.debug = "line-tables-only"`），减少日常重编的符号数据。直接运行已构建的调试程序即可启动托盘。
@@ -30,6 +31,31 @@ cargo build
 ```
 
 调试构建成功后，按[编译与运行](../../README.md#编译与运行)将 `.dev\build\debug\mytools.exe` 移到 `target\mytools.exe`，同名替换旧版本。失败时保留原入口。日常研发默认不打包，上线版本由用户单独维护。
+
+### 单文件打包
+
+仅在用户明确要求打包时执行。先按上节核实 Cargo 目录并通过检查和测试。打包前核对 `dist` 是项目内的普通目录，若已有同名文件，确认是上次生成的分发副本且未被占用。发现外部链接、用户维护的上线版本或无关文件时，保留原文件，不清空目录。
+
+在项目根目录的 PowerShell 中执行。发布构建完成后只复制 EXE，并核对源文件和分发副本的 SHA-256。
+
+```powershell
+cargo build --release --locked
+if ($LASTEXITCODE -ne 0) { throw '发布构建失败，保留旧文件' }
+$source = '.\.dev\build\release\mytools.exe'
+$package = '.\dist\mytools.exe'
+New-Item -ItemType Directory -Path .\dist -Force -ErrorAction Stop | Out-Null
+Copy-Item -LiteralPath $source -Destination $package -ErrorAction Stop
+if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $package).Hash) {
+    throw '打包文件校验失败'
+}
+Get-ChildItem -LiteralPath .\dist -Force
+```
+
+验证 `dist` 仅有 `mytools.exe`。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
+
+只分发 `dist\mytools.exe`，不附带图标、密钥、配置、构建缓存或安装程序。发布版使用[当前用户的漫游配置目录](../02-app/01-design.md)，不读取项目内的 `.dev\config.json`。打包后不自动运行或安装。
+
+单独试运行发布版前，先从托盘退出研发版。两个版本以不同的 Windows 完整性级别运行时，单实例检测可能失效，导致两个托盘实例争用快捷键。可用 `Get-Process -Name mytools -ErrorAction SilentlyContinue | Select-Object Id, Path` 核对运行路径。
 
 ## 3. 项目内构建与清理
 

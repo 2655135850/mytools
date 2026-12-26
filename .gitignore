@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+# Standalone EXE produced only when packaging is requested
+/dist/
 # Project-local development settings and Cargo cache
 /.dev/
 **/*.rs.bk

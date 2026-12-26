@@ -76,6 +76,8 @@ pub struct ToolMeta {
 #[allow(dead_code)]
 pub struct LaunchContext<'a> {
     pub owner_hwnd: isize,
+    /// 鼠标触发时的屏幕坐标。键盘与菜单启动时为空。
+    pub trigger_point: Option<(i32, i32)>,
     pub tool_config: &'a ToolConfig,
     pub config_dir: &'a Path,
 }

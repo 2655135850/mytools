@@ -61,7 +61,7 @@ pub enum AppAction {
     ToggleQuickLaunch,
     ShowQuickLaunch,
     QuickLaunchQueryChanged,
-    LaunchTool(String),
+    LaunchTool(String, Option<(i32, i32)>),
     Ai(crate::ai::Request),
     ConfigSaved {
         target: ConfigTarget,
@@ -503,7 +503,7 @@ fn execute_action(action: AppAction) {
                 quick_launch::update_filtered_items(items);
             }
         }
-        AppAction::LaunchTool(tool_id) => {
+        AppAction::LaunchTool(tool_id, trigger_point) => {
             // 先取出配置副本并释放 RUNTIME 借用，再只读借用 REGISTRY 执行模块，防止模态窗口重入。
             let snap = RUNTIME.with(|slot| {
                 slot.borrow()
@@ -526,6 +526,7 @@ fn execute_action(action: AppAction) {
                 };
                 let ctx = LaunchContext {
                     owner_hwnd: 0,
+                    trigger_point,
                     tool_config: &tool_cfg,
                     config_dir: &config_dir,
                 };
@@ -686,7 +687,7 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
 
 fn destroy_icon_safe(icon: HICON) {
     if !icon.is_null() {
-        // SAFETY: 释放程序内合成的图标句柄。
+        // SAFETY: 释放从程序资源加载的非共享图标句柄。
         unsafe {
             DestroyIcon(icon);
         }
@@ -715,7 +716,7 @@ fn shutdown_runtime() {
     HOST_HWND.with(|slot| slot.set(ptr::null_mut()));
 }
 
-fn dispatch_trigger_id(id: i32) {
+fn dispatch_trigger_id(id: i32, point: Option<(i32, i32)>) {
     let action = RUNTIME.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -725,7 +726,7 @@ fn dispatch_trigger_id(id: i32) {
         match hk_action {
             HotkeyAction::ShowMainWindow => post_action(AppAction::ShowMainWindow),
             HotkeyAction::QuickLaunch => post_action(AppAction::ToggleQuickLaunch),
-            HotkeyAction::LaunchTool(tool_id) => post_action(AppAction::LaunchTool(tool_id)),
+            HotkeyAction::LaunchTool(tool_id) => post_action(AppAction::LaunchTool(tool_id, point)),
         }
     }
 }
@@ -759,8 +760,8 @@ unsafe extern "system" fn host_wnd_proc(
             0
         }
         WM_HOTKEY | WM_APP_MOUSE_TRIGGER => {
-            let id = wparam as i32;
-            dispatch_trigger_id(id);
+            let point = (msg == WM_APP_MOUSE_TRIGGER).then(|| mouse_trigger::unpack_point(lparam));
+            dispatch_trigger_id(wparam as i32, point);
             0
         }
         WM_APP_RHOLD_START => {
@@ -773,8 +774,8 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_ID_RHOLD {
-                if let Some(id) = mouse_trigger::on_host_rhold_timer(hwnd) {
-                    dispatch_trigger_id(id);
+                if let Some((id, point)) = mouse_trigger::on_host_rhold_timer(hwnd) {
+                    dispatch_trigger_id(id, Some(point));
                 }
                 return 0;
             }

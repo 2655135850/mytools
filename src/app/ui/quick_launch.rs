@@ -639,7 +639,7 @@ fn trigger_launch_at(idx: usize) {
     if let Some(id) = tool_id {
         // 先关闭浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
         destroy();
-        post_action(AppAction::LaunchTool(id));
+        post_action(AppAction::LaunchTool(id, None));
     }
 }
 

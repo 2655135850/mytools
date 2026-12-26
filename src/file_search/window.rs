@@ -936,7 +936,7 @@ fn pointer(hwnd: HWND, msg: u32, pt: POINT) {
             InvalidateRect(hwnd, ptr::null(), 0);
         }
         if command == Some(caption::CLEAR_FOLDER) {
-            crate::app::post_action(crate::app::AppAction::LaunchTool("file_search".into()));
+            crate::app::post_action(crate::app::AppAction::LaunchTool("file_search".into(), None));
         } else if let Some(mut cmd) = command {
             if cmd == SC_MAXIMIZE && IsZoomed(hwnd) != 0 {
                 cmd = SC_RESTORE;

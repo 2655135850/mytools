@@ -1,8 +1,9 @@
-//! 按需读取文件、选中文字和剪贴板，菜单中的在线操作需手动触发。
+//! 在指针下的窗口、选中项及剪贴板内容之间按需提供操作，在线操作需手动触发。
 mod actions;
 mod popup;
 mod selection;
 mod target;
+mod window_pin;
 pub(crate) use actions::reveal;
 
 use crate::app::module::{LaunchContext, SettingSpec, ToolMeta, ToolModule};
@@ -15,10 +16,14 @@ impl ToolModule for MouseActions {
         ToolMeta {
             id: "mouse_actions",
             name: "鼠标快捷操作",
-            description: "选词翻译、剪贴板图片、文件与链接操作",
+            description: "窗口置顶、选词翻译、剪贴板图片与文件导航",
             keywords: &[
                 "鼠标",
                 "侧键",
+                "置顶",
+                "图钉",
+                "窗口",
+                "topmost",
                 "选词",
                 "翻译",
                 "图片",
@@ -45,9 +50,12 @@ impl ToolModule for MouseActions {
         fn shell_or_menu() -> bool {
             popup::is_foreground() || selection::Source::foreground().is_some_and(|s| s.is_shell())
         }
-        // 选区查询涉及跨进程 UIA 调用，只能在钩子返回后交给工作线程。
+        // 置顶不依赖剪贴板或选区。窗口识别和 UIA 查询都放在钩子返回之后。
         let actions = actions::enabled(config);
-        if actions.iter().any(|a| a.group == actions::Group::Text) {
+        if actions
+            .iter()
+            .any(|a| matches!(a.group, actions::Group::Text | actions::Group::Window))
+        {
             return None;
         }
         match (
@@ -78,7 +86,7 @@ impl ToolModule for MouseActions {
         if !crate::app::tool_enabled("file_search") {
             actions.retain(|a| !a.searches_folder() && !a.searches_clipboard_folder());
         }
-        popup::toggle(actions)
+        popup::toggle(actions, ctx.trigger_point)
     }
 }
 
@@ -90,6 +98,28 @@ pub fn close_if_active() {
 mod tests {
     use super::*;
     use crate::app::{config::*, module::*};
+
+    #[test]
+    fn pin_window_works_without_shell_selection_or_clipboard() {
+        let mut config = ToolConfig::default();
+        for spec in MouseActions.setting_specs() {
+            config
+                .settings
+                .insert(spec.key.into(), (spec.key == "pin_window").into());
+        }
+        assert!(MouseActions.mouse_scope(&config).is_none());
+        let actions = actions::enabled(&config);
+        assert_eq!(actions.len(), 1);
+        assert!(!(actions[0].available)(&actions::Context::default()));
+        let ctx = actions::Context {
+            window: Some(window_pin::WindowPin::sample(false)),
+            ..Default::default()
+        };
+        assert!((actions[0].available)(&ctx));
+        config.settings.insert("pin_window".into(), false.into());
+        assert!(actions::enabled(&config).is_empty());
+        assert!(MouseActions.mouse_scope(&config).is_some());
+    }
 
     #[test]
     fn mouse_actions_have_a_binding_but_no_quick_launch_entry() {
