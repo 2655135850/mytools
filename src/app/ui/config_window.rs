@@ -12,27 +12,30 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
-    VK_SHIFT,
+    GetFocus, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetWindowRect, HICON, IDC_ARROW,
-    IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow, RegisterClassExW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_CTLCOLOREDIT,
+    AppendMenuW, CB_GETCOUNT, CB_SHOWDROPDOWN, CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE,
+    CBS_AUTOHSCROLL, CBS_DROPDOWN, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect,
+    GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW, IsChild, IsWindowVisible, KillTimer,
+    LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
     WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
+use super::choices;
 use crate::app::hotkey::{
     MouseButtonKind, ParsedHotkey, ParsedMouseTrigger, format_trigger_for_display, is_modifier_vk,
     vk_to_name,
 };
-use crate::app::module::{SelectOption, SettingKind, SettingSpec, SettingValue};
+use crate::app::module::{ChoiceKey, SelectOption, SettingKind, SettingSpec, SettingValue};
 use crate::app::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_TEXT, BG_DANGER, BG_HOVER, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
     BORDER_LIGHT, BORDER_STRONG, DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_DANGER, TEXT_MUTED,
@@ -90,6 +93,8 @@ struct ConfigWindowState {
     specs: Vec<SettingSpec>,
     values: BTreeMap<String, SettingValue>,
     text_edits: BTreeMap<String, HWND>,
+    choices: BTreeMap<usize, choices::Choices>,
+    expand_when_ready: Option<usize>,
     recording_key: Option<String>,
     recording_allow_mouse: bool,
     recording_rdown_mods: Option<u32>,
@@ -116,6 +121,8 @@ impl ConfigWindowState {
             specs: Vec::new(),
             values: BTreeMap::new(),
             text_edits: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            expand_when_ready: None,
             recording_key: None,
             recording_allow_mouse: false,
             recording_rdown_mods: None,
@@ -129,6 +136,8 @@ impl ConfigWindowState {
     }
 
     fn clear_text_edits(&mut self) {
+        self.choices.clear();
+        self.expand_when_ready = None;
         for edit_hwnd in self.text_edits.values().copied() {
             if !edit_hwnd.is_null() {
                 // SAFETY: 销毁当前配置窗创建的子 EDIT 控件。
@@ -164,23 +173,40 @@ impl ConfigWindowState {
         self.hover = HoverTarget::None;
 
         let edit_class = to_wide("EDIT");
+        let combo_class = to_wide("COMBOBOX");
         let hinstance = module_handle();
         for (idx, spec) in self.specs.iter().enumerate() {
-            if let SettingKind::Text { .. } | SettingKind::Secret = spec.kind {
+            if let SettingKind::Text { .. }
+            | SettingKind::Secret
+            | SettingKind::EditableSelect { .. } = spec.kind
+            {
+                let combo = matches!(spec.kind, SettingKind::EditableSelect { .. });
                 let (style, placeholder) = match spec.kind {
-                    SettingKind::Text { placeholder } => (0, placeholder),
+                    SettingKind::Text { placeholder } => (ES_AUTOHSCROLL as u32, placeholder),
+                    SettingKind::EditableSelect { .. } => (
+                        WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+                        match &spec.default {
+                            SettingValue::Text(s) => s.as_str(),
+                            _ => "",
+                        },
+                    ),
                     _ => (
-                        windows_sys::Win32::UI::WindowsAndMessaging::ES_PASSWORD as u32,
+                        (windows_sys::Win32::UI::WindowsAndMessaging::ES_PASSWORD | ES_AUTOHSCROLL)
+                            as u32,
                         "粘贴 API Key",
                     ),
                 };
-                // SAFETY: 为 Text 类型设置项创建嵌入原生单行输入框，获得完整中文输入法体验。
+                // SAFETY: 文本和可编辑下拉框均由配置窗持有，保持原生输入法支持。
                 unsafe {
                     let edit = CreateWindowExW(
                         0,
-                        edit_class.as_ptr(),
+                        if combo {
+                            combo_class.as_ptr()
+                        } else {
+                            edit_class.as_ptr()
+                        },
                         ptr::null(),
-                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | style,
+                        WS_CHILD | WS_VISIBLE | style,
                         0,
                         0,
                         100,
@@ -192,7 +218,11 @@ impl ConfigWindowState {
                     );
                     if !edit.is_null() {
                         SendMessageW(edit, WM_SETFONT, self.fonts.body as WPARAM, 1);
-                        set_edit_placeholder(edit, placeholder);
+                        if combo {
+                            choices::setup(edit, self.dpi, placeholder);
+                        } else {
+                            set_edit_placeholder(edit, placeholder);
+                        }
                         if let Some(SettingValue::Text(v)) = self.values.get(spec.key) {
                             set_window_text(edit, v);
                         }
@@ -203,6 +233,47 @@ impl ConfigWindowState {
         }
 
         self.sync_text_edit_positions();
+    }
+
+    fn refresh_choices(&mut self, idx: usize) {
+        let SettingKind::EditableSelect { secret_key, fetch } = self.specs[idx].kind else {
+            return;
+        };
+        let Some(&edit) = self.text_edits.get(secret_key) else {
+            return;
+        };
+        let Some(ConfigTarget::Tool(id)) = &self.target else {
+            return;
+        };
+        self.expand_when_ready = Some(idx);
+        let list = self.choices.entry(idx).or_default();
+        if list.busy() {
+            return;
+        }
+        let input = get_window_text(edit);
+        let key = match input.trim() {
+            crate::app::config::SECRET_MASK => {
+                let saved = crate::app::tool_config(id)
+                    .and_then(|cfg| cfg.settings.get(secret_key)?.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                ChoiceKey::Saved(saved)
+            }
+            value => ChoiceKey::Entered(value.to_owned()),
+        };
+        list.start(self.hwnd, idx, key, fetch);
+    }
+
+    fn clear_choices(&mut self, changed: Option<HWND>) {
+        self.expand_when_ready = None;
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if let SettingKind::EditableSelect { secret_key, .. } = spec.kind
+                && changed.is_none_or(|edit| self.text_edits.get(secret_key) == Some(&edit))
+                && self.choices.remove(&idx).is_some()
+                && let Some(&combo) = self.text_edits.get(spec.key)
+            {
+                choices::replace_options(combo, &[]);
+            }
+        }
     }
 
     fn collect_values_with_edits(&self) -> BTreeMap<String, SettingValue> {
@@ -244,7 +315,10 @@ impl ConfigWindowState {
             SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
                 scale(72, self.dpi)
             }
-            SettingKind::Text { .. } | SettingKind::Secret | SettingKind::ReadOnlyPath => scale(92, self.dpi),
+            SettingKind::Text { .. }
+            | SettingKind::Secret
+            | SettingKind::EditableSelect { .. }
+            | SettingKind::ReadOnlyPath => scale(92, self.dpi),
         }
     }
 
@@ -313,15 +387,26 @@ impl ConfigWindowState {
                         None,
                     )
                 }
-                SettingKind::Text { .. } | SettingKind::Secret => {
+                SettingKind::Text { .. }
+                | SettingKind::Secret
+                | SettingKind::EditableSelect { .. } => {
                     let box_h = scale(30, self.dpi);
-                    let box_rc = RECT {
+                    let mut box_rc = RECT {
                         left: row_rect.left + scale(12, self.dpi),
                         top: row_rect.bottom - scale(10, self.dpi) - box_h,
                         right: row_rect.right - scale(12, self.dpi),
                         bottom: row_rect.bottom - scale(10, self.dpi),
                     };
-                    (box_rc, None)
+                    if matches!(spec.kind, SettingKind::EditableSelect { .. }) {
+                        let refresh = RECT {
+                            left: box_rc.right - scale(70, self.dpi),
+                            ..box_rc
+                        };
+                        box_rc.right = refresh.left - scale(8, self.dpi);
+                        (box_rc, Some(refresh))
+                    } else {
+                        (box_rc, None)
+                    }
                 }
                 SettingKind::ReadOnlyPath => {
                     let btn_w = scale(74, self.dpi);
@@ -380,7 +465,10 @@ impl ConfigWindowState {
                 let visible = box_rc.top >= vp.top && box_rc.bottom <= vp.bottom;
                 // SAFETY: 按滚动位置同步嵌入文本框的位置与可见性。
                 unsafe {
-                    if visible {
+                    if visible && matches!(spec.kind, SettingKind::EditableSelect { .. }) {
+                        choices::position(edit_hwnd, box_rc, self.dpi);
+                        ShowWindow(edit_hwnd, SW_SHOW);
+                    } else if visible {
                         let pad_x = scale(8, self.dpi);
                         let edit_h = scale(20, self.dpi);
                         let top = box_rc.top + ((box_rc.bottom - box_rc.top) - edit_h) / 2;
@@ -502,12 +590,13 @@ impl ConfigWindowState {
             );
 
             let text_right = match spec.kind {
-                SettingKind::Toggle
-                | SettingKind::Hotkey { .. }
-                | SettingKind::Select { .. } => row.primary_ctrl.left - scale(10, self.dpi),
-                SettingKind::Text { .. } | SettingKind::Secret | SettingKind::ReadOnlyPath => {
-                    row.row_rect.right - scale(12, self.dpi)
+                SettingKind::Toggle | SettingKind::Hotkey { .. } | SettingKind::Select { .. } => {
+                    row.primary_ctrl.left - scale(10, self.dpi)
                 }
+                SettingKind::Text { .. }
+                | SettingKind::Secret
+                | SettingKind::EditableSelect { .. }
+                | SettingKind::ReadOnlyPath => row.row_rect.right - scale(12, self.dpi),
             };
             let text_left = row.row_rect.left + scale(14, self.dpi);
 
@@ -524,9 +613,20 @@ impl ConfigWindowState {
                 TEXT_PRIMARY,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
+            let (description, desc_color) = self
+                .choices
+                .get(&row.spec_idx)
+                .and_then(|list| list.hint.as_ref())
+                .map(|(hint, error)| {
+                    (
+                        hint.as_str(),
+                        if *error { TEXT_DANGER } else { TEXT_SECONDARY },
+                    )
+                })
+                .unwrap_or((spec.description, TEXT_SECONDARY));
             draw_text(
                 dc,
-                spec.description,
+                description,
                 RECT {
                     left: text_left,
                     top: row.row_rect.top + scale(34, self.dpi),
@@ -534,7 +634,7 @@ impl ConfigWindowState {
                     bottom: row.row_rect.top + scale(54, self.dpi),
                 },
                 self.fonts.caption,
-                TEXT_SECONDARY,
+                desc_color,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
 
@@ -657,6 +757,34 @@ impl ConfigWindowState {
                         TEXT_SECONDARY,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
                     );
+                }
+                SettingKind::EditableSelect { .. } => {
+                    if let Some(btn) = row.secondary_ctrl {
+                        let pending = self
+                            .choices
+                            .get(&row.spec_idx)
+                            .is_some_and(choices::Choices::busy);
+                        let hovered = self.hover == HoverTarget::RowSecondary(row.spec_idx);
+                        fill_round_rect(
+                            dc,
+                            btn,
+                            scale(6, self.dpi),
+                            if hovered && !pending {
+                                BG_HOVER
+                            } else {
+                                BG_WINDOW
+                            },
+                            Some(BORDER_STRONG),
+                        );
+                        draw_text(
+                            dc,
+                            if pending { "刷新中" } else { "刷新" },
+                            btn,
+                            self.fonts.body,
+                            if pending { TEXT_MUTED } else { TEXT_PRIMARY },
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                        );
+                    }
                 }
                 SettingKind::Text { .. } | SettingKind::Secret => {
                     fill_round_rect(
@@ -1018,12 +1146,13 @@ pub fn hide() {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         let was_recording = state.recording_key.take().is_some();
-        // 配置窗只是隐藏，及时释放输入过密钥的原生编辑控件。
-        if state
-            .specs
-            .iter()
-            .any(|s| matches!(s.kind, SettingKind::Secret))
-        {
+        // 配置窗只是隐藏，及时释放密钥输入框、下拉列表与未完成查询。
+        if state.specs.iter().any(|s| {
+            matches!(
+                s.kind,
+                SettingKind::Secret | SettingKind::EditableSelect { .. }
+            )
+        }) {
             state.clear_text_edits();
         }
         state.recording_allow_mouse = false;
@@ -1120,7 +1249,93 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_COMMAND
+        choices::READY => {
+            let ready = CONFIG_STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut()?;
+                let key = state.specs.get(wparam)?.key;
+                let combo = *state.text_edits.get(key)?;
+                let list = state.choices.get_mut(&wparam)?;
+                if list.finish(combo) && state.expand_when_ready == Some(wparam) {
+                    state.expand_when_ready = None;
+                    Some(combo)
+                } else {
+                    None
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                let focus = GetFocus();
+                if let Some(combo) = ready
+                    && GetForegroundWindow() == hwnd
+                    && IsWindowVisible(combo) != 0
+                    && (focus == hwnd || focus == combo || IsChild(combo, focus) != 0)
+                {
+                    SetFocus(combo);
+                    SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
+                }
+            }
+            0
+        }
+        WM_COMMAND
+            if matches!(
+                (wparam >> 16) as u32,
+                EN_CHANGE | CBN_EDITCHANGE | CBN_SELCHANGE
+            ) =>
+        {
+            // 加载和恢复默认值也会同步触发 EN_CHANGE，届时列表已由调用方清空。
+            CONFIG_STATE.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(state) = guard.as_mut()
+                    && !state.choices.is_empty()
+                {
+                    if (wparam >> 16) as u32 == EN_CHANGE {
+                        state.clear_choices(Some(lparam as HWND));
+                    } else {
+                        state.expand_when_ready = None;
+                        if let Some(idx) = state
+                            .specs
+                            .iter()
+                            .position(|s| state.text_edits.get(s.key) == Some(&(lparam as HWND)))
+                            && let Some(list) = state.choices.get_mut(&idx)
+                            && !list.busy()
+                        {
+                            list.hint = None;
+                        }
+                    }
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+            });
+            0
+        }
+        WM_COMMAND if (wparam >> 16) as u32 == CBN_DROPDOWN => {
+            let combo = lparam as HWND;
+            if unsafe { SendMessageW(combo, CB_GETCOUNT, 0, 0) } == 0 {
+                CONFIG_STATE.with(|slot| {
+                    let Ok(mut guard) = slot.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(state) = guard.as_mut() else { return };
+                    let Some(idx) = state
+                        .specs
+                        .iter()
+                        .position(|s| state.text_edits.get(s.key) == Some(&combo))
+                    else {
+                        return;
+                    };
+                    unsafe {
+                        PostMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    state.refresh_choices(idx);
+                });
+            }
+            0
+        }
+        WM_COMMAND
             if (wparam >> 16) as u32
                 == windows_sys::Win32::UI::WindowsAndMessaging::EN_SETFOCUS =>
         {
@@ -1339,6 +1554,7 @@ unsafe extern "system" fn wnd_proc(
                 let Some(state) = guard.as_mut() else {
                     return false;
                 };
+                state.expand_when_ready = None;
                 let step = scale(42, state.dpi);
                 let old = state.scroll_y;
                 state.scroll_y -= (delta * step) / 120;
@@ -1554,6 +1770,7 @@ unsafe extern "system" fn wnd_proc(
                 };
 
                 let was_recording = state.recording_key.is_some();
+                state.expand_when_ready = None;
                 let hit = state.hit_test(x, y);
                 match hit {
                     HoverTarget::SaveBtn => {
@@ -1564,6 +1781,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     HoverTarget::CancelBtn => ClickOutcome::Cancel,
                     HoverTarget::ResetBtn => {
+                        state.clear_choices(None);
                         for spec in &state.specs {
                             state.values.insert(spec.key.to_string(), spec.default.clone());
                             if let (SettingValue::Text(v), Some(&edit_hwnd)) =
@@ -1644,12 +1862,15 @@ unsafe extern "system" fn wnd_proc(
                                 };
                                 ClickOutcome::OpenDir(dir)
                             }
-                            SettingKind::Text { .. } | SettingKind::Secret => ClickOutcome::None,
+                            SettingKind::Text { .. } | SettingKind::Secret | SettingKind::EditableSelect { .. } => ClickOutcome::None,
                         }
                     }
                     HoverTarget::RowSecondary(idx) => {
                         let key = state.specs[idx].key.to_string();
-                        if matches!(state.specs[idx].kind, SettingKind::Hotkey { .. }) {
+                        if matches!(state.specs[idx].kind, SettingKind::EditableSelect { .. }) {
+                            state.refresh_choices(idx);
+                            ClickOutcome::Redraw
+                        } else if matches!(state.specs[idx].kind, SettingKind::Hotkey { .. }) {
                             state
                                 .values
                                 .insert(key, SettingValue::Hotkey(String::new()));
@@ -1787,6 +2008,164 @@ mod tests {
         });
         hide();
         CONFIG_STATE.with_borrow(|slot| assert!(slot.as_ref().unwrap().text_edits.is_empty()));
+        destroy();
+    }
+
+    #[test]
+    fn editable_lists_refresh_independently_and_keep_manual_input() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CB_SETCURSEL, DispatchMessageW, PM_REMOVE, PeekMessageW,
+        };
+
+        ensure_created(ptr::null_mut()).unwrap();
+        let mut specs = crate::ai::Assistant.config_specs();
+        for spec in &mut specs {
+            if let SettingKind::EditableSelect { fetch, .. } = &mut spec.kind {
+                *fetch = |key| match key {
+                    ChoiceKey::Entered(value) if value == "first-key" => Ok(vec!["first".into()]),
+                    ChoiceKey::Entered(value) if value == "second-key" => {
+                        Ok(vec!["second".into(), "other".into()])
+                    }
+                    _ => Err("无有效密钥".into()),
+                };
+            }
+        }
+        let values = specs
+            .iter()
+            .map(|s| (s.key.to_string(), s.default.clone()))
+            .collect();
+        let (hwnd, a, b, first, second, key, button) = CONFIG_STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.load(
+                ConfigTarget::Tool("ai".into()),
+                "AI".into(),
+                String::new(),
+                specs,
+                values,
+            );
+            state.scroll_y = state.max_scroll();
+            state.sync_text_edit_positions();
+            let a = state
+                .specs
+                .iter()
+                .position(|s| s.key == "deepseek_model")
+                .unwrap();
+            let b = state
+                .specs
+                .iter()
+                .position(|s| s.key == "openai_model")
+                .unwrap();
+            let rows = state.compute_rows().0;
+            let button = rows[b].secondary_ctrl.unwrap();
+            assert!(button.left > rows[b].primary_ctrl.right);
+            assert_eq!(
+                state.hit_test(button.left + 1, button.top + 1),
+                HoverTarget::RowSecondary(b)
+            );
+            set_window_text(state.text_edits["deepseek_key"], "first-key");
+            set_window_text(state.text_edits["openai_key"], "second-key");
+            (
+                state.hwnd,
+                a,
+                b,
+                state.text_edits["deepseek_model"],
+                state.text_edits["openai_model"],
+                state.text_edits["openai_key"],
+                button,
+            )
+        });
+        let count = |combo| unsafe { SendMessageW(combo, CB_GETCOUNT, 0, 0) };
+        let click = || unsafe {
+            let pt = (button.left + 5) | ((button.top + 5) << 16);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pt as isize);
+        };
+        let wait = || unsafe {
+            let start = Instant::now();
+            let mut msg = std::mem::zeroed();
+            while CONFIG_STATE.with_borrow(|slot| {
+                slot.as_ref()
+                    .unwrap()
+                    .choices
+                    .values()
+                    .any(choices::Choices::busy)
+            }) {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                while PeekMessageW(&mut msg, hwnd, choices::READY, choices::READY, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(get_window_text(second), "gpt-5-mini");
+        set_window_text(second, "custom-model");
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                (CBN_DROPDOWN as usize) << 16,
+                first as isize,
+            );
+        }
+        click();
+        wait();
+        assert_eq!((count(first), count(second)), (1, 2));
+        assert_eq!(get_window_text(second), "custom-model");
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert!(
+                state.choices[&b]
+                    .hint
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains("不在列表中")
+            );
+            unsafe {
+                let screen = windows_sys::Win32::Graphics::Gdi::GetDC(ptr::null_mut());
+                let (width, height) = state.client_size();
+                let canvas = DoubleBuffer::new(screen, width, height).unwrap();
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(ptr::null_mut(), screen);
+                state.paint(canvas.hdc);
+            }
+        });
+        unsafe {
+            SendMessageW(second, CB_SETCURSEL, 1, 0);
+        }
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert_eq!(
+                state.collect_values_with_edits()["openai_model"],
+                SettingValue::Text("other".into())
+            );
+            assert!(
+                state.choices[&a]
+                    .hint
+                    .as_ref()
+                    .is_some_and(|(_, error)| !*error)
+            );
+        });
+        click();
+        set_window_text(key, "");
+        unsafe {
+            SendMessageW(hwnd, choices::READY, b, 0);
+        }
+        assert_eq!((count(first), count(second)), (1, 0));
+        assert_eq!(get_window_text(second), "other");
+        click();
+        wait();
+        CONFIG_STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert!(
+                state.choices[&b]
+                    .hint
+                    .as_ref()
+                    .is_some_and(|(_, error)| *error)
+            );
+        });
+        assert_eq!(get_window_text(second), "other");
+        hide();
+        CONFIG_STATE.with_borrow(|slot| assert!(slot.as_ref().unwrap().choices.is_empty()));
         destroy();
     }
 }

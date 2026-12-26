@@ -1,3 +1,4 @@
+mod choices;
 pub mod config_window;
 pub mod main_window;
 pub mod popup;

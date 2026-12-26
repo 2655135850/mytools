@@ -10,6 +10,6 @@
 | `01` | [01-development](01-development/00-README.md) | 构建、测试与日常开发指引 |
 | `02` | [02-app](02-app/00-README.md) | 主体程序模块设计、配置格式与内部模块接入 |
 | `03` | [03-screenshot](03-screenshot/00-README.md) | 截图模块设计与选区捕获动作说明 |
-| `04` | [04-mouse-actions](04-mouse-actions/00-README.md) | 选词翻译、文件选择与剪贴板地址导航 |
-| `05` | [05-ai](05-ai/00-README.md) | AI 服务商、密钥管理、识别与翻译 |
+| `04` | [04-mouse-actions](04-mouse-actions/00-README.md) | 剪贴板图片、选词翻译、文件选择与地址导航 |
+| `05` | [05-ai](05-ai/00-README.md) | AI 服务商、密钥、识别翻译与原文对照 |
 | `06` | [06-clipboard-history](06-clipboard-history/00-README.md) | 剪贴板历史、容量控制和重新复制 |

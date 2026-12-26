@@ -70,7 +70,7 @@ fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-fn valid(key: &str) -> bool {
+pub(super) fn valid(key: &str) -> bool {
     (8..=1024).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_graphic())
 }
 

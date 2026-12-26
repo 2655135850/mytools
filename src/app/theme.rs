@@ -234,6 +234,10 @@ pub fn draw_circle(hdc: HDC, cx: i32, cy: i32, radius: i32, color: u32) {
 }
 
 pub fn draw_text(hdc: HDC, text: &str, mut rect: RECT, font: HFONT, color: u32, flags: u32) {
+    // 空 Vec 的占位地址不可交给 DrawTextW。
+    if text.is_empty() {
+        return;
+    }
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: 选入有效字体、绘制宽字符串后立即恢复原字体。
     unsafe {

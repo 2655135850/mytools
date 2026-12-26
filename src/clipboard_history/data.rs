@@ -1,19 +1,7 @@
 //! 从一次打开的剪贴板中获取一份可独立恢复的内容，不保存外部程序的句柄。
-use crate::app::clipboard;
-use std::{ptr, slice, thread, time::Duration};
-use windows_sys::Win32::{
-    Foundation::HWND,
-    System::{
-        DataExchange::*,
-        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-    },
-};
-use windows_sys::core::w;
+use crate::app::clipboard::{self, DIB, DIBV5, FILES, TEXT};
+use windows_sys::Win32::Foundation::HWND;
 
-const TEXT: u32 = 13;
-const FILES: u32 = 15;
-const DIB: u32 = 8;
-const DIBV5: u32 = 17;
 const MAX_ITEM: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -145,54 +133,9 @@ fn files_summary(bytes: &[u8]) -> Option<String> {
     })
 }
 
-struct Open;
-impl Drop for Open {
-    fn drop(&mut self) {
-        unsafe {
-            CloseClipboard();
-        }
-    }
-}
-
 pub(super) fn capture() -> Option<Entry> {
-    for attempt in 0..6 {
-        if attempt > 0 {
-            thread::sleep(Duration::from_millis(12))
-        }
-        unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                continue;
-            }
-            let _guard = Open;
-            if clipboard::excluded() {
-                return None;
-            }
-            let png = RegisterClipboardFormatW(w!("PNG"));
-            for format in [FILES, TEXT, DIB, DIBV5, png] {
-                if format == 0 || IsClipboardFormatAvailable(format) == 0 {
-                    continue;
-                }
-                let handle = GetClipboardData(format);
-                if handle.is_null() {
-                    continue;
-                }
-                let size = GlobalSize(handle);
-                if size == 0 || size > MAX_ITEM {
-                    return None;
-                }
-                let p = GlobalLock(handle).cast::<u8>();
-                if p.is_null() {
-                    continue;
-                }
-                let data = slice::from_raw_parts(p, size).to_vec();
-                GlobalUnlock(handle);
-                drop(_guard);
-                return Entry::decode(format, data);
-            }
-            return None;
-        }
-    }
-    None
+    let (format, data) = clipboard::history_block(MAX_ITEM)?;
+    Entry::decode(format, data)
 }
 
 #[cfg(test)]

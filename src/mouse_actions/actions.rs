@@ -8,6 +8,7 @@ use crate::app::clipboard::copy_text;
 use crate::app::config::ToolConfig;
 use crate::app::module::{SettingKind, SettingSpec, SettingValue};
 use crate::app::ui::open_directory_in_explorer;
+use crate::screenshot::{self, recognition::Image};
 
 use super::selection::{Apartment, Item};
 use super::target::Target;
@@ -18,6 +19,7 @@ pub struct Context {
     pub copied: Option<Target>,
     pub selected: Option<String>,
     pub copied_text: Option<String>,
+    pub image: Option<Image>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,11 +28,17 @@ pub enum Group {
     Copy,
     Navigate,
     Clipboard,
+    Image,
+    ImageAi,
 }
 
 #[derive(Clone, Copy)]
 pub enum Icon {
     Translate,
+    Pin,
+    Save,
+    Ocr,
+    Ai,
     Path,
     Name,
     Folder,
@@ -45,7 +53,7 @@ pub struct Action {
     pub group: Group,
     pub icon: Icon,
     pub available: fn(&Context) -> bool,
-    pub run: fn(HWND, &Context) -> Result<(), String>,
+    pub run: fn(HWND, &mut Context) -> Result<(), String>,
 }
 
 // 注册顺序同时决定配置项和菜单顺序。按适用条件筛选后，窗口只在分组变化时画分隔线。
@@ -74,7 +82,9 @@ const ACTIONS: &[Action] = &[
         description: "没有可读选区时，点击可翻译刚复制的普通文字",
         group: Group::Text,
         icon: Icon::Translate,
-        available: |ctx| ctx.selected.is_none() && ctx.items.is_empty() && ctx.copied_text.is_some(),
+        available: |ctx| {
+            ctx.selected.is_none() && ctx.items.is_empty() && ctx.copied_text.is_some()
+        },
         run: |_, ctx| translate(ctx.copied_text.as_deref()),
     },
     Action {
@@ -116,6 +126,57 @@ const ACTIONS: &[Action] = &[
         run: |_, ctx| reveal(&ctx.items[0]),
     },
     Action {
+        key: "pin_image",
+        label: "贴图",
+        description: "将剪贴板图片置顶，支持拖动、缩放和右键编辑",
+        group: Group::Image,
+        icon: Icon::Pin,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| screenshot::pin_clipboard(take_image(ctx)?),
+    },
+    Action {
+        key: "save_image",
+        label: "保存图片",
+        description: "保存剪贴板图片到截图目录，自动命名为 PNG",
+        group: Group::Image,
+        icon: Icon::Save,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| screenshot::save_clipboard(ctx.image.as_ref().ok_or("没有图片")?),
+    },
+    Action {
+        key: "ocr_image",
+        label: "提取文字并复制",
+        description: "使用本机离线识别剪贴板图片，识别成功后复制文字",
+        group: Group::Image,
+        icon: Icon::Ocr,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| screenshot::recognition::copy_text_async(take_image(ctx)?),
+    },
+    Action {
+        key: "ai_extract_image",
+        label: "AI 提取图片文字",
+        description: "将剪贴板图片交给 AI 助手识字",
+        group: Group::ImageAi,
+        icon: Icon::Ai,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| {
+            crate::ai::submit(crate::ai::Request::Extract(take_image(ctx)?));
+            Ok(())
+        },
+    },
+    Action {
+        key: "ai_translate_image",
+        label: "AI 翻译图片",
+        description: "将剪贴板图片交给 AI 助手翻译",
+        group: Group::ImageAi,
+        icon: Icon::Translate,
+        available: |ctx| ctx.image.is_some(),
+        run: |_, ctx| {
+            crate::ai::submit(crate::ai::Request::TranslateImage(take_image(ctx)?));
+            Ok(())
+        },
+    },
+    Action {
         key: "clipboard_path",
         label: "前往文件夹",
         description: "复制目录后直接进入，复制文件路径后定位文件",
@@ -138,6 +199,24 @@ const ACTIONS: &[Action] = &[
         run: |_, ctx| ctx.copied.as_ref().ok_or("未识别到链接")?.open_web(),
     },
 ];
+
+fn take_image(ctx: &mut Context) -> Result<Image, String> {
+    ctx.image.take().ok_or_else(|| "没有图片".into())
+}
+
+impl Action {
+    pub fn uses_image(&self) -> bool {
+        matches!(self.group, Group::Image | Group::ImageAi)
+    }
+
+    pub fn online(&self) -> bool {
+        matches!(self.key, "translate" | "translate_clipboard") || self.group == Group::ImageAi
+    }
+
+    pub fn reads_text(&self) -> bool {
+        self.group == Group::Clipboard || self.key == "translate_clipboard"
+    }
+}
 
 fn translate(text: Option<&str>) -> Result<(), String> {
     let text = text.ok_or("没有可翻译的文字")?;
@@ -252,6 +331,30 @@ mod tests {
         assert_eq!(keys(&ctx), ["translate_clipboard"]);
         ctx.items = sample().into();
         assert!(!keys(&ctx).contains(&"translate_clipboard"));
+    }
+
+    #[test]
+    fn image_toggles_are_independent_and_pixels_are_consumed_only_once() {
+        let mut cfg = ToolConfig::default();
+        cfg.settings.insert("save_image".into(), false.into());
+        cfg.settings
+            .insert("ai_translate_image".into(), false.into());
+        let mut ctx = Context {
+            image: Some(Image {
+                width: 1,
+                height: 1,
+                pixels: vec![1, 2, 3, 255],
+            }),
+            ..Context::default()
+        };
+        let keys = enabled(&cfg)
+            .into_iter()
+            .filter(|a| (a.available)(&ctx))
+            .map(|a| a.key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["pin_image", "ocr_image", "ai_extract_image"]);
+        assert_eq!(take_image(&mut ctx).unwrap().pixels, [1, 2, 3, 255]);
+        assert!(take_image(&mut ctx).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod detect;
 mod geometry;
+mod input;
 mod output;
 mod overlay;
 mod pin;
@@ -86,14 +87,7 @@ impl ToolModule for ScreenshotTool {
     }
 
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
-        let folder = ctx
-            .tool_config
-            .settings
-            .get("save_folder")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let folder = save_folder(ctx.tool_config);
         let interval = scroll_interval(
             ctx.tool_config
                 .settings
@@ -102,6 +96,33 @@ impl ToolModule for ScreenshotTool {
         );
         overlay::start_capture(folder, interval)
     }
+}
+
+fn save_folder(cfg: &crate::app::config::ToolConfig) -> Option<PathBuf> {
+    cfg.settings
+        .get("save_folder")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn pin_clipboard(image: output::Image) -> Result<(), String> {
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point);
+    }
+    let folder = crate::app::tool_config("screenshot")
+        .as_ref()
+        .and_then(save_folder);
+    pin::show(image, point.x, point.y, folder, toolbar::Ink::default())
+}
+
+pub(crate) fn save_clipboard(image: &output::Image) -> Result<(), String> {
+    let folder = crate::app::tool_config("screenshot")
+        .as_ref()
+        .and_then(save_folder);
+    output::save_to_folder(image, folder.as_deref()).map(|_| ())
 }
 
 /// 供主体程序在退出时安全关闭可能处于打开状态的截图覆盖层。

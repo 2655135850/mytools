@@ -168,8 +168,7 @@ pub fn run() {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-                && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as usize
-                && crate::ai::dismiss_result(msg.hwnd)
+                && crate::ai::handle_key(msg.hwnd, msg.wParam as u16)
             {
                 continue;
             }

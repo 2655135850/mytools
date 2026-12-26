@@ -58,8 +58,8 @@
 | `src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [src/main.rs](src/main.rs) · `main` |
 | `src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [src/app/mod.rs](src/app/mod.rs) · `run`, `build_registry` |
 | `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
-| `src/mouse_actions/` | 鼠标快捷操作（选词、文件选择和复制的地址） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
-| `src/ai/` | 服务商、密钥、截图和选词请求及结果窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
+| `src/mouse_actions/` | 鼠标快捷操作（选词、文件选择、剪贴板图片与地址导航） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
+| `src/ai/` | 服务商、模型列表、密钥、识别翻译与结果对照窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
 | `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `.dev/` | 本机配置 `config.json` 和独立的 Cargo 缓存目录 `build/` | Git 忽略，清理缓存时保留配置 |

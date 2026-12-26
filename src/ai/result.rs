@@ -1,21 +1,46 @@
-//! 主线程只管理窗口。每次请求独占一个通道，关闭窗口后旧响应无法覆盖下一次结果。
-use std::{cell::RefCell, mem, ptr, sync::mpsc, thread};
+//! 每次请求独占一个通道。窗口和工作线程共享原始输入，关闭后旧响应无法覆盖下一次结果。
+use std::{
+    cell::RefCell,
+    mem, ptr,
+    sync::{Arc, mpsc},
+    thread,
+};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
+use super::{Request, preview::Preview};
 use crate::app::{self, clipboard, theme::*, ui::*};
 
 const READY: u32 = WM_APP + 71;
+const COPIED: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Settings,
+    Compare,
+    Close,
+    Copy,
+    CopyClose,
+}
+
 struct Panel {
     hwnd: HWND,
     edit: HWND,
+    original: HWND,
+    request: Arc<Request>,
     fonts: FontSet,
     dpi: u32,
     receiver: mpsc::Receiver<Result<String, String>>,
-    text: Option<String>,
-    label: &'static str,
+    result: Option<Result<String, String>>,
+    compare: bool,
+    preview: Preview,
+    hover: Option<Action>,
+    pressed: Option<Action>,
+    copied: bool,
 }
 
 thread_local! {
@@ -23,33 +48,246 @@ thread_local! {
 }
 
 pub(super) fn close() {
-    let old = PANEL.take();
-    if let Some(panel) = old {
+    if let Some(panel) = PANEL.take() {
         unsafe {
             DestroyWindow(panel.hwnd);
         }
     }
 }
 
-pub fn dismiss_result(target: HWND) -> bool {
-    let ours = PANEL.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|p| target == p.hwnd || target == p.edit)
-    });
-    if ours {
-        close();
+impl Panel {
+    fn text(&self) -> Option<&String> {
+        self.result.as_ref()?.as_ref().ok()
     }
-    ours
+
+    fn layout(&self) -> Layout {
+        let mut area = unsafe { mem::zeroed() };
+        unsafe {
+            GetClientRect(self.hwnd, &mut area);
+        }
+        Layout::new(area, self.dpi, self.compare, self.text().is_some())
+    }
+
+    fn hit(&self, pt: POINT) -> Option<Action> {
+        self.layout()
+            .buttons
+            .into_iter()
+            .find(|(_, r)| pt_in_rect(*r, pt.x, pt.y))
+            .map(|(a, _)| a)
+    }
+
+    fn paint(&self, target: HDC) {
+        let layout = self.layout();
+        let area = layout.area;
+        let Some(buffer) = DoubleBuffer::new(target, area.right, area.bottom) else {
+            return;
+        };
+        let dc = buffer.hdc;
+        let s = |n| scale(n, self.dpi);
+        fill_rect(dc, area, BG_SURFACE);
+        let heading = |r: RECT, label: &str, color| {
+            draw_text(
+                dc,
+                label,
+                RECT {
+                    top: s(3),
+                    bottom: s(39),
+                    ..r
+                },
+                self.fonts.body_bold,
+                color,
+                DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        };
+        if self.compare {
+            let r = layout.source;
+            draw_line(
+                dc,
+                area.right / 2,
+                0,
+                area.right / 2,
+                area.bottom - s(56),
+                BORDER_LIGHT,
+            );
+            if let Some(image) = self.request.image() {
+                heading(
+                    r,
+                    &format!("原图   {} × {}", image.width, image.height),
+                    TEXT_PRIMARY,
+                );
+                fill_round_rect(dc, r, s(6), BG_HOVER, Some(BORDER_LIGHT));
+                self.preview.paint(dc, image, r);
+                draw_text(
+                    dc,
+                    "滚轮缩放   ·   拖动平移   ·   双击还原",
+                    RECT {
+                        top: r.bottom,
+                        bottom: r.bottom + s(27),
+                        ..r
+                    },
+                    self.fonts.caption,
+                    TEXT_SECONDARY,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            } else {
+                heading(r, "原文", TEXT_PRIMARY);
+            }
+        }
+        let (label, color) = match &self.result {
+            None => ("处理中…", TEXT_SECONDARY),
+            Some(Err(_)) => ("请求未完成", TEXT_DANGER),
+            Some(Ok(_)) if matches!(&*self.request, Request::Extract(_)) => {
+                ("识别结果", TEXT_PRIMARY)
+            }
+            _ => ("译文", TEXT_PRIMARY),
+        };
+        heading(layout.output, label, color);
+        draw_buttons(
+            dc,
+            &layout,
+            self.dpi,
+            &self.fonts,
+            self.compare,
+            self.copied,
+            self.hover,
+        );
+        buffer.present(target);
+    }
+}
+
+struct Layout {
+    area: RECT,
+    source: RECT,
+    output: RECT,
+    buttons: Vec<(Action, RECT)>,
+}
+
+impl Layout {
+    fn new(area: RECT, dpi: u32, compare: bool, ready: bool) -> Self {
+        let s = |n| scale(n, dpi);
+        let output = RECT {
+            left: if compare {
+                area.right / 2 + s(16)
+            } else {
+                s(16)
+            },
+            top: s(42),
+            right: area.right - s(16),
+            bottom: area.bottom - s(70),
+        };
+        let source = RECT {
+            left: s(16),
+            right: area.right / 2 - s(16),
+            bottom: area.bottom - s(84),
+            ..output
+        };
+        let button = |left, right| RECT {
+            left,
+            right,
+            top: area.bottom - s(44),
+            bottom: area.bottom - s(12),
+        };
+        let mut buttons = vec![
+            (Action::Settings, button(s(10), s(81))),
+            (Action::Compare, button(s(86), s(168))),
+        ];
+        let right = area.right - s(14);
+        if ready {
+            buttons.push((Action::CopyClose, button(right - s(116), right)));
+            buttons.push((Action::Copy, button(right - s(194), right - s(124))));
+        }
+        let end = if ready { right - s(202) } else { right };
+        buttons.push((Action::Close, button(end - s(66), end)));
+        Self {
+            area,
+            source,
+            output,
+            buttons,
+        }
+    }
+}
+
+fn draw_buttons(
+    dc: HDC,
+    layout: &Layout,
+    dpi: u32,
+    fonts: &FontSet,
+    compare: bool,
+    copied: bool,
+    hover: Option<Action>,
+) {
+    let y = layout.area.bottom - scale(56, dpi);
+    draw_line(dc, 0, y, layout.area.right, y, BORDER_LIGHT);
+    for &(action, r) in &layout.buttons {
+        let label = match action {
+            Action::Settings => "AI 设置",
+            Action::Compare => {
+                if compare {
+                    "收起对照"
+                } else {
+                    "展开对照"
+                }
+            }
+            Action::Close => "关闭",
+            Action::Copy => {
+                if copied {
+                    "已复制"
+                } else {
+                    "复制"
+                }
+            }
+            Action::CopyClose => "复制并关闭 ↵",
+        };
+        let primary = action == Action::CopyClose;
+        let link = matches!(action, Action::Settings | Action::Compare);
+        let active = hover == Some(action);
+        if !link || active {
+            let bg = if active {
+                BG_SELECTED
+            } else if primary {
+                rgb(231, 241, 255)
+            } else {
+                BG_WINDOW
+            };
+            let line = if primary {
+                rgb(181, 207, 244)
+            } else {
+                BORDER_STRONG
+            };
+            fill_round_rect(dc, r, scale(7, dpi), bg, (!link).then_some(line));
+        }
+        let color = if primary {
+            rgb(25, 75, 148)
+        } else if link && !active {
+            TEXT_SECONDARY
+        } else {
+            TEXT_PRIMARY
+        };
+        draw_text(
+            dc,
+            label,
+            r,
+            if primary { fonts.body_bold } else { fonts.body },
+            color,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
+fn line_breaks(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
 pub(super) fn show(
     title: &str,
-    work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    request: Request,
+    work: impl FnOnce(&Request) -> Result<String, String> + Send + 'static,
 ) -> Result<(), String> {
     close();
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: module_handle(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
@@ -63,14 +301,14 @@ pub(super) fn show(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.lpszClassName,
             to_wide(title).as_ptr(),
-            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_THICKFRAME | WS_MAXIMIZEBOX,
             pt.x,
             pt.y,
             1,
             1,
             ptr::null_mut(),
             ptr::null_mut(),
-            module_handle(),
+            class.hInstance,
             ptr::null(),
         );
         if hwnd.is_null() {
@@ -79,7 +317,18 @@ pub(super) fn show(
         let dpi = window_dpi(hwnd);
         let s = |n| scale(n, dpi);
         let fonts = FontSet::new(dpi);
-        let (width, height) = (s(460), s(328));
+        let (mut width, mut height) = if request.image().is_some() {
+            (s(900), s(540))
+        } else {
+            (s(768), s(386))
+        };
+        let mut monitor: MONITORINFO = mem::zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0 {
+            let r = monitor.rcWork;
+            width = width.min(r.right - r.left);
+            height = height.min(r.bottom - r.top);
+        }
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -91,47 +340,64 @@ pub(super) fn show(
         );
         position_on_cursor_monitor(hwnd, width, height, 0.26);
         apply_dwm_rounded_corners(hwnd);
-        let mut area: RECT = mem::zeroed();
-        GetClientRect(hwnd, &mut area);
-        let edit = CreateWindowExW(
-            0,
-            w!("EDIT"),
-            w!("正在处理，请稍候…"),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_VSCROLL
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
-            s(16),
-            s(16),
-            area.right - s(32),
-            area.bottom - s(76),
-            hwnd,
-            ptr::null_mut(),
-            class.hInstance,
-            ptr::null(),
-        );
-        if edit.is_null() {
+        let create = |text: &str| {
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                to_wide(text).as_ptr(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                ptr::null_mut(),
+                class.hInstance,
+                ptr::null(),
+            );
+            if !edit.is_null() {
+                SendMessageW(edit, WM_SETFONT, fonts.body as usize, 1);
+            }
+            edit
+        };
+        let edit = create("正在处理，请稍候…");
+        let original = match &request {
+            Request::TranslateText(text) => create(&line_breaks(text)),
+            _ => ptr::null_mut(),
+        };
+        if edit.is_null() || (request.image().is_none() && original.is_null()) {
             DestroyWindow(hwnd);
-            return Err("无法创建文本视图".into());
+            return Err("无法创建文字视图".into());
         }
-        SendMessageW(edit, WM_SETFONT, fonts.body as usize, 1);
         let (send, receiver) = mpsc::channel();
         let dest = hwnd as isize;
+        let request = Arc::new(request);
         PANEL.replace(Some(Panel {
             hwnd,
             edit,
+            original,
+            request: Arc::clone(&request),
             fonts,
             dpi,
             receiver,
-            text: None,
-            label: "处理中",
+            result: None,
+            compare: true,
+            preview: Preview::default(),
+            hover: None,
+            pressed: None,
+            copied: false,
         }));
+        arrange();
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        SetFocus(edit);
         if thread::Builder::new()
             .name("ai-request".into())
             .spawn(move || {
-                if send.send(work()).is_ok() {
+                if send.send(work(&request)).is_ok() {
                     PostMessageW(dest as HWND, READY, 0, 0);
                 }
             })
@@ -144,139 +410,307 @@ pub(super) fn show(
     Ok(())
 }
 
-fn buttons(area: RECT, dpi: u32) -> [RECT; 2] {
-    let s = |v| scale(v, dpi);
-    let top = area.bottom - s(44);
-    let bottom = area.bottom - s(12);
-    [
-        RECT {
-            left: s(12),
-            right: s(95),
-            top,
-            bottom,
-        },
-        RECT {
-            left: area.right - s(116),
-            right: area.right - s(16),
-            top,
-            bottom,
-        },
-    ]
-}
-
-fn paint(target: HDC, area: RECT, dpi: u32, fonts: &FontSet, label: &str) {
-    // 与配置窗口共用透明文字背景，避免默认的白色字框覆盖按钮底色。
-    let Some(buffer) = DoubleBuffer::new(target, area.right, area.bottom) else {
+fn arrange() {
+    let Some((hwnd, edit, original, compare, layout)) = PANEL.with_borrow(|slot| {
+        let p = slot.as_ref()?;
+        Some((p.hwnd, p.edit, p.original, p.compare, p.layout()))
+    }) else {
         return;
     };
-    let dc = buffer.hdc;
-    fill_rect(dc, area, BG_SURFACE);
-    let [left, right] = buttons(area, dpi);
-    let divider = area.bottom - scale(55, dpi);
-    draw_line(dc, 0, divider, area.right, divider, BORDER_LIGHT);
-    let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
-    draw_text(dc, "AI 设置", left, fonts.body, TEXT_SECONDARY, flags);
-    let busy = label == "处理中";
-    fill_round_rect(
-        dc,
-        right,
-        scale(7, dpi),
-        if busy { BG_HOVER } else { BG_WINDOW },
-        Some(if busy { BORDER_LIGHT } else { BORDER_STRONG }),
-    );
-    draw_text(
-        dc,
-        label,
-        right,
-        fonts.body_bold,
-        if busy { TEXT_SECONDARY } else { TEXT_PRIMARY },
-        flags,
-    );
-    buffer.present(target);
+    unsafe {
+        let place = |child, r: RECT| {
+            SetWindowPos(
+                child,
+                ptr::null_mut(),
+                r.left,
+                r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        };
+        place(edit, layout.output);
+        if !original.is_null() {
+            if compare {
+                place(
+                    original,
+                    RECT {
+                        bottom: layout.output.bottom,
+                        ..layout.source
+                    },
+                );
+            }
+            ShowWindow(original, if compare { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+fn invoke(action: Action) {
+    match action {
+        Action::Settings => {
+            close();
+            app::post_action(app::AppAction::OpenToolConfig("ai".into()));
+        }
+        Action::Close => close(),
+        Action::Compare => {
+            PANEL.with_borrow_mut(|slot| {
+                if let Some(p) = slot {
+                    p.compare = !p.compare;
+                }
+            });
+            arrange();
+        }
+        Action::Copy | Action::CopyClose => {
+            let Some((hwnd, text)) = PANEL.with_borrow(|slot| {
+                let p = slot.as_ref()?;
+                Some((p.hwnd, p.text()?.clone()))
+            }) else {
+                return;
+            };
+            match clipboard::copy_text(hwnd, &text) {
+                Err(err) => show_info_message(hwnd, "复制失败", &err),
+                Ok(()) if action == Action::CopyClose => close(),
+                Ok(()) => {
+                    PANEL.with_borrow_mut(|slot| {
+                        if let Some(p) = slot {
+                            p.copied = true;
+                        }
+                    });
+                    unsafe {
+                        SetTimer(hwnd, COPIED, 1200, None);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 只处理本结果窗及其只读编辑框。选中了原文或译文时交给 EDIT 原生复制。
+pub fn handle_key(target: HWND, key: u16) -> bool {
+    if !matches!(key, VK_ESCAPE | VK_RETURN | VK_C | VK_A) || target.is_null() {
+        return false;
+    }
+    let Some((edit, original)) = PANEL.with_borrow(|slot| {
+        let p = slot.as_ref()?;
+        (target == p.hwnd || target == p.edit || target == p.original)
+            .then_some((p.edit, p.original))
+    }) else {
+        return false;
+    };
+    match key {
+        VK_ESCAPE => close(),
+        VK_RETURN => invoke(Action::CopyClose),
+        _ if unsafe { GetKeyState(VK_CONTROL as i32) } >= 0 => return false,
+        VK_A => {
+            let control = if target == original { original } else { edit };
+            unsafe {
+                SetFocus(control);
+                SendMessageW(control, EM_SETSEL, 0, -1);
+            }
+        }
+        VK_C => {
+            if target == edit || target == original {
+                let (mut from, mut to) = (0u32, 0u32);
+                unsafe {
+                    SendMessageW(
+                        target,
+                        EM_GETSEL,
+                        ptr::from_mut(&mut from) as usize,
+                        ptr::from_mut(&mut to) as isize,
+                    );
+                }
+                if from != to {
+                    return false;
+                }
+            }
+            invoke(Action::Copy);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn pointer(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+    let mut pt = POINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    };
+    if msg == WM_MOUSEWHEEL {
+        unsafe {
+            ScreenToClient(hwnd, &mut pt);
+        }
+    }
+    let mut capture = false;
+    let mut repaint = false;
+    let action = PANEL.with_borrow_mut(|slot| {
+        let p = slot.as_mut()?;
+        let area = p.layout().source;
+        let on_image = p.compare && p.request.image().is_some() && pt_in_rect(area, pt.x, pt.y);
+        match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if on_image {
+                    if msg == WM_LBUTTONDBLCLK {
+                        p.preview = Preview::default();
+                        repaint = true;
+                    } else {
+                        p.preview.drag = Some(pt);
+                        capture = true;
+                    }
+                } else {
+                    p.pressed = p.hit(pt);
+                    capture = p.pressed.is_some();
+                }
+            }
+            WM_LBUTTONUP => {
+                p.preview.drag = None;
+                let action = p.pressed.take()?;
+                if p.hit(pt) == Some(action) {
+                    return Some(action);
+                }
+            }
+            WM_CAPTURECHANGED => {
+                p.pressed = None;
+                p.preview.drag = None;
+            }
+            WM_MOUSEWHEEL if on_image => {
+                if let Some(img) = p.request.image() {
+                    p.preview.wheel(img, area, pt, (wp >> 16) as i16 as i32);
+                    repaint = true;
+                }
+            }
+            WM_MOUSEMOVE if p.preview.drag.is_some() => {
+                if let Some(img) = p.request.image() {
+                    p.preview.pan(img, area, pt);
+                    repaint = true;
+                }
+            }
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                let next = if msg == WM_MOUSEMOVE { p.hit(pt) } else { None };
+                if p.hover != next {
+                    p.hover = next;
+                    repaint = true;
+                }
+                if next.is_some() || on_image {
+                    unsafe {
+                        SetCursor(LoadCursorW(
+                            ptr::null_mut(),
+                            if on_image { IDC_SIZEALL } else { IDC_HAND },
+                        ));
+                        let mut event = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut event);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+    unsafe {
+        if capture {
+            SetCapture(hwnd);
+        }
+        if msg == WM_LBUTTONUP && GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        if repaint {
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+    if let Some(action) = action {
+        invoke(action);
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_CLOSE => {
-                close();
-                0
-            }
-            WM_ERASEBKGND => 1,
+            WM_CLOSE => close(),
+            WM_ERASEBKGND => return 1,
             WM_CTLCOLORSTATIC => {
                 SetTextColor(wp as HDC, TEXT_PRIMARY);
                 SetBkColor(wp as HDC, BG_SURFACE);
-                GetStockObject(WHITE_BRUSH) as isize
+                return GetStockObject(WHITE_BRUSH) as isize;
+            }
+            WM_GETMINMAXINFO => {
+                let min = &mut (*(lp as *mut MINMAXINFO)).ptMinTrackSize;
+                let dpi = window_dpi(hwnd);
+                min.x = scale(492, dpi);
+                min.y = scale(254, dpi);
+            }
+            WM_SIZE => arrange(),
+            WM_DPICHANGED => {
+                let dpi = (wp as u16) as u32;
+                let change = PANEL.with_borrow_mut(|slot| {
+                    let p = slot.as_mut()?;
+                    let old = mem::replace(&mut p.fonts, FontSet::new(dpi));
+                    p.dpi = dpi;
+                    Some((p.edit, p.original, p.fonts.body, old))
+                });
+                if let Some((edit, original, font, _old)) = change {
+                    for child in [edit, original] {
+                        if !child.is_null() {
+                            SendMessageW(child, WM_SETFONT, font as usize, 1);
+                        }
+                    }
+                    let r = *(lp as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    arrange();
+                }
             }
             READY => {
                 let update = PANEL.with_borrow_mut(|slot| {
-                    let panel = slot.as_mut()?;
-                    let result = panel.receiver.try_recv().ok()?;
-                    let display = match result {
-                        Ok(text) => {
-                            let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                            panel.label = "复制全文";
-                            panel.text = Some(text.clone());
-                            text
-                        }
-                        Err(err) => {
-                            panel.label = "关闭";
-                            err
-                        }
+                    let p = slot.as_mut()?;
+                    let result = p.receiver.try_recv().ok()?.map(|text| line_breaks(&text));
+                    let display = match &result {
+                        Ok(s) | Err(s) => s.clone(),
                     };
-                    Some((panel.edit, display))
+                    p.result = Some(result);
+                    Some((p.edit, display))
                 });
                 if let Some((edit, display)) = update {
                     set_window_text(edit, &display);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
-                0
+            }
+            WM_TIMER if wp == COPIED => {
+                KillTimer(hwnd, COPIED);
+                PANEL.with_borrow_mut(|slot| {
+                    if let Some(p) = slot {
+                        p.copied = false;
+                    }
+                });
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             WM_PAINT => {
                 let mut ps = mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
-                let mut area = mem::zeroed();
-                GetClientRect(hwnd, &mut area);
                 PANEL.with_borrow(|slot| {
                     if let Some(p) = slot {
-                        paint(dc, area, p.dpi, &p.fonts, p.label);
+                        p.paint(dc);
                     }
                 });
                 EndPaint(hwnd, &ps);
-                0
             }
-            WM_LBUTTONUP => {
-                let mut area = mem::zeroed();
-                GetClientRect(hwnd, &mut area);
-                let x = lp as i16 as i32;
-                let y = (lp >> 16) as i16 as i32;
-                let action = PANEL.with_borrow(|slot| {
-                    let panel = slot.as_ref()?;
-                    let [left, right] = buttons(area, panel.dpi);
-                    if pt_in_rect(left, x, y) {
-                        Some((true, None))
-                    } else if pt_in_rect(right, x, y) && panel.label != "处理中" {
-                        Some((false, panel.text.clone()))
-                    } else {
-                        None
-                    }
-                });
-                match action {
-                    Some((false, Some(text))) => match clipboard::copy_text(hwnd, &text) {
-                        Ok(()) => close(),
-                        Err(err) => show_info_message(hwnd, "复制失败", &err),
-                    },
-                    Some((false, None)) => close(),
-                    Some((true, _)) => {
-                        close();
-                        app::post_action(app::AppAction::OpenToolConfig("ai".into()));
-                    }
-                    _ => {}
-                }
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_CAPTURECHANGED
+            | WM_MOUSEWHEEL | WM_MOUSEMOVE | WM_MOUSELEAVE => pointer(hwnd, msg, wp, lp),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
+        0
     }
 }
 
@@ -285,13 +719,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_successful_results_offer_copy_and_layout_has_no_overlap() {
+        for dpi in [96, 120, 144, 192] {
+            for ready in [false, true] {
+                let area = RECT {
+                    left: 0,
+                    top: 0,
+                    right: scale(470, dpi),
+                    bottom: scale(210, dpi),
+                };
+                let view = Layout::new(area, dpi, true, ready);
+                assert!(view.source.right < view.output.left);
+                for (i, (action, r)) in view.buttons.iter().enumerate() {
+                    assert!(r.left >= 0 && r.right <= area.right && r.top > view.output.bottom);
+                    for (_, prev) in &view.buttons[..i] {
+                        assert!(prev.right <= r.left || prev.left >= r.right);
+                    }
+                    assert!(ready || !matches!(action, Action::Copy | Action::CopyClose));
+                }
+                assert_eq!(view.buttons.len(), if ready { 5 } else { 3 });
+                assert_eq!(
+                    Layout::new(area, dpi, false, ready).output.left,
+                    view.source.left
+                );
+            }
+        }
+        assert_eq!(line_breaks("一\n二\r\n三"), "一\r\n二\r\n三");
+    }
+
+    #[test]
     fn action_labels_are_visible_on_light_buttons() {
         unsafe {
             let screen = GetDC(ptr::null_mut());
-            let canvas = DoubleBuffer::new(screen, 690, 120);
+            let canvas = DoubleBuffer::new(screen, 750, 300);
             ReleaseDC(ptr::null_mut(), screen);
             let dc = canvas.as_ref().unwrap().hdc;
-            // 模拟 BeginPaint 返回的默认不透明白色文本背景。
             SetBkMode(dc, OPAQUE as i32);
             SetBkColor(dc, BG_SURFACE);
             for dpi in [96, 144] {
@@ -299,12 +761,17 @@ mod tests {
                 let area = RECT {
                     left: 0,
                     top: 0,
-                    right: scale(460, dpi),
-                    bottom: scale(80, dpi),
+                    right: scale(480, dpi),
+                    bottom: scale(190, dpi),
                 };
-                let [_, button] = buttons(area, dpi);
-                for label in ["关闭", "复制全文", "处理中"] {
-                    paint(dc, area, dpi, &fonts, label);
+                let layout = Layout::new(area, dpi, true, true);
+                let buffer = DoubleBuffer::new(dc, area.right, area.bottom).unwrap();
+                draw_buttons(buffer.hdc, &layout, dpi, &fonts, true, false, None);
+                buffer.present(dc);
+                for &(action, button) in &layout.buttons {
+                    if matches!(action, Action::Settings | Action::Compare) {
+                        continue;
+                    }
                     let middle = (button.top + button.bottom) / 2;
                     let fill = GetPixel(dc, button.left + scale(6, dpi), middle);
                     let mut ink = 0;
@@ -320,9 +787,9 @@ mod tests {
                             }
                         }
                     }
-                    assert!(fill & 255 > 220, "{label} @ {dpi} DPI 按钮底色过暗");
-                    assert!(ink > 20, "{label} @ {dpi} DPI 缺少深色字形");
-                    assert!(white < 10, "{label} @ {dpi} DPI 出现白色字框");
+                    assert!(fill & 255 > 220, "{action:?} @ {dpi} DPI 按钮底色过暗");
+                    assert!(ink > 20, "{action:?} @ {dpi} DPI 缺少深色字形");
+                    assert!(white < 10, "{action:?} @ {dpi} DPI 出现白色字框");
                 }
             }
         }

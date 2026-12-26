@@ -14,12 +14,14 @@ impl ToolModule for MouseActions {
         ToolMeta {
             id: "mouse_actions",
             name: "鼠标快捷操作",
-            description: "选词翻译、文件操作、路径与链接导航",
+            description: "选词翻译、剪贴板图片、文件与链接操作",
             keywords: &[
                 "鼠标",
                 "侧键",
                 "选词",
                 "翻译",
+                "图片",
+                "贴图",
                 "右键",
                 "上下文",
                 "路径",
@@ -42,19 +44,20 @@ impl ToolModule for MouseActions {
             popup::is_foreground() || selection::Source::foreground().is_some_and(|s| s.is_shell())
         }
         // 选区查询涉及跨进程 UIA 调用，只能在钩子返回后交给工作线程。
-        if actions::enabled(config)
-            .iter()
-            .any(|a| a.group == actions::Group::Text)
-        {
+        let actions = actions::enabled(config);
+        if actions.iter().any(|a| a.group == actions::Group::Text) {
             return None;
         }
-        if actions::enabled(config)
-            .iter()
-            .any(|a| a.group == actions::Group::Clipboard)
-        {
-            Some(|| shell_or_menu() || clipboard::has_text())
-        } else {
-            Some(shell_or_menu)
+        match (
+            actions.iter().any(|a| a.reads_text()),
+            actions.iter().any(|a| a.uses_image()),
+        ) {
+            (true, true) => {
+                Some(|| shell_or_menu() || clipboard::has_text() || clipboard::may_have_image())
+            }
+            (true, false) => Some(|| shell_or_menu() || clipboard::has_text()),
+            (false, true) => Some(|| shell_or_menu() || clipboard::may_have_image()),
+            _ => Some(shell_or_menu),
         }
     }
 
@@ -65,7 +68,7 @@ impl ToolModule for MouseActions {
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<(), String> {
         let mut actions = actions::enabled(ctx.tool_config);
         if !crate::ai::enabled() {
-            actions.retain(|a| !matches!(a.icon, actions::Icon::Translate));
+            actions.retain(|a| !a.online());
         }
         popup::toggle(actions)
     }

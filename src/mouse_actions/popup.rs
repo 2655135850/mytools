@@ -32,6 +32,7 @@ use crate::app::theme::{
 use crate::app::ui::{
     apply_dwm_rounded_corners, module_handle, popup, show_info_message, window_dpi,
 };
+use crate::screenshot::recognition::Image;
 
 const WM_READY: u32 = WM_APP + 31;
 const NAV_KEYS: [u16; 4] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN];
@@ -67,6 +68,7 @@ struct Menu {
     title: String,
     context: Context,
     rows: Vec<Row>,
+    image_header: Option<i32>,
     width: i32,
     height: i32,
     selected: Option<usize>,
@@ -94,9 +96,8 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     let target = hwnd as isize;
     let (tx, result) = mpsc::channel();
     let read_text = actions.iter().any(|a| a.group == Group::Text);
-    let read_clipboard = actions
-        .iter()
-        .any(|a| a.group == Group::Clipboard || matches!(a.icon, Icon::Translate));
+    let read_clipboard = actions.iter().any(|a| a.reads_text());
+    let read_image = actions.iter().any(|a| a.uses_image());
     let read_items = actions
         .iter()
         .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
@@ -104,6 +105,7 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
     thread::Builder::new()
         .name("mouse-context".into())
         .spawn(move || {
+            let snapshot = clipboard::snapshot(read_clipboard, read_image);
             let mut ctx = Context::default();
             if read_text {
                 ctx.selected = source.selected_text();
@@ -111,15 +113,24 @@ pub fn toggle(actions: Vec<&'static Action>) -> Result<(), String> {
             if read_items {
                 ctx.items = source.read().unwrap_or_default();
             }
-            if read_clipboard && let Some(text) = clipboard::read_text() {
-                ctx.copied = Target::parse(&text);
-                if ctx.selected.is_none()
-                    && ctx.copied.is_none()
-                    && !text.trim().is_empty()
-                    && !clipboard::sensitive_text(&text)
-                {
-                    ctx.copied_text = Some(text);
+            match snapshot {
+                Some(clipboard::Content::ImageFile(path)) => {
+                    ctx.image = Image::copied_file(&path);
                 }
+                Some(clipboard::Content::Image(format, bytes)) => {
+                    ctx.image = Image::from_clipboard(format, &bytes);
+                }
+                Some(clipboard::Content::Text(text)) => {
+                    ctx.copied = Target::parse(&text);
+                    if ctx.selected.is_none()
+                        && ctx.copied.is_none()
+                        && !text.trim().is_empty()
+                        && !clipboard::sensitive_text(&text)
+                    {
+                        ctx.copied_text = Some(text);
+                    }
+                }
+                None => {}
             }
             if tx.send(ctx).is_ok() {
                 unsafe { PostMessageW(target as HWND, WM_READY, 0, 0) };
@@ -258,10 +269,10 @@ pub fn destroy() {
 }
 
 fn invoke(hwnd: HWND, index: usize) {
-    let Some(menu) = MENU.take() else { return };
+    let Some(mut menu) = MENU.take() else { return };
     hide(hwnd);
     if let Some(row) = menu.rows.get(index)
-        && let Err(err) = (row.action.run)(hwnd, &menu.context)
+        && let Err(err) = (row.action.run)(hwnd, &mut menu.context)
     {
         show_info_message(hwnd, "鼠标快捷操作", &err);
     }
@@ -290,7 +301,11 @@ impl Menu {
         } else {
             "项目"
         };
-        let title = if let Some(text) = &context.selected {
+        let title = if let Some(image) = &context.image
+            && actions.iter().all(|a| a.uses_image())
+        {
+            format!("图片  {} × {}", image.width, image.height)
+        } else if let Some(text) = &context.selected {
             format!("已选中文字  {} 字", text.chars().count())
         } else if let Some(text) = &context.copied_text
             && items.is_empty()
@@ -305,11 +320,21 @@ impl Menu {
         };
         let mut y = s(50);
         let mut previous = None;
+        let mut image_header = None;
         let mut rows = Vec::new();
         for action in actions {
             let separator = previous.is_some_and(|g| g != action.group);
             if separator {
                 y += s(11);
+            }
+            if action.uses_image() && image_header.is_none() {
+                image_header = Some(if previous.is_some() {
+                    let center = y + s(13);
+                    y += s(31);
+                    center
+                } else {
+                    s(22)
+                });
             }
             let rect = RECT {
                 left: s(6),
@@ -335,6 +360,7 @@ impl Menu {
             title,
             context,
             rows,
+            image_header,
             width,
             height: y + s(6),
             selected: None,
@@ -364,10 +390,33 @@ impl Menu {
             },
             BG,
         );
-        for i in 0..3 {
-            for j in 0..3 {
-                let (x, y) = (15 + 6 * i, 15 + 6 * j);
-                fill_rect(dc, rect(x, y, x + 3, y + 3), muted);
+        if let (Some(img), Some(y)) = (&self.context.image, self.image_header) {
+            let factor = f64::from(s(26)) / f64::from(img.width.max(img.height));
+            let w = (img.width as f64 * factor).round().max(1.) as i32;
+            let h = (img.height as f64 * factor).round().max(1.) as i32;
+            img.paint(dc, s(22) - w / 2, y - h / 2, w, h);
+            if y > s(22) {
+                draw_text(
+                    dc,
+                    &format!("剪贴板图片  {} × {}", img.width, img.height),
+                    RECT {
+                        left: s(44),
+                        right: self.width - s(10),
+                        top: y - s(14),
+                        bottom: y + s(14),
+                    },
+                    self.fonts.caption,
+                    muted,
+                    DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        if self.image_header != Some(s(22)) {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let (x, y) = (15 + 6 * i, 15 + 6 * j);
+                    fill_rect(dc, rect(x, y, x + 3, y + 3), muted);
+                }
             }
         }
         draw_text(
@@ -391,7 +440,11 @@ impl Menu {
         for (i, row) in self.rows.iter().enumerate() {
             let r = row.rect;
             if row.separator {
-                let y = r.top - s(6);
+                let y = if row.action.uses_image() && !self.rows[i - 1].action.uses_image() {
+                    r.top - s(37)
+                } else {
+                    r.top - s(6)
+                };
                 draw_line(dc, s(13), y, self.width - s(13), y, LINE);
             }
             if self.selected == Some(i) {
@@ -454,6 +507,23 @@ impl Menu {
             bottom: y + s(b + 10) - s(10),
         };
         match icon {
+            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai => {
+                let (label, color) = match icon {
+                    Icon::Pin => ("贴", rgb(36, 123, 211)),
+                    Icon::Save => ("存", rgb(47, 146, 108)),
+                    Icon::Ocr => ("文", rgb(21, 140, 150)),
+                    _ => ("AI", rgb(105, 86, 202)),
+                };
+                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), color, None);
+                draw_text(
+                    dc,
+                    label,
+                    rect(15, -9, 34, 10),
+                    self.fonts.body_bold,
+                    TEXT,
+                    CENTER,
+                );
+            }
             Icon::Translate => {
                 fill_round_rect(dc, rect(15, -9, 34, 10), s(5), rgb(105, 86, 202), None);
                 draw_text(
@@ -596,6 +666,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_menu_separates_local_and_ai_actions_and_shows_source_for_mixed_selection() {
+        use super::super::actions;
+        use crate::app::config::ToolConfig;
+        let build = |selected: Option<String>, online: bool| {
+            let ctx = Context {
+                selected,
+                image: Some(Image {
+                    width: 3,
+                    height: 1,
+                    pixels: vec![0; 12],
+                }),
+                ..Default::default()
+            };
+            let actions = actions::enabled(&ToolConfig::default())
+                .into_iter()
+                .filter(|a| (a.available)(&ctx) && (online || !a.online()))
+                .collect();
+            Menu::new(ctx, actions, 96)
+        };
+        let m = build(None, true);
+        assert!(m.title.contains("3 × 1"));
+        assert_eq!(m.image_header, Some(22));
+        assert_eq!(m.rows.len(), 5);
+        assert_eq!(m.rows.iter().filter(|r| r.separator).count(), 1);
+        assert!(m.rows[3].separator && m.rows[3].action.online());
+        let local = build(Some("选中文字".into()), false);
+        assert_eq!(local.rows.len(), 4);
+        assert!(local.rows[1].separator && local.rows[1].action.uses_image());
+        let y = local.image_header.unwrap();
+        assert!(y > local.rows[0].rect.bottom && y < local.rows[1].rect.top);
+        assert!(local.rows.iter().all(|r| !r.action.online()));
+    }
 
     #[test]
     fn separators_only_appear_between_visible_groups() {

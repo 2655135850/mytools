@@ -19,6 +19,12 @@ pub struct SelectOption {
     pub label: &'static str,
 }
 
+/// 可编辑下拉框只接收其绑定字段的凭据，已保存的值为密文。
+pub enum ChoiceKey {
+    Saved(String),
+    Entered(String),
+}
+
 /// 统一配置窗口支持的极简控件类型。
 #[derive(Debug, Clone)]
 pub enum SettingKind {
@@ -26,6 +32,10 @@ pub enum SettingKind {
     #[allow(dead_code)]
     Text { placeholder: &'static str },
     Secret,
+    EditableSelect {
+        secret_key: &'static str,
+        fetch: fn(ChoiceKey) -> Result<Vec<String>, String>,
+    },
     /// 触发按键/热键录制器；`allow_mouse = true` 时同时支持鼠标侧键/中键/长按右键与键盘组合键。
     Hotkey { allow_mouse: bool },
     #[allow(dead_code)]
