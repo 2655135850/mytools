@@ -8,6 +8,7 @@ mod window;
 use config::Config;
 pub(crate) use config::{data_dir, project, save_json, search_root};
 use gtk::{gdk, gio, glib, prelude::*};
+pub(crate) use hotkeys::x11;
 use std::{cell::RefCell, ffi::OsString};
 
 pub(super) struct Tool {
@@ -107,6 +108,15 @@ struct Runtime {
 pub(crate) fn enabled(id: &str) -> bool {
     CONFIG.with_borrow(|cfg| cfg.enabled(id))
 }
+pub(crate) fn mouse_button() -> u8 {
+    CONFIG.with_borrow(|cfg| {
+        if cfg.enabled("mouse_actions") {
+            cfg.mouse_button
+        } else {
+            0
+        }
+    })
+}
 pub(crate) fn clipboard_limit() -> usize {
     CONFIG.with_borrow(|cfg| {
         if cfg.enabled("clipboard_history") {
@@ -175,7 +185,14 @@ pub(crate) fn tool_window(
 }
 
 fn apply(app: &gtk::Application, cfg: Config) {
-    CONFIG.replace(cfg.clone());
+    let previous = CONFIG.replace(cfg.clone());
+    // 快捷操作面板的按钮由打开时的工具列表生成，避免继续执行已停用的动作。
+    if previous.disabled != cfg.disabled
+        && cfg.enabled("mouse_actions")
+        && let Some(panel) = existing(app, "mouse_actions")
+    {
+        panel.close();
+    }
     RUNTIME.with_borrow_mut(|rt| {
         rt.keys.take();
         rt.tray.take();
@@ -190,6 +207,9 @@ fn apply(app: &gtk::Application, cfg: Config) {
         }
         rt.status = status.join("  ·  ");
     });
+    if !cfg.enabled("screenshot") {
+        crate::screenshot::cancel_pending();
+    }
     crate::clipboard_history::configure(clipboard_limit());
     if !cfg.enabled("ai")
         && let Some(window) = existing(app, "ai-settings")
@@ -225,6 +245,7 @@ fn setup(app: &gtk::Application) {
     }
     app.set_accels_for_action("app.settings", &["<Primary>comma"]);
     app.set_accels_for_action("app.quit", &["<Primary>q"]);
+    crate::mouse_actions::install(app);
     apply(app, CONFIG.with_borrow(Clone::clone));
     crate::todo::start(app);
 }
@@ -272,6 +293,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), String> {
         0
     });
     app.connect_shutdown(|app| {
+        crate::screenshot::cancel_pending();
         for win in app.windows() {
             win.close();
         }

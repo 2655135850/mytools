@@ -45,7 +45,7 @@ bash linux/dev.sh build
 bash linux/dev.sh run
 ```
 
-桌面终端还可用 `bash linux/dev.sh run quick`、`bash linux/dev.sh run settings` 和 `bash linux/dev.sh run todo` 唤起快捷启动、设置和待办。Ubuntu 的快捷启动默认键为 `Ctrl+Alt+Space`。X11 支持全局键和鼠标侧键。Wayland 下录制的按键在应用内生效，跨应用唤起请按[系统快捷键说明](docs/02-app/01-design.md#ubuntu-快捷键)设置。截图可从剪贴板导入。
+桌面终端还可用 `bash linux/dev.sh run quick`、`bash linux/dev.sh run settings` 和 `bash linux/dev.sh run todo` 唤起快捷启动、设置和待办。Ubuntu 的快捷启动默认键为 `Ctrl+Alt+Space`。X11 支持全局键和鼠标侧键。Wayland 下录制的按键和[鼠标侧键](docs/04-mouse-actions/01-actions.md#ubuntu-快捷菜单)在应用内生效，跨应用唤起请按[系统快捷键说明](docs/02-app/01-design.md#ubuntu-快捷键)设置。[截图工具](docs/03-screenshot/01-capture.md#ubuntu-截图)可在授权后截取单个屏幕或窗口。
 
 只有 SSH 终端时可用 `bash linux/dev.sh run receive` 接收，使用 `bash linux/dev.sh run --help` 查看发送命令。详见[环境与测试](docs/01-development/01-build.md#ubuntu-研发主机)和[Ubuntu 收发](docs/10-lan-transfer/01-transfer.md#ubuntu-收发)。下文的托盘、快捷键和 EXE 操作适用于 Windows。
 

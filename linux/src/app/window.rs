@@ -132,7 +132,7 @@ pub(super) fn show(app: &gtk::Application, quick: bool) {
             image.set_sensitive(false);
         } else if !key.is_empty() {
             content.add(&pill(key));
-        } else if tool.id == "mouse_actions" && cfg.mouse_button != 0 && super::hotkeys::x11() {
+        } else if tool.id == "mouse_actions" && cfg.mouse_button != 0 {
             content.add(&pill(if cfg.mouse_button == 9 {
                 "侧键 2"
             } else {
@@ -221,7 +221,7 @@ pub(super) fn show(app: &gtk::Application, quick: bool) {
         let id=row.widget_name();
         if quick{win.close();}
         if !super::enabled(&id){launch(&app,"settings");return}
-        if matches!(id.as_str(),"screenshot"|"mouse_actions"){win.hide();}
+        if id=="screenshot" || (id=="mouse_actions" && super::x11()){win.hide();}
         launch(&app,&id);
         if !quick && !win.is_visible(){win.close();}
     }));

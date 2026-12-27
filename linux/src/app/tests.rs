@@ -152,6 +152,7 @@ fn desktop_toolbox_workflow() {
         existing(&app, id).unwrap().close();
         wait_until(|| existing(&app, id).is_none());
     }
+    crate::mouse_actions::exercise_panel(&app);
     crate::mouse_actions::exercise_actions(&app);
     crate::todo::exercise_save();
     let history = existing(&app, "clipboard_history").unwrap();
@@ -163,12 +164,15 @@ fn desktop_toolbox_workflow() {
     let tree = existing(&app, "file_search").unwrap();
     let results = find::<gtk::TreeView>(tree.upcast_ref()).unwrap();
     wait_until(|| results.model().is_some_and(|m| m.iter_n_children(None) > 0));
+    // Broadway 不连接真实桌面。让应用窗口收到完整的焦点与鼠标事件。
+    exercise_side_buttons(&app, &home);
     cfg.disabled.insert("memory_cleaner".into());
     cfg.keys.insert("quick".into(), "F8".into());
     apply(&app, cfg.clone());
     assert!(app.actions_for_accel("<Control><Shift>m").is_empty());
     assert!(app.actions_for_accel("<Control><Alt>space").is_empty());
     assert_eq!(app.actions_for_accel("F8"), ["app.quick"]);
+    wait_until(|| existing(&app, "mouse_actions").is_none());
     wait_until(|| existing(&app, "memory_cleaner").is_none());
     launch(&app, "memory_cleaner");
     assert!(existing(&app, "memory_cleaner").is_none());
@@ -184,4 +188,32 @@ fn desktop_toolbox_workflow() {
     crate::clipboard_history::configure(0);
     crate::lan_transfer::shutdown();
     std::fs::remove_dir(data_dir()).unwrap();
+}
+
+fn exercise_side_buttons(app: &gtk::Application, window: &gtk::Window) {
+    use glib::translate::ToGlibPtr;
+    let surface = window.window().unwrap();
+    let seat = window.display().default_seat().unwrap();
+    let pointer = seat.pointer().unwrap();
+    let mut focus = gdk::Event::new(gdk::EventType::FocusChange)
+        .downcast::<gdk::EventFocus>()
+        .unwrap();
+    focus.set_device(seat.keyboard().as_ref());
+    focus.as_mut().window = surface.to_glib_full();
+    focus.as_mut().in_ = 1;
+    gtk::main_do_event(&mut focus);
+    assert!(window.is_active());
+    for button in [8, 9] {
+        for kind in [gdk::EventType::ButtonPress, gdk::EventType::ButtonRelease] {
+            let mut event = gdk::Event::new(kind)
+                .downcast::<gdk::EventButton>()
+                .unwrap();
+            event.set_device(Some(&pointer));
+            event.set_source_device(Some(&pointer));
+            event.as_mut().window = surface.to_glib_full();
+            event.as_mut().button = button;
+            gtk::main_do_event(&mut event);
+        }
+        assert_eq!(existing(app, "mouse_actions").is_some(), button == 9);
+    }
 }

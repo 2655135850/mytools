@@ -21,6 +21,9 @@ if [[ -x $toolchain/rustc ]]; then export PATH="$toolchain:$PATH"; fi
 if [[ -n ${WAYLAND_DISPLAY:-} && $WAYLAND_DISPLAY != /* && -n ${XDG_RUNTIME_DIR:-} ]]; then
     export WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 fi
+if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} && -n ${XDG_RUNTIME_DIR:-} && -S $XDG_RUNTIME_DIR/bus ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 if [[ -z ${XAUTHORITY:-} && -f $HOME/.Xauthority ]]; then export XAUTHORITY="$HOME/.Xauthority"; fi
 export HOME="$root/target/home" TMPDIR="$root/target/tmp" TMP="$root/target/tmp" TEMP="$root/target/tmp"
 export PANTOOLS_DEV_ROOT="$root"
@@ -47,6 +50,15 @@ if any(os.path.realpath(m[k]) != expected for k in (\"build_directory\", \"targe
 "
     case "$mode" in
         build|test|check) exec cargo "$mode" "${opts[@]}" ;;
+        portal-test)
+            export GDK_BACKEND=wayland GIO_USE_VFS=local
+            if ! /usr/bin/gst-inspect-1.0 pipewiresrc >/dev/null; then
+                echo "无法加载 GStreamer 的 PipeWire 视频源，请检查 gst-inspect-1.0 和 pipewiresrc。" >&2
+                exit 1
+            fi
+            cargo test "${opts[@]}" wayland_portal_negotiation -- --ignored
+            cargo test "${opts[@]}" gstreamer_single_frame -- --ignored
+            ;;
         key-test)
             export GDK_BACKEND=wayland GIO_USE_VFS=local
             exec cargo test "${opts[@]}" wayland_application_shortcut -- --ignored
@@ -74,6 +86,6 @@ if any(os.path.realpath(m[k]) != expected for k in (\"build_directory\", \"targe
             cargo test "${opts[@]}" desktop_send_receive_and_shutdown -- --ignored
             cargo test "${opts[@]}" desktop_toolbox_workflow -- --ignored
             ;;
-        *) echo "用法：bash linux/dev.sh [check|test|build|ui-test|key-test|ocr-test|run [参数…]]" >&2; exit 2 ;;
+        *) echo "用法：bash linux/dev.sh [check|test|build|ui-test|key-test|portal-test|ocr-test|run [参数…]]" >&2; exit 2 ;;
     esac
 ' -- "$@"

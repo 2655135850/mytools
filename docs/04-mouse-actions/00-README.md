@@ -1,7 +1,7 @@
 # 04 - 鼠标快捷操作（mouse_actions）
 
 - Windows 入口见 [mod.rs](../../windows/src/mouse_actions/mod.rs) 中的 `MouseActions` 和 `close_if_active`。
-- Ubuntu 入口见 [mod.rs](../../linux/src/mouse_actions/mod.rs) 中的 `open`，X11 窗口判断和置顶见 [window.rs](../../linux/src/mouse_actions/window.rs) 中的 `Target`。
+- Ubuntu 入口见 [mod.rs](../../linux/src/mouse_actions/mod.rs) 中的 `open`，Wayland 侧键与操作面板见 [panel.rs](../../linux/src/mouse_actions/panel.rs) 中的 `install` 和 `open`，X11 窗口判断和置顶见 [window.rs](../../linux/src/mouse_actions/window.rs) 中的 `Target`。
 
 ## 文档列表
 

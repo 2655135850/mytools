@@ -1,6 +1,8 @@
-//! X11 冻结桌面与剪贴板图片使用同一个编辑器。
+//! X11 冻结桌面、Wayland 授权画面与剪贴板图片使用同一个编辑器。
 mod editor;
+mod frame;
 mod output;
+mod portal;
 mod scroll;
 
 use editor::{Editor, Rect, Tool};
@@ -11,16 +13,65 @@ use std::{
     time::Duration,
 };
 
+use tokio_util::sync::CancellationToken;
+
 pub(crate) use output::{notice, ocr, pin, save};
+
+thread_local! {
+    static PENDING:RefCell<Option<CancellationToken>> = const{RefCell::new(None)};
+}
+
+pub(crate) fn cancel_pending() {
+    if let Some(stop) = PENDING.with_borrow(Clone::clone) {
+        stop.cancel();
+    }
+}
+
+fn wayland(app: &gtk::Application) {
+    if PENDING.with_borrow(Option::is_some) {
+        return;
+    }
+    let stop = CancellationToken::new();
+    PENDING.replace(Some(stop.clone()));
+    let hold = app.hold();
+    let app = app.clone();
+    glib::MainContext::default().spawn_local(async move {
+        let _hold = hold;
+        let result = async {
+            let bytes = portal::capture(stop.child_token()).await?;
+            let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+            Pixbuf::from_stream_future(&stream)
+                .await
+                .map_err(|_| String::from("无法解码共享画面，请重试或选择剪贴板图片"))
+        }
+        .await;
+        PENDING.take();
+        if stop.is_cancelled() || !crate::app::enabled("screenshot") {
+            return;
+        }
+        match result {
+            Ok(image) => show(&app, image, None, false),
+            Err(e) => fallback(&app, &e),
+        }
+    });
+}
+
+fn uses_wayland() -> bool {
+    gdk::Display::default().is_some_and(|display| {
+        display.backend().is_wayland()
+            || (display.backend().is_x11()
+                && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland"))
+    })
+}
 
 pub(crate) fn open(app: &gtk::Application) {
     if let Some(existing) = crate::app::existing(app, "screenshot") {
         existing.present();
         return;
     }
-    if let Some(display) = gdk::Display::default().filter(|d| {
-        d.backend().is_x11() && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
-    }) {
+    if uses_wayland() {
+        wayland(app);
+    } else if let Some(display) = gdk::Display::default().filter(|_| crate::app::x11()) {
         // 等待桌面合成器移除启动菜单，关闭最后一个窗口时仍保持应用存活。
         display.flush();
         let app = app.clone();
@@ -34,7 +85,7 @@ pub(crate) fn open(app: &gtk::Application) {
             drop(hold);
         });
     } else {
-        fallback(app);
+        fallback(app, "当前会话无法直接读取桌面，请先将截图复制到剪贴板。");
     }
 }
 
@@ -61,26 +112,36 @@ fn capture(app: &gtk::Application, display: &gdk::Display) {
                     })
                 })
                 .collect();
-            show(app, image, Some((root, frames)));
+            show(app, image, Some((root, frames)), false);
             return;
         }
     }
-    fallback(app);
+    fallback(app, "桌面读取失败，请先将截图复制到剪贴板。");
 }
 
-fn fallback(app: &gtk::Application) {
+fn fallback(app: &gtk::Application, reason: &str) {
     let Some((window, body)) = crate::app::tool_window(app, "screenshot", "截图工具", 455, 220)
     else {
         return;
     };
-    let info = gtk::Label::new(Some(
-        "当前会话无法直接读取桌面。Wayland 下请用系统截图快捷键将图片复制到剪贴板，再在这里框选、标注和导出。",
-    ));
+    let info = gtk::Label::new(Some(reason));
     info.set_line_wrap(true);
     info.set_xalign(0.);
     body.add(&info);
     let paste = gtk::Button::with_label("编辑剪贴板图片");
-    paste.style_context().add_class("primary");
+    if uses_wayland() {
+        let retry = gtk::Button::with_label("重新选择屏幕或窗口");
+        retry.style_context().add_class("primary");
+        retry.connect_clicked(glib::clone!(@weak app,@weak window=>move |_|{
+            window.hide();
+            window.set_widget_name("screenshot-retrying");
+            window.close();
+            wayland(&app);
+        }));
+        body.add(&retry);
+    } else {
+        paste.style_context().add_class("primary");
+    }
     paste.connect_clicked(glib::clone!(@weak app,@weak window=>move |_| {
         let clip=gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
         clip.request_contents(&gdk::Atom::intern("TARGETS"),glib::clone!(@weak app,@weak window,@weak info=>move |clip,targets|{
@@ -103,17 +164,24 @@ fn fallback(app: &gtk::Application) {
 }
 
 pub(crate) fn edit(app: &gtk::Application, image: &Pixbuf) {
-    show(app, image.clone(), None);
+    show(app, image.clone(), None, true);
 }
 
-fn show(app: &gtk::Application, image: Pixbuf, desktop: Option<(gdk::Window, Vec<Rect>)>) {
+fn show(
+    app: &gtk::Application,
+    image: Pixbuf,
+    desktop: Option<(gdk::Window, Vec<Rect>)>,
+    imported: bool,
+) {
     let window = gtk::ApplicationWindow::new(app);
     window.set_title("截图工具 · PanTools");
     window.style_context().add_class("pan-window");
     let full = desktop.is_some();
+    if !imported {
+        window.set_widget_name("screenshot");
+    }
     let (root, frames) = match desktop {
         Some((root, frames)) => {
-            window.set_widget_name("screenshot");
             window.set_decorated(false);
             window.set_keep_above(true);
             window.set_skip_taskbar_hint(true);
@@ -161,7 +229,7 @@ fn show(app: &gtk::Application, image: Pixbuf, desktop: Option<(gdk::Window, Vec
         body.add(&bar);
         window.add(&body);
     }
-    let state = Rc::new(RefCell::new(Editor::new(image, !full)));
+    let state = Rc::new(RefCell::new(Editor::new(image, imported)));
     let hover = Rc::new(Cell::new(None));
     let scale = Rc::new(Cell::new(1.0f64));
     let point = {
@@ -191,7 +259,7 @@ fn show(app: &gtk::Application, image: Pixbuf, desktop: Option<(gdk::Window, Vec
             };
             hint.set_text(&format!("{} × {}   ·   {tip}",r.w,r.h));
         } else {
-            hint.set_text("拖动框选 · 单击选窗口 · Esc 退出");
+            hint.set_text(if full {"拖动框选 · 单击选窗口 · Esc 退出"}else{"拖动框选 · Esc 退出"});
         }
         area.queue_draw();
     });

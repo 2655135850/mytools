@@ -13,9 +13,13 @@ bash linux/dev.sh build
 bash linux/dev.sh ui-test
 ```
 
-[研发脚本](../../linux/dev.sh)核对用户、主机名和物理目录。它通过 Bubblewrap 将项目外的宿主文件系统挂为只读，把 Cargo 缓存、进程配置、运行时目录和临时文件重定向到项目内的 `target/`。调试程序位于 `target/build/debug/PanTools`。`ui-test` 使用独立的 Broadway 显示服务测试快捷启动、工具窗口复用、设置、文件索引、标注、快捷菜单联动和局域网接收及退出，无需连接用户桌面。
+[研发脚本](../../linux/dev.sh)核对用户、主机名和物理目录。它通过 Bubblewrap 将项目外的宿主文件系统挂为只读，把 Cargo 缓存、进程配置、运行时目录和临时文件重定向到项目内的 `target/`。调试程序位于 `target/build/debug/PanTools`。`ui-test` 使用独立的 Broadway 显示服务测试快捷启动、工具窗口复用、设置、文件索引、标注、模拟侧键事件、快捷操作面板的复用与刷新、局域网接收及退出，无需连接用户桌面。
 
 验证 [Wayland 快捷键](../02-app/01-design.md#ubuntu-快捷键)时，在 Ubuntu 的 Wayland 桌面终端执行 `bash linux/dev.sh key-test`。测试用该会话的键盘映射，在隐藏的 GTK 测试窗口中验证按键的触发与解除。它不会更改桌面快捷键或向前台程序发按键。
+
+[Wayland 截图](../03-screenshot/01-capture.md#ubuntu-截图)需要当前图形会话的 D-Bus、提供 `org.freedesktop.portal.ScreenCast` 的桌面门户、PipeWire、`/usr/bin/gst-launch-1.0` 及 GStreamer 的 `pipewiresrc`、`videoconvert`、`pngenc` 和 `fdsink` 插件。
+
+在 Wayland 桌面终端执行 `bash linux/dev.sh portal-test`。测试先用 `gst-inspect-1.0` 检查 `pipewiresrc` 插件，再向系统门户创建会话、协商来源并关闭会话，随后用 `videotestsrc` 生成测试画面，验证单帧编码与解码，并用 `fdsrc` 检查子进程能否读取传入的文件描述符。测试不会启动桌面共享或读取桌面内容。要验证实际取帧，请运行 `bash linux/dev.sh run screenshot`，在系统对话框中选择一个测试窗口，确认编辑器显示对应画面并可拖动框选。另试一次取消授权，确认可重新选择或手动导入剪贴板图片。
 
 离线识字另用 `bash linux/dev.sh ocr-test` 验证。测试会在独立 GTK 会话里渲染中英文和数字，检查本机识别结果。当前研发机的 `target/ocr/` 内有 Tesseract 4、`libtesseract.so.4`、`liblept.so.5`、`chi_sim.traineddata` 和 `eng.traineddata`。这些文件取自与本机 APT 索引 SHA-256 一致的 Ubuntu 22.04 软件包，仅供本地研发，不提交。识字进程单独使用该目录的库和语言数据。没有项目内引擎时，改用系统已有的 `tesseract`。
 

@@ -266,12 +266,11 @@ pub(super) fn show(app: &gtk::Application) {
         _ => 0,
     }));
     let x11 = hotkeys::x11();
-    side.set_sensitive(x11);
     row(&general, "鼠标快捷操作", &side);
     let help = gtk::Label::new(Some(if x11 {
         "在输入框内按组合键录制，按退格键清除。保存后注册全局快捷键和鼠标侧键。"
     } else {
-        "录制的组合键仅在 PanTools 窗口内生效，退格键清除。跨应用唤起请看「系统快捷键」。全局鼠标侧键需要 X11。"
+        "组合键和鼠标侧键在 PanTools 的主界面及常规工具窗口内生效。退格键清除录制。跨应用唤起请看「系统快捷键」。"
     }));
     help.set_line_wrap(true);
     help.set_xalign(0.0);

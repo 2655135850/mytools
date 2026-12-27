@@ -1,5 +1,10 @@
 //! 快捷菜单只读取本次选区和剪贴板快照，只有选中菜单项才执行对应操作。
+mod panel;
 mod window;
+
+#[cfg(test)]
+pub(crate) use panel::exercise_panel;
+pub(crate) use panel::install;
 
 use crate::{app::enabled, screenshot};
 use gtk::{gdk, gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
@@ -10,19 +15,69 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-fn action(menu: &gtk::Menu, title: &str, run: impl Fn() + 'static) {
-    let item = gtk::MenuItem::with_label(title);
-    item.connect_activate(move |_| run());
-    menu.append(&item);
+// 同一组操作按桌面能力显示为 X11 菜单或 GTK 操作面板。
+enum Actions<'a> {
+    Popup(&'a gtk::Menu),
+    Panel(&'a gtk::Box, &'a gtk::ApplicationWindow),
 }
 
-fn group(menu: &gtk::Menu, title: &str) {
-    if !menu.children().is_empty() {
-        menu.append(&gtk::SeparatorMenuItem::new());
+impl Actions<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Popup(menu) => menu.children().is_empty(),
+            Self::Panel(items, _) => items.children().is_empty(),
+        }
     }
-    let heading = gtk::MenuItem::with_label(title);
-    heading.set_sensitive(false);
-    menu.append(&heading);
+}
+
+fn action(menu: &Actions<'_>, title: &str, run: impl Fn() + 'static) {
+    match menu {
+        Actions::Popup(menu) => {
+            let item = gtk::MenuItem::with_label(title);
+            item.connect_activate(move |_| run());
+            menu.append(&item);
+        }
+        Actions::Panel(items, window) => {
+            let button = gtk::Button::new();
+            let label = gtk::Label::new(Some(title));
+            label.set_xalign(0.);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            button.add(&label);
+            button.set_tooltip_text(Some(title));
+            let window = window.downgrade();
+            button.connect_clicked(move |_| {
+                run();
+                if let Some(w) = window.upgrade() {
+                    w.close();
+                }
+            });
+            items.add(&button);
+        }
+    }
+}
+
+fn group(menu: &Actions<'_>, title: &str) {
+    match menu {
+        Actions::Popup(menu) => {
+            if !menu.children().is_empty() {
+                menu.append(&gtk::SeparatorMenuItem::new());
+            }
+            let heading = gtk::MenuItem::with_label(title);
+            heading.set_sensitive(false);
+            menu.append(&heading);
+        }
+        Actions::Panel(items, _) => {
+            let heading = gtk::Label::new(Some(title));
+            heading.set_xalign(0.);
+            heading.set_line_wrap(true);
+            heading.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+            heading.style_context().add_class("title-text");
+            if !items.children().is_empty() {
+                heading.set_margin_top(10);
+            }
+            items.add(&heading);
+        }
+    }
 }
 
 fn launch(app: &gtk::Application, uri: &str) {
@@ -105,7 +160,7 @@ fn short(s: &str) -> String {
     out
 }
 
-fn paths(app: &gtk::Application, menu: &gtk::Menu, files: Vec<PathBuf>) {
+fn paths(app: &gtk::Application, menu: &Actions<'_>, files: Vec<PathBuf>) {
     let labels = files
         .iter()
         .map(|p| p.to_string_lossy())
@@ -161,7 +216,7 @@ fn paths(app: &gtk::Application, menu: &gtk::Menu, files: Vec<PathBuf>) {
 
 fn text_actions(
     app: &gtk::Application,
-    menu: &gtk::Menu,
+    menu: &Actions<'_>,
     source: &str,
     text: String,
     selected: bool,
@@ -212,7 +267,7 @@ fn text_actions(
     }
 }
 
-fn picture(app: &gtk::Application, menu: &gtk::Menu, image: Pixbuf) {
+fn picture(app: &gtk::Application, menu: &Actions<'_>, image: Pixbuf) {
     group(
         menu,
         &format!("剪贴板图片 · {} × {}", image.width(), image.height()),
@@ -220,15 +275,21 @@ fn picture(app: &gtk::Application, menu: &gtk::Menu, image: Pixbuf) {
     let factor = (148. / image.width() as f64)
         .min(70. / image.height() as f64)
         .min(1.);
-    let item = gtk::MenuItem::new();
     let thumb = image.scale_simple(
         (image.width() as f64 * factor).max(1.) as i32,
         (image.height() as f64 * factor).max(1.) as i32,
         gtk::gdk_pixbuf::InterpType::Bilinear,
     );
-    item.add(&gtk::Image::from_pixbuf(thumb.as_ref()));
-    item.set_sensitive(false);
-    menu.append(&item);
+    let preview = gtk::Image::from_pixbuf(thumb.as_ref());
+    match menu {
+        Actions::Popup(popup) => {
+            let item = gtk::MenuItem::new();
+            item.add(&preview);
+            item.set_sensitive(false);
+            popup.append(&item);
+        }
+        Actions::Panel(items, _) => items.add(&preview),
+    }
     if enabled("screenshot") {
         action(
             menu,
@@ -351,111 +412,119 @@ thread_local! {
     static PENDING:Cell<u64>=const{Cell::new(0)};
 }
 
+async fn read_snapshots() -> (Snapshot, Snapshot) {
+    let primary = gtk::Clipboard::get(&gdk::SELECTION_PRIMARY);
+    let clip = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+    futures_util::future::join(snapshot(primary, false), snapshot(clip, true)).await
+}
+
 pub(crate) fn open(app: &gtk::Application) {
+    if !enabled("mouse_actions") {
+        return;
+    }
+    if !crate::app::x11() {
+        panel::open(app);
+        return;
+    }
     let serial = PENDING.get().wrapping_add(1);
     PENDING.set(serial);
     if let Some(menu) = MENU.take() {
         menu.popdown();
         return;
     }
-    let x11 = gdk::Display::default().is_some_and(|d| d.backend().is_x11())
-        && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland");
-    let target = if x11 {
-        window::Target::at_pointer()
-    } else {
-        None
-    };
-    let primary = gtk::Clipboard::get(&gdk::SELECTION_PRIMARY);
-    let clip = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+    let target = window::Target::at_pointer();
     let app = app.clone();
     let hold = app.hold();
     glib::MainContext::default().spawn_local(async move {
-        let (selected, copied) =
-            futures_util::future::join(snapshot(primary, false), snapshot(clip, true)).await;
+        let (selected, copied) = read_snapshots().await;
         if PENDING.get() == serial && enabled("mouse_actions") {
-            show(&app, x11, target, selected, copied);
+            let menu = gtk::Menu::new();
+            populate(&app, &Actions::Popup(&menu), target, selected, copied);
+            menu.connect_selection_done(move |_| {
+                let _keep = &hold;
+                MENU.take();
+            });
+            MENU.replace(Some(menu.clone()));
+            menu.show_all();
+            menu.popup_easy(0, gtk::current_event_time());
         }
-        drop(hold);
     });
 }
 
-fn show(
+fn populate(
     app: &gtk::Application,
-    x11: bool,
+    menu: &Actions<'_>,
     target: Option<window::Target>,
     selection: Snapshot,
     copied: Snapshot,
 ) {
-    let menu = gtk::Menu::new();
     let Snapshot {
         files: selected,
         text,
         ..
     } = selection;
     if let Some(files) = &selected {
-        group(&menu, &format!("选中文件 · {} 项", files.len()));
-        paths(app, &menu, files.clone());
+        group(menu, &format!("选中文件 · {} 项", files.len()));
+        paths(app, menu, files.clone());
     } else if let Some(text) = &text {
-        text_actions(app, &menu, "所选文字", text.clone(), true);
+        text_actions(app, menu, "所选文字", text.clone(), true);
     }
     if let Some(files) = copied.files {
         if selected.as_ref() != Some(&files) {
-            group(&menu, &format!("剪贴板文件 · {} 项", files.len()));
-            paths(app, &menu, files);
+            group(menu, &format!("剪贴板文件 · {} 项", files.len()));
+            paths(app, menu, files);
         }
     } else if let Some(image) = copied.image {
         if image.height() as i64 * image.rowstride() as i64 <= 96 * 1024 * 1024 {
-            picture(app, &menu, image);
+            picture(app, menu, image);
         } else {
-            group(&menu, "剪贴板图片超过 96 MiB");
+            group(menu, "剪贴板图片超过 96 MiB");
         }
     } else if let Some(value) = copied.text.filter(|s| Some(s) != text.as_ref()) {
-        text_actions(app, &menu, "剪贴板文字", value, false);
+        text_actions(app, menu, "剪贴板文字", value, false);
     }
     if let Some(target) = target {
-        group(&menu, &target.title);
+        group(menu, &target.title);
         let label = if target.above {
             "取消置顶"
         } else {
             "置顶窗口"
         };
         action(
-            &menu,
+            menu,
             label,
             glib::clone!(@weak app=>move ||{
                 if target.toggle().is_none() {screenshot::notice(&app,"目标窗口已经关闭或窗口管理器不支持置顶。");}
             }),
         );
     }
-    if menu.children().is_empty() {
+    if menu.is_empty() {
         group(
-            &menu,
-            if x11 {
+            menu,
+            if matches!(menu, Actions::Popup(_)) {
                 "请先划选或复制文字、图片或文件"
             } else {
-                "请先复制内容。窗口置顶需要 X11 桌面。"
+                "请先复制文字、图片或文件，再点刷新。"
             },
         );
         action(
-            &menu,
+            menu,
             "打开 PanTools",
             glib::clone!(@weak app=>move ||crate::app::launch(&app,"home")),
         );
     }
-    let hold = app.hold();
-    menu.connect_selection_done(move |_| {
-        let _keep = &hold;
-        MENU.take();
-    });
-    MENU.replace(Some(menu.clone()));
-    menu.show_all();
-    menu.popup_easy(0, gtk::current_event_time());
 }
 
 #[cfg(test)]
 pub(crate) fn exercise_actions(app: &gtk::Application) {
     let menu = gtk::Menu::new();
-    text_actions(app, &menu, "选区", "核对 Ubuntu 项目".into(), true);
+    text_actions(
+        app,
+        &Actions::Popup(&menu),
+        "选区",
+        "核对 Ubuntu 项目".into(),
+        true,
+    );
     for (label, id) in [
         ("翻译文字…", "ai"),
         ("文字建待办", "todo"),

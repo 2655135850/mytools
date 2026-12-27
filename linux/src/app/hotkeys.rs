@@ -17,7 +17,7 @@ const SUPER: u16 = 64;
 const MASK: u16 = SHIFT | CTRL | ALT | SUPER;
 pub(super) const DEFAULT_QUICK: &str = "Ctrl+Alt+Space";
 
-pub(super) fn x11() -> bool {
+pub(crate) fn x11() -> bool {
     gdk::Display::default().is_some_and(|display| display.backend().is_x11())
         && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
 }

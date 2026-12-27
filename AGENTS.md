@@ -98,7 +98,7 @@ Windows 各工具均实现 `windows/src/app/module.rs` 中的 `ToolModule`，由
 ### Ubuntu 构建与验证
 
 - 只同步 `linux/` 中对应的源码、样式、清单、锁文件和研发脚本，跳过本地构建产物。操作前先执行上面的 SSH 身份与目录校验。
-- 在指定远端根目录执行 `bash linux/dev.sh check`、`bash linux/dev.sh test`、`bash linux/dev.sh build`。窗口改动另运行 `bash linux/dev.sh ui-test`。涉及 Wayland 窗口内按键时，使用同一用户的 Wayland 图形会话运行 `bash linux/dev.sh key-test`。禁止代用户写入系统快捷键或更改桌面会话。涉及离线识字时运行 `bash linux/dev.sh ocr-test`。脚本以 Bubblewrap 限定写入范围，检查 Cargo 输出目录。依赖、缓存、临时文件和接收内容均留在远端项目的 `target/`。隔离失败须停止，不能通过禁用隔离继续。
+- 在指定远端根目录执行 `bash linux/dev.sh check`、`bash linux/dev.sh test`、`bash linux/dev.sh build`。窗口改动另运行 `bash linux/dev.sh ui-test`。涉及 Wayland 窗口内按键时，使用同一用户的 Wayland 图形会话运行 `bash linux/dev.sh key-test`。涉及 Wayland 截图时运行 `bash linux/dev.sh portal-test`，验证门户协商和合成画面取帧。禁止代用户选择共享内容、写入系统快捷键或更改桌面会话。涉及离线识字时运行 `bash linux/dev.sh ocr-test`。脚本以 Bubblewrap 限定写入范围，检查 Cargo 输出目录。依赖、缓存、临时文件和接收内容均留在远端项目的 `target/`。隔离失败须停止，不能通过禁用隔离继续。
 - Ubuntu 桌面运行 `bash linux/dev.sh run`，SSH 终端运行 `bash linux/dev.sh run --help`。配置、待办和截图在 `target/data/`，AI 密钥仅在内存中保存。传输默认 HTTPS，接收须逐批确认。详见[构建与验证](docs/01-development/01-build.md#ubuntu-研发主机)及[Ubuntu 收发](docs/10-lan-transfer/01-transfer.md#ubuntu-收发)。
 
 ### Windows 构建与验证
