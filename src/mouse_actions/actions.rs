@@ -70,6 +70,7 @@ pub enum Group {
     Clipboard,
     Image,
     ImageAi,
+    Lan,
     Window,
 }
 
@@ -87,6 +88,7 @@ pub enum Icon {
     Search,
     Locate,
     Web,
+    Lan,
     WindowPin,
 }
 
@@ -136,7 +138,7 @@ const ACTIONS: &[Action] = &[
         group: Group::Text,
         icon: Icon::Translate,
         available: |ctx| {
-            ctx.selected.is_none() && ctx.items.is_empty() && ctx.copied_text.is_some()
+            ctx.selected.is_none() && ctx.items.is_empty() && ctx.copied.is_none() && ctx.copied_text.is_some()
         },
         run: |_, ctx| translate(ctx.copied_text.as_deref()),
     },
@@ -282,6 +284,27 @@ const ACTIONS: &[Action] = &[
         run: |_, ctx| ctx.copied.as_ref().ok_or("未识别到链接")?.open_web(),
     },
     Action {
+        key: "lan_send",
+        label: "局域网发送",
+        description: "优先发送选区，没有选区时使用剪贴板图片或文字",
+        group: Group::Lan,
+        icon: Icon::Lan,
+        available: |ctx| !ctx.items.is_empty() || ctx.selected.is_some()
+            || ctx.image.is_some() || ctx.copied_text.is_some(),
+        run: |_, ctx| {
+            use crate::lan_transfer::{Input, send};
+            send(if !ctx.items.is_empty() {
+                Input::Files(ctx.items.drain(..).map(|i| i.path).collect())
+            } else if let Some(text) = ctx.selected.take() {
+                Input::Text(text)
+            } else if let Some(img) = ctx.image.take() {
+                Input::Image(img)
+            } else {
+                Input::Text(ctx.copied_text.take().ok_or("未读取到内容")?)
+            })
+        },
+    },
+    Action {
         key: "pin_window",
         label: "置顶窗口",
         description: "切换鼠标指针下程序窗口的置顶状态",
@@ -314,7 +337,7 @@ impl Action {
     }
 
     pub fn reads_text(&self) -> bool {
-        self.group == Group::Clipboard || self.key == "translate_clipboard"
+        matches!(self.group, Group::Clipboard | Group::Lan) || self.key == "translate_clipboard"
     }
 
     pub fn searches_folder(&self) -> bool {
@@ -434,9 +457,9 @@ mod tests {
             copied_text: Some("之前复制".into()),
             ..Default::default()
         };
-        assert_eq!(keys(&ctx), ["translate", "copy_selected", "todo_selection"]);
+        assert_eq!(keys(&ctx), ["translate", "copy_selected", "todo_selection", "lan_send"]);
         ctx.selected = None;
-        assert_eq!(keys(&ctx), ["translate_clipboard"]);
+        assert_eq!(keys(&ctx), ["translate_clipboard", "lan_send"]);
         ctx.items = sample().into();
         assert!(!keys(&ctx).contains(&"translate_clipboard"));
     }
@@ -462,7 +485,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             keys,
-            ["pin_image", "ocr_image", "todo_image", "ai_extract_image"]
+            ["pin_image", "ocr_image", "todo_image", "ai_extract_image", "lan_send"]
         );
         cfg.settings.insert("ocr_image".into(), false.into());
         assert!(
@@ -492,15 +515,15 @@ mod tests {
         assert!(keys(&cfg, &[]).is_empty());
         assert_eq!(
             keys(&cfg, &items[..1]),
-            ["copy_path", "copy_name", "reveal"]
+            ["copy_path", "copy_name", "reveal", "lan_send"]
         );
         assert_eq!(
             keys(&cfg, &items[1..]),
-            ["copy_path", "copy_name", "open_folder", "reveal"]
+            ["copy_path", "copy_name", "open_folder", "reveal", "lan_send"]
         );
-        assert_eq!(keys(&cfg, &items), ["copy_path", "copy_name"]);
+        assert_eq!(keys(&cfg, &items), ["copy_path", "copy_name", "lan_send"]);
         cfg.settings.insert("copy_name".into(), false.into());
-        assert_eq!(keys(&cfg, &items), ["copy_path"]);
+        assert_eq!(keys(&cfg, &items), ["copy_path", "lan_send"]);
     }
 
     #[test]
@@ -596,9 +619,9 @@ mod tests {
         ctx.items = sample().into();
         assert_eq!(
             keys(&cfg, &ctx),
-            ["copy_path", "copy_name", "clipboard_path"]
+            ["copy_path", "copy_name", "clipboard_path", "lan_send"]
         );
         cfg.settings.insert("clipboard_path".into(), false.into());
-        assert_eq!(keys(&cfg, &ctx), ["copy_path", "copy_name"]);
+        assert_eq!(keys(&cfg, &ctx), ["copy_path", "copy_name", "lan_send"]);
     }
 }

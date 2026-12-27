@@ -66,6 +66,7 @@ pub enum AppAction {
     QuickLaunchQueryChanged,
     LaunchTool(String, Option<(i32, i32)>),
     TodoSelection,
+    LanSend,
     TodoReminder,
     Ai(crate::ai::Request),
     ConfigSaved {
@@ -195,7 +196,10 @@ pub fn run() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            if ui::select::filter(&msg) || crate::todo::handle_key(&msg) {
+            if ui::select::filter(&msg)
+                || crate::todo::handle_key(&msg)
+                || crate::lan_transfer::handle_key(&msg)
+            {
                 continue;
             }
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
@@ -222,6 +226,7 @@ fn build_registry() -> ModuleRegistry {
     registry.register(crate::file_search::FileSearch);
     registry.register(crate::memory_cleaner::MemoryCleaner);
     registry.register(crate::todo::Todo);
+    registry.register(crate::lan_transfer::LanTransfer);
     registry
 }
 
@@ -295,6 +300,10 @@ fn file_search_is_available_from_the_launcher_without_a_default_hotkey() {
     }
     cfg.tools.get_mut("file_search").unwrap().enabled = false;
     assert!(build_quick_launch_items(&registry, &cfg, "文件搜索").is_empty());
+}
+
+pub(crate) fn host_window() -> HWND {
+    HOST_HWND.get()
 }
 
 pub fn tool_config(id: &str) -> Option<config::ToolConfig> {
@@ -589,7 +598,11 @@ fn build_quick_launch_items(
             let cfg = config.tools.get(meta.id);
             Some(QuickLaunchItem {
                 id: meta.id,
-                name: meta.name,
+                name: if meta.id == "lan_transfer" {
+                    "局域网接收"
+                } else {
+                    meta.name
+                },
                 description: meta.description,
                 hotkey: cfg
                     .map(|c| format_trigger_for_display(&c.hotkey))
@@ -760,6 +773,11 @@ fn execute_action(action: AppAction) {
                 show_info_message(main_window::hwnd(), "PanTools · 启动模块失败", &err);
             }
         }
+        AppAction::LanSend => {
+            if tool_enabled("lan_transfer") && let Err(err) = crate::lan_transfer::capture_selection() {
+                show_info_message(main_window::hwnd(), "局域网发送", &err);
+            }
+        }
         AppAction::TodoSelection => {
             if tool_enabled("todo") && let Err(err) = crate::todo::capture_selection() {
                 show_info_message(main_window::hwnd(), "划选建待办", &err);
@@ -820,6 +838,8 @@ fn execute_action(action: AppAction) {
                     TrayCommand::OpenSettings => post_action(AppAction::ShowMainWindow),
                     TrayCommand::OpenQuickLaunch => post_action(AppAction::ShowQuickLaunch),
                     TrayCommand::Todo => post_action(AppAction::LaunchTool("todo".into(), None)),
+                    TrayCommand::Receive => post_action(AppAction::LaunchTool("lan_transfer".into(), None)),
+                    TrayCommand::StopReceiving => crate::lan_transfer::stop_receiving(),
                     TrayCommand::Exit => post_action(AppAction::Exit),
                 }
             }
@@ -908,6 +928,9 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
 
     refresh_main_window();
 
+    if result.is_ok() && matches!(&target, ConfigTarget::Tool(id) if id == "lan_transfer") {
+        crate::lan_transfer::settings_changed();
+    }
     if result.is_ok() && matches!(&target, ConfigTarget::Tool(id) if id == "todo") {
         configure_todo();
     }
@@ -950,6 +973,7 @@ fn destroy_icon_safe(icon: HICON) {
 }
 
 fn shutdown_runtime() {
+    crate::lan_transfer::shutdown();
     crate::todo::shutdown();
     crate::file_search::shutdown();
     crate::clipboard_history::shutdown(HOST_HWND.get());
@@ -983,6 +1007,7 @@ fn dispatch_trigger_id(id: i32, point: Option<(i32, i32)>) {
         match hk_action {
             HotkeyAction::ShowMainWindow => post_action(AppAction::ShowMainWindow),
             HotkeyAction::QuickLaunch => post_action(AppAction::ToggleQuickLaunch),
+            HotkeyAction::LanSend => post_action(AppAction::LanSend),
             HotkeyAction::TodoSelection => post_action(AppAction::TodoSelection),
             HotkeyAction::LaunchTool(tool_id) => post_action(AppAction::LaunchTool(tool_id, point)),
         }
@@ -1012,7 +1037,13 @@ unsafe extern "system" fn host_wnd_proc(
             let mouse_event = (lparam & 0xFFFF) as u32;
             match mouse_event {
                 windows_sys::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
-                    post_action(AppAction::TodoReminder);
+                    if tray::lan_notice() {
+                        if crate::lan_transfer::receiving() {
+                            post_action(AppAction::LaunchTool("lan_transfer".into(), None));
+                        }
+                    } else {
+                        post_action(AppAction::TodoReminder);
+                    }
                 }
                 WM_LBUTTONDBLCLK => post_action(AppAction::ShowMainWindow),
                 WM_RBUTTONUP | WM_CONTEXTMENU => post_action(AppAction::ShowTrayMenu),
@@ -1056,7 +1087,7 @@ unsafe extern "system" fn host_wnd_proc(
             0
         }
         WM_TIMER => {
-            if crate::todo::timer(wparam) {
+            if crate::lan_transfer::timer(wparam) || crate::todo::timer(wparam) {
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

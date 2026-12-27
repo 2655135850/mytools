@@ -17,6 +17,7 @@ pub const TRIGGER_ID_QUICK_LAUNCH: i32 = 1;
 pub const TRIGGER_ID_MAIN_WINDOW: i32 = 2;
 pub(super) const MOUSE_RETRY_TIMER: usize = 9003;
 const TRIGGER_ID_TODO_SELECTION: i32 = 3;
+const TRIGGER_ID_LAN_SEND: i32 = 5;
 const TRIGGER_ID_PROBE: i32 = 4;
 const TRIGGER_ID_TOOL_BASE: i32 = 100;
 
@@ -126,6 +127,7 @@ pub enum HotkeyAction {
     ShowMainWindow,
     QuickLaunch,
     TodoSelection,
+    LanSend,
     LaunchTool(String),
 }
 
@@ -402,6 +404,11 @@ fn bindings(config: &AppConfig, registry: &ModuleRegistry) -> Vec<Binding> {
             None,
         );
     }
+    if let Some(tool) = config.tools.get("lan_transfer").filter(|t| t.enabled)
+        && let Some(key) = tool.settings.get("send_hotkey").and_then(|v| v.as_str())
+    {
+        add(TRIGGER_ID_LAN_SEND, "选中快速发送", HotkeyAction::LanSend, key, None);
+    }
     result
 }
 
@@ -582,6 +589,7 @@ impl HotkeyManager {
             let owner = match action {
                 HotkeyAction::LaunchTool(id) => Some(id.as_str()),
                 HotkeyAction::TodoSelection => Some("todo"),
+                HotkeyAction::LanSend => Some("lan_transfer"),
                 HotkeyAction::QuickLaunch | HotkeyAction::ShowMainWindow => None,
             };
             owner == tool_id
@@ -671,6 +679,30 @@ mod tests {
         manager
             .validate_with(&old, &next, &registry, |_| unreachable!())
             .unwrap();
+    }
+
+    #[test]
+    fn lan_send_is_optional_and_checks_mouse_conflicts() {
+        let mut registry = ModuleRegistry::new();
+        registry.register(crate::lan_transfer::LanTransfer);
+        registry.register(crate::mouse_actions::MouseActions);
+        let mut old = AppConfig::default();
+        old.ensure_tool_defaults(&registry);
+        let lan = &old.tools["lan_transfer"];
+        assert!(lan.enabled && lan.quick_launch && lan.hotkey.is_empty());
+        assert_eq!(lan.settings["send_hotkey"], "");
+        assert_eq!(lan.settings["port"], "53317");
+        assert_eq!(lan.settings["use_https"], true);
+        assert_eq!(lan.settings["auto_accept"], false);
+        assert_eq!(registry.quick_launch_items(&old, "局域网接收"), [0]);
+        let mut next = old.clone();
+        next.tools.get_mut("lan_transfer").unwrap().settings
+            .insert("send_hotkey".into(), "MouseX2".into());
+        let manager = HotkeyManager::new();
+        let err = manager.validate_with(&old, &next, &registry, |_| unreachable!()).unwrap_err();
+        assert!(err.contains("选中快速发送") && err.contains("鼠标快捷操作"));
+        next.tools.get_mut("lan_transfer").unwrap().enabled = false;
+        manager.validate_with(&old, &next, &registry, |_| unreachable!()).unwrap();
     }
 
     #[test]

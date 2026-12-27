@@ -64,6 +64,7 @@
 | `src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [src/file_search/mod.rs](src/file_search/mod.rs) · `FileSearch`, `shutdown` |
 | `src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [src/memory_cleaner/mod.rs](src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
 | `src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [src/todo/mod.rs](src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
+| `src/lan_transfer/` | 局域网按 IP 批量发送、LocalSend 发现与按需接收 | [src/lan_transfer/mod.rs](src/lan_transfer/mod.rs) · `LanTransfer`, `capture_selection`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | Git 忽略，见[构建与验证](docs/01-development/01-build.md) |
 
@@ -86,7 +87,7 @@
 
 项目的 `.cargo/config.toml` 将 Cargo 产物放入 `target\build\`。构建和清理前核对 `cargo metadata` 返回的 `target_directory` 和 `build_directory`，确保两者均指向该目录。测试临时文件也放在 `target\` 内，测试结束后清理本次创建的文件。
 
-构建需要 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
+构建需要 MinGW GCC、`ar` 和 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
 
 1. 运行 `cargo check` 检查类型。
 2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。

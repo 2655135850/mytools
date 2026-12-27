@@ -55,7 +55,7 @@ impl ToolModule for MouseActions {
         let actions = actions::enabled(config);
         if actions
             .iter()
-            .any(|a| matches!(a.group, actions::Group::Text | actions::Group::Window))
+            .any(|a| matches!(a.group, actions::Group::Text | actions::Group::Window | actions::Group::Lan))
         {
             return None;
         }
@@ -83,6 +83,9 @@ impl ToolModule for MouseActions {
         let mut actions = actions::enabled(ctx.tool_config);
         if !crate::ai::enabled() {
             actions.retain(|a| !a.online());
+        }
+        if !crate::app::tool_enabled("lan_transfer") {
+            actions.retain(|a| a.group != actions::Group::Lan);
         }
         if !crate::app::tool_enabled("todo") {
             actions.retain(|a| !matches!(a.icon, actions::Icon::Todo));

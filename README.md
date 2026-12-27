@@ -18,6 +18,7 @@
 | `src/file_search/` | 本机文件和目录的即时搜索、筛选与定位 | 已实现 |
 | `src/memory_cleaner/` | 物理内存用量、手动整理进程工作集与系统缓存 | 已实现 |
 | `src/todo/` | 待办管理、图文导入、搜索筛选、重复任务和到期提醒 | 已实现 |
+| `src/lan_transfer/` | [局域网传输](docs/10-lan-transfer/01-transfer.md)、按 IP 批量发送与按需接收 | 已实现 |
 | `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | 本地生成，Git 忽略 |
 | `docs/` | 项目文档目录（PanKit 两级索引） | 已维护 |
 | `AGENTS.md` | PanKit 开发规范与项目硬性约束 | 已维护 |
@@ -27,6 +28,7 @@
 - **目标平台**：Windows 10 / 11（后台托盘常驻）
 - **工具链**：Rust 2024 edition（本机已核实 `rustc 1.100.1`、`stable-x86_64-pc-windows-gnu`）
 - **图标编译**使用 GNU `windres`，运行程序时无需该工具或外置图标文件。
+- 局域网传输使用 Tokio、Hyper 和 rustls。构建 `ring` 需要 MinGW GCC 和 `ar`，运行时无需安装 LocalSend。
 - **直接依赖**包括提供原生 Win32 API 的 `windows-sys` 0.59，以及读写配置与待办数据的 `serde` 和 `serde_json`。
 - **界面**：Win32 双缓冲自绘与 ClearType 原生中文渲染
 
@@ -88,6 +90,10 @@ Move-Item -LiteralPath .\target\build\debug\PanTools.exe -Destination .\target\P
 
 按 `Alt+Space`，输入「内存清理」或 `ncql`，回车查看内存占用。点「立即清理」或再按一次回车，任务启动后浮窗自动关闭。清理在后台继续，重新打开可查看结果。托盘驻留期间，反复清理无需再次授权。点「设置」可以更改[清理项目](docs/08-memory-cleaner/01-clean.md)或绑定专用触发键。
 
+## 局域网传输
+
+按 `Alt+Space` 选择「局域网接收」，即可查看本机 IP 和端口。默认需手动确认，文件保存到系统下载目录。发送时选中内容后按鼠标侧键 2，点击「局域网发送」，或在主设置的「局域网传输」中录制「选中快速发送」。详见[局域网传输](docs/10-lan-transfer/01-transfer.md)。
+
 ## 待办管理
 
 右键托盘选择「待办管理」，或在快捷启动中搜索 `todo`。在列表或编辑窗按 `Ctrl+V` 可连续粘贴文字、截图和多张本机图片。在设置中录制「划选建待办」触发键后，也可直接导入选中文字或选中的多张图片。切换应用后，回到列表点「继续编辑」即可恢复未保存的草稿。
@@ -120,3 +126,4 @@ AI 结果窗支持原文或原图对照。原图可滚轮缩放、拖动平移�
 - [剪贴板历史](docs/06-clipboard-history/01-history.md)
 - [内存清理](docs/08-memory-cleaner/01-clean.md)
 - [待办管理](docs/09-todo/01-tasks.md)
+- [局域网传输](docs/10-lan-transfer/01-transfer.md)

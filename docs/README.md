@@ -16,3 +16,4 @@
 | `07` | [07-file-search](07-file-search/00-README.md) | 文件搜索、索引目录、筛选语法与结果操作 |
 | `08` | [08-memory-cleaner](08-memory-cleaner/00-README.md) | 内存清理、权限范围、各项操作和结果说明 |
 | `09` | [09-todo](09-todo/00-README.md) | 待办管理、图文导入、AI 整理、重复任务和到期提醒 |
+| `10` | [10-lan-transfer](10-lan-transfer/00-README.md) | 局域网发送与接收、LocalSend 协议、设置与排障 |

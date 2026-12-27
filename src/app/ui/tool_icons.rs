@@ -128,6 +128,18 @@ impl ToolIcons {
                     block(left + 1, 9, left + 5, 10, 0, rgb(121, 204, 207));
                 }
             }
+            "lan_transfer" => {
+                let blue = rgb(39, 107, 194);
+                block(13, 8, 15, 16, 0, blue);
+                block(5, 14, 23, 16, 0, blue);
+                block(8, 1, 20, 10, 3, blue);
+                block(11, 4, 17, 7, 1, white);
+                for left in [0, 16] {
+                    block(left + 5, 15, left + 7, 20, 0, blue);
+                    block(left, 18, left + 12, 27, 3, rgb(11, 149, 131));
+                    block(left + 3, 21, left + 9, 24, 1, white);
+                }
+            }
             "todo" => {
                 let icon = *self.todo.get_or_init(|| crate::todo::create_icon(size));
                 unsafe { DrawIconEx(dc, x, y, icon, size, size, 0, ptr::null_mut(), DI_NORMAL) };

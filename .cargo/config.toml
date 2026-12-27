@@ -1,3 +1,7 @@
+# 将 GNU 编译器的中间文件也留在项目内。
+[env]
+TMPDIR = { value = "target/build", relative = true }
+
 [build]
 # 构建缓存与测试文件集中在 target 下，cargo clean 保留顶层启动文件。
 target-dir = "target/build"

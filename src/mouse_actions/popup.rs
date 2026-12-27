@@ -177,12 +177,13 @@ pub fn toggle(
     let (tx, result) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancelled);
-    let read_text = actions.iter().any(|a| a.group == Group::Text);
+    let lan = actions.iter().any(|a| a.group == Group::Lan);
+    let read_text = lan || actions.iter().any(|a| a.group == Group::Text);
     let read_clipboard = actions.iter().any(|a| a.reads_text());
-    let read_image = actions.iter().any(|a| a.uses_image());
+    let read_image = lan || actions.iter().any(|a| a.uses_image());
     let search_folder = actions.iter().any(|a| a.searches_folder());
     let search_clipboard = actions.iter().any(|a| a.searches_clipboard_folder());
-    let read_items = actions
+    let read_items = lan || actions
         .iter()
         .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
     PENDING.replace(Some(Pending {
@@ -233,7 +234,7 @@ pub fn toggle(
                 Some(clipboard::Content::Text(text)) => {
                     ctx.copied = Target::parse(&text);
                     if ctx.selected.is_none()
-                        && ctx.copied.is_none()
+                        && (lan || ctx.copied.is_none())
                         && !text.trim().is_empty()
                         && !clipboard::sensitive_text(&text)
                     {
@@ -398,7 +399,7 @@ fn invoke(hwnd: HWND, index: usize) {
     detach();
     unsafe { ShowWindow(hwnd, SW_HIDE) };
     let result = menu.rows.get(index).map(|row| {
-        if !row.action.uses_image() {
+        if !row.action.uses_image() && row.action.group != Group::Lan {
             menu.context.image = None;
         }
         (row.action.run)(hwnd, &mut menu.context)
@@ -439,18 +440,18 @@ impl Menu {
         } else if let Some(image) = &context.image
             && actions
                 .iter()
-                .all(|a| a.uses_image() || a.group == Group::Window)
+                .all(|a| a.uses_image() || matches!(a.group, Group::Window | Group::Lan) && items.is_empty() && context.selected.is_none())
         {
             format!("图片  {} × {}", image.width, image.height)
         } else if let Some(text) = &context.selected {
             format!("已选中文字  {} 字", text.chars().count())
         } else if let Some(text) = &context.copied_text
-            && items.is_empty()
+            && items.is_empty() && context.copied.is_none()
         {
             format!("已复制文字  {} 字", text.chars().count())
         } else if actions
             .iter()
-            .all(|a| matches!(a.group, Group::Clipboard | Group::Window))
+            .all(|a| matches!(a.group, Group::Clipboard | Group::Window | Group::Lan))
             && let Some(target) = &context.copied
         {
             target.title().to_owned()
@@ -678,8 +679,9 @@ impl Menu {
                 fill_round_rect(dc, rect(19, 0, 30, 2), s(1), TEXT, None);
                 fill_rect(dc, rect(24, 2, 25, 7), TEXT);
             }
-            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai | Icon::Todo => {
+            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai | Icon::Todo | Icon::Lan => {
                 let (label, color) = match icon {
+                    Icon::Lan => ("传", rgb(39, 107, 194)),
                     Icon::Todo => ("办", rgb(19, 134, 103)),
                     Icon::Pin => ("贴", rgb(36, 123, 211)),
                     Icon::Save => ("存", rgb(47, 146, 108)),
@@ -1008,12 +1010,12 @@ mod tests {
         let m = build(None, true);
         assert!(m.title.contains("3 × 1"));
         assert_eq!(m.image_header, Some(22));
-        assert_eq!(m.rows.len(), 6);
-        assert_eq!(m.rows.iter().filter(|r| r.separator).count(), 1);
+        assert_eq!(m.rows.len(), 7);
+        assert_eq!(m.rows.iter().filter(|r| r.separator).count(), 2);
         assert!(matches!(m.rows[3].action.icon, Icon::Todo));
         assert!(m.rows[4].separator && m.rows[4].action.online());
         let local = build(Some("选中文字".into()), false);
-        assert_eq!(local.rows.len(), 6);
+        assert_eq!(local.rows.len(), 7);
         assert!(matches!(local.rows[1].action.icon, Icon::Todo));
         assert!(local.rows[2].separator && local.rows[2].action.uses_image());
         let y = local.image_header.unwrap();
@@ -1088,10 +1090,10 @@ mod tests {
                 .map(|r| r.action.group)
                 .collect::<Vec<_>>()
         };
-        assert!(separators(&cfg) == [Group::Navigate]);
+        assert!(separators(&cfg) == [Group::Navigate, Group::Lan]);
         cfg.settings.insert("copy_path".into(), false.into());
         cfg.settings.insert("copy_name".into(), false.into());
-        assert!(separators(&cfg).is_empty());
+        assert!(separators(&cfg) == [Group::Lan]);
     }
 
     #[test]

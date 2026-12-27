@@ -22,6 +22,22 @@ const CMD_OPEN_SETTINGS: u32 = 1001;
 const CMD_OPEN_QUICK_LAUNCH: u32 = 1002;
 const CMD_EXIT: u32 = 1003;
 const CMD_TODO: u32 = 1004;
+const CMD_RECEIVE: u32 = 1005;
+const CMD_STOP_RECEIVING: u32 = 1006;
+
+thread_local! {
+    static LAN_NOTICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn lan_notice() -> bool {
+    LAN_NOTICE.get()
+}
+
+pub(crate) fn notify_lan(title: &str, body: &str) {
+    if notify(crate::app::host_window(), title, body) {
+        LAN_NOTICE.set(true);
+    }
+}
 
 /// 使用已有托盘图标投递 Windows 通知，不创建常驻提醒窗口。
 pub(crate) fn notify(hwnd: HWND, title: &str, body: &str) -> bool {
@@ -36,7 +52,11 @@ pub(crate) fn notify(hwnd: HWND, title: &str, body: &str) -> bool {
     data.dwInfoFlags = NIIF_INFO;
     write_notice(&mut data.szInfoTitle, title);
     write_notice(&mut data.szInfo, body);
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+    let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 };
+    if shown {
+        LAN_NOTICE.set(false);
+    }
+    shown
 }
 
 fn write_notice(dst: &mut [u16], text: &str) {
@@ -66,6 +86,8 @@ pub enum TrayCommand {
     OpenSettings,
     OpenQuickLaunch,
     Todo,
+    Receive,
+    StopReceiving,
     Exit,
 }
 
@@ -196,6 +218,10 @@ impl TrayIcon {
                     to_wide("待办管理").as_ptr(),
                 );
             }
+            if crate::lan_transfer::receiving() {
+                AppendMenuW(menu, MF_STRING, CMD_RECEIVE as usize, to_wide("打开局域网接收").as_ptr());
+                AppendMenuW(menu, MF_STRING, CMD_STOP_RECEIVING as usize, to_wide("停止接收").as_ptr());
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, exit_label.as_ptr());
 
@@ -218,6 +244,8 @@ impl TrayIcon {
                 CMD_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
                 CMD_OPEN_QUICK_LAUNCH => Some(TrayCommand::OpenQuickLaunch),
                 CMD_TODO => Some(TrayCommand::Todo),
+                CMD_RECEIVE => Some(TrayCommand::Receive),
+                CMD_STOP_RECEIVING => Some(TrayCommand::StopReceiving),
                 CMD_EXIT => Some(TrayCommand::Exit),
                 _ => None,
             }

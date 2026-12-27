@@ -4,6 +4,7 @@
 
 - 操作系统：Windows 10 / 11（x64）
 - Rust 工具链：已核实 `rustc 1.100.1`（`stable-x86_64-pc-windows-gnu`）
+- 局域网传输使用的 rustls 以 `ring` 为加密提供方。构建需要 MinGW GCC 与 `ar`，本机由 w64devkit 提供。Cargo 为子进程设置项目内的 `TMPDIR`，GNU 编译中间文件保留在 `target/build/`，无需修改系统环境。
 - 图标资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
 - 链接配置：仓库内 [`.cargo/config.toml`](../../.cargo/config.toml) 已为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
 
@@ -24,7 +25,7 @@ Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
 # 静态类型检查
 cargo check
 
-# 检查配置、触发、文件操作筛选、菜单定位、识框、标注编辑、PNG 导出和滚动拼接等行为
+# 检查配置、触发、文件操作筛选、菜单定位、识框、标注编辑、PNG 导出、滚动拼接和局域网回环传输等行为
 cargo test
 
 # 本机已安装当前用户及简体中文 OCR 语言包时，同时运行 Windows 系统识别测试
