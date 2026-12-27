@@ -1,11 +1,9 @@
-# 将 GNU 编译器的中间文件也留在项目内。
+# 在仓库根目录沿用 Windows 的链接选项和既有输出目录。
+include = [{ path = "../windows/.cargo/config.toml", optional = true }]
+
 [env]
 TMPDIR = { value = "target/build", relative = true }
 
 [build]
 # 构建缓存与测试文件集中在 target 下，cargo clean 保留顶层启动文件。
 target-dir = "target/build"
-
-[target.x86_64-pc-windows-gnu]
-# 使用 Rust 工具链内置 MinGW 链接器与运行库，避免与系统 PATH 中的外部 GCC（如 w64devkit）产生库冲突
-rustflags = ["-C", "link-self-contained=yes"]

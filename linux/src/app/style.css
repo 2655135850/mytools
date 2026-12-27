@@ -1,0 +1,49 @@
+window.pan-window {
+    background: #f4f7fb;
+    color: #172c47;
+}
+.pan-window headerbar {
+    background: white;
+    color: #152d4e;
+    border-bottom: 1px solid #dbe4f2;
+    box-shadow: none;
+    padding: 4px 9px;
+}
+.pan-window button, .pan-window entry {
+    color: #244364;
+    background: white;
+    box-shadow: none;
+    text-shadow: none;
+    border: 1px solid #ccdaec;
+    border-radius: 7px;
+    min-height: 25px;
+    padding: 4px 10px;
+}
+.pan-window button.titlebutton {border: none; padding: 4px;}
+.pan-window entry:focus, .pan-window button:hover {border-color:#5b91dc; background:#f4f9ff;}
+.pan-window button.primary, .pan-window button:checked {background:#2167c6; border-color:#2167c6; color:white;}
+.pan-window button.primary:hover {background:#154fa1;}
+.pan-window button:disabled, .pan-window entry:disabled {background:#eff2f7;color:#7990a9;}
+.pan-window .panel, .pan-window list { background:white; border-radius:10px; border:1px solid #dbe4ee; }
+.pan-window .panel { padding: 14px; }
+.pan-window list row {border-radius:8px;padding:0 5px;}
+.pan-window list row:hover {background:#f3f7fc;}
+.pan-window list row:selected {background:#e6f0ff;color:#17396c;}
+.pan-window .title-text {font-weight:bold;color:#182e50;font-size:16px;}
+.pan-window .muted, .pan-window .tool-detail {font-size:13px; color:#566c85;}
+.pan-window .tool-name {color:#142f52; font-weight:bold; font-size:15px;}
+.pan-window .tool-name:disabled, .pan-window .tool-detail:disabled {color:#93a1b4;}
+.pan-window .tool-icon {border-radius:10px;}
+.pan-window .keycap {font-size:12px; color:#49627f; padding:3px 7px; background:#f3f6fb; border:1px solid #d8e2f1; border-radius:5px;}
+.pan-window .tool-icon.blue {background:#dfedff;color:#2369d1;}
+.pan-window .tool-icon.slate {background:#e5ebf3;color:#415a7e;}
+.pan-window .tool-icon.green {background:#dcf6ec;color:#077956;}
+.pan-window .tool-icon.teal {background:#d7f5f4;color:#007e86;}
+.pan-window .tool-icon.purple {background:#eee8ff;color:#754ad9;}
+.pan-window .tool-icon.amber {background:#fff0d7;color:#be6506;}
+.pan-window .error {color:#b83232;}
+.pan-window check:checked {color:white;background:#2466ce;border-color:#2466ce;}
+.pan-window textview text, .pan-window treeview.view {background:white;color:#213855;}
+.pan-window textview text selection, .pan-window treeview.view:selected {color:#17396c;background:#dbeaff;}
+.pan-window progressbar progress {background:#2466ce;border:0;}
+.pan-window progressbar trough {background:#dbe5f2;border:0;}

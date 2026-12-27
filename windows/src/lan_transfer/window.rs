@@ -1,7 +1,7 @@
 use super::{
     Input, Settings,
     files::{self, Batch},
-    net::{self, Event, Target, Worker},
+    net::{self, Event, Target, Worker, addresses},
     receive::{Decision, Offer},
 };
 use crate::app::{
@@ -12,7 +12,7 @@ use crate::app::{
 };
 use std::{
     cell::RefCell,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr::{null, null_mut},
@@ -326,34 +326,6 @@ fn create(cfg: Settings, input: Option<Input>, ips: Vec<Ipv4Addr>) -> Result<HWN
         Ok(hwnd)
     }
 }
-fn addresses(text: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let mut out = vec![];
-    for s in text
-        .split(|c: char| c.is_whitespace() || ",;，；".contains(c))
-        .filter(|s| !s.is_empty())
-    {
-        let addr = s
-            .parse::<SocketAddr>()
-            .or_else(|_| {
-                s.parse::<Ipv4Addr>()
-                    .map(|ip| SocketAddr::new(ip.into(), port))
-            })
-            .map_err(|_| "请输入 IPv4 或 IPv4:端口")?;
-        if !net::lan(addr.ip()) || addr.port() == 0 {
-            return Err("请输入有效的局域网 IPv4 和端口".into());
-        }
-        if !out.contains(&addr) {
-            out.push(addr)
-        }
-        if out.len() > 256 {
-            return Err("最多添加 256 个目标".into());
-        }
-    }
-    if out.is_empty() {
-        return Err("请先输入目标 IP".into());
-    }
-    Ok(out)
-}
 fn fit_window(dpi: u32, rect: RECT, work: RECT) -> (u32, i32, i32) {
     let limit = |span: i32, size: i32| (span.max(1) * 96 / size).max(1) as u32;
     let dpi = dpi
@@ -603,17 +575,7 @@ impl Window {
             if !selected || r.cancel.is_some() || r.confirm_change {
                 continue;
             }
-            let token = CancellationToken::new();
-            self.worker.transfers.spawn_on(
-                super::send::transfer(
-                    self.worker.local.clone(),
-                    r.peer.clone(),
-                    batch.clone(),
-                    token.clone(),
-                ),
-                &self.worker.handle,
-            );
-            r.cancel = Some(token);
+            r.cancel = Some(self.worker.start_transfer(r.peer.clone(), batch.clone()));
             r.status = "正在连接".into();
             r.retry = false;
             count += 1;
@@ -688,7 +650,7 @@ impl Window {
             }
             Action::Paste => {
                 let seq = unsafe { GetClipboardSequenceNumber() };
-                self.add_with(move || files::clipboard_at(seq));
+                self.add_with(move || super::input::clipboard_at(seq));
             }
             Action::FilePage(forward) => {
                 self.file_page = if forward {
@@ -966,20 +928,7 @@ impl Canvas<'_> {
     }
 }
 fn category(item: &files::Item) -> (&'static str, u32, u32) {
-    let name = &item.meta.file_name;
-    let ext = name
-        .rsplit_once('.')
-        .map_or(String::new(), |(_, s)| s.to_ascii_lowercase());
-    let kind = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "heic" | "ico" | "tiff" => "图片",
-        "txt" if matches!(item.data, files::Data::Memory(_)) => "文字",
-        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" => "压缩包",
-        "txt" | "pdf" | "doc" | "docx" | "md" | "rtf" | "ppt" | "pptx" => "文档",
-        "xlsx" | "xls" | "csv" | "ods" => "表格",
-        "mp4" | "mov" | "mkv" | "avi" | "webm" => "视频",
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" => "音频",
-        _ => "文件",
-    };
+    let kind = item.category();
     let (bg, ink) = match kind {
         "图片" | "视频" | "音频" => (rgb(242, 238, 255), rgb(112, 77, 174)),
         "表格" | "文字" => (rgb(226, 246, 239), rgb(12, 113, 87)),

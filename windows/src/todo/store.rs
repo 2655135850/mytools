@@ -598,6 +598,16 @@ mod tests {
     }
 
     #[test]
+    fn dates_use_local_minutes() {
+        assert!(parse_stamp(&now()).is_ok());
+        assert!(parse_stamp("2026-02-29 08:00").is_err());
+        assert_eq!(
+            stamp(&next_hour("2024-02-28 23:10").unwrap()),
+            "2024-02-29 00:00"
+        );
+    }
+
+    #[test]
     fn late_or_early_completion_advances_a_full_period_and_keeps_local_time() {
         use Repeat::*;
         for (repeat, due, at, expected) in [

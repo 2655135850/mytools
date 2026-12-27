@@ -4,6 +4,9 @@ mod models;
 mod preview;
 mod result;
 mod secret;
+mod sensitive;
+
+pub(crate) use sensitive::sensitive_text;
 
 use crate::app::{
     self, AppAction,

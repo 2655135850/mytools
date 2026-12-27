@@ -1,17 +1,16 @@
 # PanTools
 
-PanTools 是一套个人桌面效率工具。目前可运行的是 Windows 版，采用纯 Rust + Windows 原生 API（`windows-sys`）开发，无重型 GUI/WebView 依赖，目标编译为单个 `.exe` 可执行文件，由个人在源码中按模块直接维护，不做插件体系与多进程 IPC。
+PanTools 是一套个人桌面效率工具。Windows 版以 Rust 和原生 Win32 API 实现，提供托盘、快捷启动和各项工具。Ubuntu 版使用 Rust 和 GTK 3，通过[桌面主程序](docs/02-app/01-design.md#ubuntu-桌面)打开截图、剪贴板、文件搜索、内存清理、待办、局域网传输、鼠标快捷操作和 AI 助手。
 
 ## 目录结构
 
-项目使用单个 Git 仓库。Windows 版的所有功能仍在 `windows/src/`，公共逻辑尚未拆出。`core/` 和 `linux/` 目前仅保留目录。
+一个 Git 仓库内有两个独立项目。每端都有自己的源码、依赖清单、锁文件和测试，单独构建无需另一端的文件。局域网收发按 LocalSend v2 协议互通。
 
 | 路径 | 用途 | 状态 |
 | --- | --- | --- |
-| `core/` | 公共业务逻辑，分为 `lan_transfer/`、`ai/`、`todo/`、`file_search/` | 已预留 |
 | `windows/` | Windows 原生工程，含 [Cargo.toml](windows/Cargo.toml)、`Cargo.lock` 和源码 | 已实现 |
-| `linux/` | Ubuntu 原生实现 | 已预留 |
-| `.cargo/config.toml` | Cargo 输出目录与 `windows-gnu` 自包含链接配置 | 已就绪 |
+| `linux/` | Ubuntu [原生程序](linux/src/main.rs)和[研发脚本](linux/dev.sh) | [主程序与八个工具](linux/src/app/mod.rs) |
+| [windows/.cargo/config.toml](windows/.cargo/config.toml) | Windows 链接和输出设置 | 仓库根命令由 [.cargo/config.toml](.cargo/config.toml) 引用 |
 | `windows/src/main.rs` | 极简程序根入口（仅挂接模块并启动 `app::run()`） | 已实现 |
 | `windows/src/app/` | 主体程序模块（单实例、后台托盘、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | 已实现 |
 | `windows/src/screenshot/` | 自动识框、可编辑矩形和涂鸦、PNG 保存、贴图、复制、离线文字识别和可调速长截图 | 已实现 |
@@ -28,7 +27,7 @@ PanTools 是一套个人桌面效率工具。目前可运行的是 Windows 版�
 
 ## Ubuntu 远程研发
 
-Ubuntu 研发使用 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `pan-virtual-machine`），不使用 WSL。`linux/` 目前只预留目录，尚无 Ubuntu 构建入口。
+Ubuntu 研发使用 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `pan-virtual-machine`），不使用 WSL。
 
 **远端只允许在 `/home/pan/Pan_Work/PanTools` 及其子目录内传输和写入项目文件**，包括临时文件、缓存和构建产物。每次操作前核对主机和实际路径。连接失败时停止操作，提醒用户核对或更换 IP。详见[远程研发与测试红线](AGENTS.md#ubuntu-远程研发与测试红线)。
 
@@ -37,6 +36,18 @@ Ubuntu 研发使用 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `
 ```powershell
 ssh -T -o StrictHostKeyChecking=yes pan@192.168.106.128 'cd -P /home/pan/Pan_Work/PanTools && id -un && hostname && pwd -P'
 ```
+
+在 Ubuntu 桌面终端进入项目目录，构建后打开窗口。
+
+```bash
+cd -P /home/pan/Pan_Work/PanTools
+bash linux/dev.sh build
+bash linux/dev.sh run
+```
+
+桌面终端还可用 `bash linux/dev.sh run quick`、`bash linux/dev.sh run settings` 和 `bash linux/dev.sh run todo` 唤起快捷启动、设置和待办。Ubuntu 的快捷启动默认键为 `Ctrl+Alt+Space`。X11 支持全局键和鼠标侧键。Wayland 下录制的按键在应用内生效，跨应用唤起请按[系统快捷键说明](docs/02-app/01-design.md#ubuntu-快捷键)设置。截图可从剪贴板导入。
+
+只有 SSH 终端时可用 `bash linux/dev.sh run receive` 接收，使用 `bash linux/dev.sh run --help` 查看发送命令。详见[环境与测试](docs/01-development/01-build.md#ubuntu-研发主机)和[Ubuntu 收发](docs/10-lan-transfer/01-transfer.md#ubuntu-收发)。下文的托盘、快捷键和 EXE 操作适用于 Windows。
 
 ## Windows 技术栈与环境要求
 

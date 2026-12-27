@@ -1,7 +1,8 @@
 use super::{
     Settings,
-    files::{self, Meta, Partial},
+    files::{self, Meta},
     net::{self, Event, Local, reply},
+    storage::Partial,
     tls,
 };
 use http_body_util::{BodyExt, Full};

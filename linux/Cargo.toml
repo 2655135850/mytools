@@ -1,0 +1,32 @@
+[package]
+name = "pantools-linux"
+version = "0.1.0"
+edition = "2024"
+description = "PanTools Ubuntu 原生桌面工具"
+
+[[bin]]
+name = "PanTools"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# LocalSend v2 的双向 TLS、流式 HTTP 与多网卡组播。
+tokio = { version = "1", features = ["rt", "macros", "net", "fs", "sync", "io-util", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+ring = "0.17"
+if-addrs = "0.14"
+socket2 = "0.6"
+gtk = "0.18.2"
+libc = "0.2"
+x11rb = { version = "0.13", features = ["xtest"] }
+
+[profile.dev]
+debug = "line-tables-only"

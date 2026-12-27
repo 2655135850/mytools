@@ -1,6 +1,18 @@
 # 本机文件搜索
 
+## Ubuntu 文件搜索
+
+在主界面打开「文件搜索」，或在 Ubuntu 桌面终端进入 `/home/pan/Pan_Work/PanTools`，运行 `bash linux/dev.sh run file_search`。设置中的「文件搜索目录」默认是该项目根目录。填写一个 Unix 绝对目录，例如 `/home/pan/Pan_Work/PanTools/linux/src`。不接受相对路径、`..` 或符号链接。点「选择目录」临时切换范围，点「默认范围」恢复原搜索条件。
+
+- Ubuntu 支持下方的[查询语法](#查询示例)，用 `/` 分隔路径，例如 `/linux/src/ ext:rs !test`。可筛选文件或文件夹，点击列名排序，再点反向。每页最多 150 项。
+- 双击或按 `Enter` 打开选中项。`Ctrl+Enter` 在文件管理器中定位，不支持选中时打开所在目录。`Ctrl+C` 复制完整路径，搜索框中有选区时优先复制选中文字。`Ctrl+F` 或 `Ctrl+L` 选中搜索词。`Esc` 关闭窗口并释放索引。
+- [后台索引](../../linux/src/file_search/index.rs)只读取名称、路径、大小和修改时间，跳过符号链接及其他文件系统。索引和查询仅驻留内存。扫描期间可查看部分结果。目录项新增、删除或改名时，`inotify` 触发重扫。只修改文件内容或看到监听不完整的提示时，按 `F5` 刷新。
+
+按 [Ubuntu 研发主机](../01-development/01-build.md#ubuntu-研发主机)运行 `bash linux/dev.sh test` 和 `bash linux/dev.sh ui-test`。手动验证目录监听时，仅在项目的 `target/tmp/` 下新建独立测试目录，在其中创建、改名和删除本次测试文件。
+
 ## 打开与操作
+
+以下窗口操作、索引配置和手动验证说明适用于 Windows。
 
 按快捷启动触发键（默认 `Alt+Space`），输入「文件搜索」并按回车。也可在主设置窗双击「文件搜索」录制专用组合键或鼠标侧键。默认启用并加入快捷启动，不占用额外快捷键。
 
@@ -31,7 +43,7 @@
 
 ## 查询示例
 
-默认按名称搜索，不区分大小写。多个条件用空格分隔，所有条件同时满足才显示。语法参考 [Everything 的搜索说明](https://www.voidtools.com/support/everything/searching/)，当前支持的范围见下表。
+[Windows 查询解析器](../../windows/src/file_search/query.rs)和 [Ubuntu 查询解析器](../../linux/src/file_search/query.rs)都支持下表语法。默认按名称搜索，不区分大小写。多个条件用空格分隔，所有条件同时满足才显示。语法参考 [Everything 的搜索说明](https://www.voidtools.com/support/everything/searching/)。
 
 | 查询 | 匹配内容 |
 | --- | --- |
@@ -40,7 +52,7 @@
 | `file:报告 ext:pdf;docx` | 名称含「报告」的 PDF 或 Word 文件 |
 | `folder:项目` | 名称含「项目」的文件夹 |
 | `截图*.png`、`图?.jpg` | 通配符匹配整个名称，星号代表任意长度，问号代表一个字符 |
-| `C:\Users\ ext:rs` | 含路径分隔符的条件自动按完整路径匹配 |
+| Windows `C:\Users\ ext:rs`、Ubuntu `/linux/src/ ext:rs` | 含路径分隔符的条件自动按完整路径匹配 |
 | `path:财务 报表` | 路径含「财务」且名称含「报表」。开启「匹配路径」可让所有普通关键词查完整路径 |
 
 ## 索引与隐私
@@ -52,7 +64,7 @@
 
 ## 验证
 
-在项目根目录运行 `cargo test --manifest-path windows/Cargo.toml -- file_search`，覆盖目录范围、[查询解析](../../windows/src/file_search/query.rs)、文件变更通知、排序取消、索引释放和[窗口交互](../../windows/src/file_search/window.rs)。
+在项目根目录运行 `cargo test --manifest-path windows/Cargo.toml -- file_search`，覆盖目录范围、[Windows 查询解析](../../windows/src/file_search/query.rs)、文件变更通知、排序取消、索引释放和[窗口交互](../../windows/src/file_search/window.rs)。
 
 手动验证目录监听时，先安排后台任务在测试目录中分时创建、重命名和删除同一个测试文件。打开该目录的搜索窗口，保持窗口在前台，观察每次变更是否同步。另选一项核对复制路径和定位功能。
 

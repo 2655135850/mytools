@@ -1,8 +1,10 @@
 //! 局域网发送与按需接收。全局热键的前台快照在显示浮窗前读取。
 mod files;
+mod input;
 mod net;
 mod receive;
 mod send;
+mod storage;
 mod tls;
 mod window;
 
@@ -162,7 +164,7 @@ pub(crate) fn capture_selection() -> Result<(), String> {
     std::thread::Builder::new()
         .name("lan-selection".into())
         .spawn(move || {
-            let _ = tx.send(files::selected(seq));
+            let _ = tx.send(input::selected(seq));
         })
         .map_err(|_| "无法读取选区")?;
     if unsafe { SetTimer(app::host_window(), TIMER, 60, None) } == 0 {

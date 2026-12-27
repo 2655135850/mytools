@@ -249,7 +249,7 @@ pub(super) async fn transfer(
             let reader: Box<dyn AsyncRead + Send + Unpin> = match &f.data {
                 Data::Memory(b) => Box::new(io::Cursor::new(b.clone())),
                 Data::File(path) => {
-                    let file = tokio::fs::File::open(path)
+                    let file = super::storage::open_source(path)
                         .await
                         .map_err(|_| "文件已不可用")?;
                     if file.metadata().await.map_err(|_| "文件读取失败")?.len() != len {

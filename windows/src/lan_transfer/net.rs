@@ -232,6 +232,15 @@ impl Worker {
         }
     }
 
+    pub fn start_transfer(&self, target: Target, batch: Arc<Batch>) -> CancellationToken {
+        let token = self.stop.child_token();
+        self.transfers.spawn_on(
+            send::transfer(self.local.clone(), target, batch, token.clone()),
+            &self.handle,
+        );
+        token
+    }
+
     pub fn refresh(&self) {
         self.refresh.notify_one()
     }
@@ -281,6 +290,35 @@ pub(super) fn ips() -> Vec<Ipv4Addr> {
 
 pub(super) fn lan(ip: IpAddr) -> bool {
     matches!(ip,IpAddr::V4(ip) if ip.is_private()||ip.is_link_local()||ip.is_loopback())
+}
+
+pub(super) fn addresses(text: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let mut out = vec![];
+    for s in text
+        .split(|c: char| c.is_whitespace() || ",;，；".contains(c))
+        .filter(|s| !s.is_empty())
+    {
+        let addr = s
+            .parse::<SocketAddr>()
+            .or_else(|_| {
+                s.parse::<Ipv4Addr>()
+                    .map(|ip| SocketAddr::new(ip.into(), port))
+            })
+            .map_err(|_| "请输入 IPv4 或 IPv4:端口")?;
+        if !lan(addr.ip()) || addr.port() == 0 {
+            return Err("请输入有效的局域网 IPv4 和端口".into());
+        }
+        if !out.contains(&addr) {
+            out.push(addr)
+        }
+        if out.len() > 256 {
+            return Err("最多添加 256 个目标".into());
+        }
+    }
+    if out.is_empty() {
+        return Err("请先输入目标 IP".into());
+    }
+    Ok(out)
 }
 
 async fn discover(

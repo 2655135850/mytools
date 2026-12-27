@@ -1,5 +1,36 @@
 # 主体程序设计与模块接入
 
+## Ubuntu 桌面
+
+在[指定研发目录](../01-development/01-build.md#ubuntu-研发主机)的图形终端运行 `bash linux/dev.sh run`。主界面列出八个工具。输入名称、功能或拼音首字母筛选，方向键选择，回车打开。快捷启动失去焦点后关闭。普通工具窗可点「置顶」，点网格图标返回主界面。局域网传输在同一窗口切换发送与接收。
+
+| 追加到 `bash linux/dev.sh run` 的参数 | 功能 |
+| --- | --- |
+| `home`、`quick`、`settings`、`quit` | 主界面、快捷启动、设置、退出驻留实例 |
+| [`screenshot`](../03-screenshot/01-capture.md#ubuntu-截图)、[`clipboard_history`](../06-clipboard-history/01-history.md#ubuntu-操作) | 截图、剪贴板 |
+| [`file_search`](../07-file-search/01-search.md)、[`memory_cleaner`](../08-memory-cleaner/01-clean.md#ubuntu-内存清理) | 文件搜索、内存清理 |
+| [`todo`](../09-todo/01-tasks.md)、[`lan_transfer`](../10-lan-transfer/01-transfer.md#ubuntu-收发) | 待办管理、局域网传输 |
+| [`mouse_actions`](../04-mouse-actions/01-actions.md#ubuntu-快捷菜单)、[`ai`](../05-ai/01-assistant.md) | 鼠标快捷操作、AI 助手 |
+
+- 同一桌面 D-Bus 会话通过 `io.pantools.Desktop` 转发启动命令。再次打开相同工具会唤回现有窗口。快捷启动已聚焦时再触发可关闭。截图编辑、贴图和鼠标菜单有自己的生命周期。无桌面会话时可用 `--help` 查看终端命令。
+- 按 `Ctrl+,` 进入设置。常规页管理主界面与快捷启动组合键、鼠标侧键与托盘。组合键在输入框中录制，按退格清空。保存后生效。
+- 「工具与快捷键」可分别启停工具、选择是否加入快捷启动、分配快捷键。「模块选项」提供剪贴板容量、搜索根目录、传输端口、HTTPS 和 AI 设置。保存后重新打开相应工具应用新的搜索与传输参数。
+- 托盘依赖 Ayatana AppIndicator 和系统状态指示器服务。开启并可用时关闭主窗口仍保持监听和提醒，点「退出」或按 `Ctrl+Q` 结束进程。托盘不可用或关闭时，关闭全部窗口后结束，后台提醒也会停止。
+- Ubuntu 研发数据放在项目的 `target/data/`，包括 `config.json`、`tasks.json`、不含密钥的 `ai.json` 和保存的截图。剪贴板历史和 AI 密钥只保留在进程内存中。
+
+### Ubuntu 快捷键
+
+Ubuntu 快捷启动默认 `Ctrl+Alt+Space`，保留用户已保存的组合键。`Ctrl+Q` 用于退出。GNOME 可能用 `Alt+Space` 打开窗口菜单，遇到冲突请换用空闲组合。
+
+- **X11** 由 [hotkeys.rs](../../linux/src/app/hotkeys.rs) 注册全局按键和鼠标侧键，默认使用侧键 2。若按键已被占用，主界面底部会提示冲突。
+- **Wayland** 在 PanTools 窗口内通过 GTK 动作响应组合键。当前研发机的桌面没有提供 GlobalShortcuts 接口。要在其他程序中唤起工具，可用 [GNOME 自定义快捷键](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html)。全局鼠标侧键仍需要 X11。
+
+1. 打开「本体设置 → 系统快捷键」，选中快捷启动、主界面、设置或某个已启用的工具，点击「复制启动命令」。
+2. 打开 Ubuntu「设置 → 键盘 → 查看及自定义快捷键 → 自定义快捷键」，点击「＋」。填写名称并粘贴命令。快捷启动对应 `/bin/bash /home/pan/Pan_Work/PanTools/linux/dev.sh run quick`，命令使用绝对路径并保留研发隔离。
+3. 选择空闲按键并保存。在其他窗口中按下即可启动或唤回该工具。GNOME 中绑定的按键需在系统设置里修改或移除，PanTools 的录制框只修改本程序配置。
+
+## Windows 主体
+
 `windows/src/app/` 是 `PanTools` 的主体程序目录，负责后台驻留、托盘入口、三套极简窗口、单一配置持久化、全局热键调度以及同级内部工具模块的统一注册与直调。
 
 ## 1. 内部文件分工

@@ -3,6 +3,7 @@ use crate::lan_transfer::{
     Input, Settings, files,
     net::{self, Event},
     receive::Decision,
+    storage::Partial,
 };
 use std::{fs, path::PathBuf, sync::mpsc};
 use tokio::net::TcpListener;
@@ -357,7 +358,7 @@ fn directory_conflict_preserves_the_original_file_and_groups_siblings() {
     let tmp = Temp::new();
     fs::write(tmp.0.join("docs"), b"original").unwrap();
     for name in ["a.txt", "b.txt"] {
-        let (part, file) = files::Partial::create(&tmp.0, &format!("docs/{name}")).unwrap();
+        let (part, file) = Partial::create(&tmp.0, &format!("docs/{name}")).unwrap();
         drop(file);
         assert_eq!(part.finish().unwrap(), tmp.0.join("docs (1)").join(name));
     }
@@ -370,7 +371,7 @@ fn long_path_rename_preserves_existing_file_and_returns_display_path() {
     let name = format!("{}.txt", "文".repeat(251));
     let original = tmp.0.join(&name);
     fs::write(&original, b"original").unwrap();
-    let (part, file) = files::Partial::create(&tmp.0, &name).unwrap();
+    let (part, file) = Partial::create(&tmp.0, &name).unwrap();
     drop(file);
     let saved = part.finish().unwrap();
     assert_eq!(saved, tmp.0.join(format!("{} (1).txt", "文".repeat(247))));

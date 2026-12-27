@@ -1,12 +1,33 @@
 # 构建与验证
 
+## Ubuntu 研发主机
+
+先按[远程研发与测试红线](../../AGENTS.md#ubuntu-远程研发与测试红线)校验主机和工作目录，使用 SSH/SFTP 只同步 `linux/` 中的源码、样式、研发脚本、清单及锁文件。禁止上传本地 `target/` 或在目录外中转文件。Ubuntu 工程自行维护源码、Cargo 配置和测试，无需上传 Windows 工程或仓库根配置。
+
+远端已核对 Ubuntu 22.04 x86_64、Rust 1.98.1、GTK 3.24、GCC、pkg-config、Python 3、Bubblewrap 和 Broadway。首次构建需要下载 Cargo 依赖。在 `/home/pan/Pan_Work/PanTools` 下按顺序执行。
+
+```bash
+bash linux/dev.sh check
+bash linux/dev.sh test
+bash linux/dev.sh build
+bash linux/dev.sh ui-test
+```
+
+[研发脚本](../../linux/dev.sh)核对用户、主机名和物理目录。它通过 Bubblewrap 将项目外的宿主文件系统挂为只读，把 Cargo 缓存、进程配置、运行时目录和临时文件重定向到项目内的 `target/`。调试程序位于 `target/build/debug/PanTools`。`ui-test` 使用独立的 Broadway 显示服务测试快捷启动、工具窗口复用、设置、文件索引、标注、快捷菜单联动和局域网接收及退出，无需连接用户桌面。
+
+验证 [Wayland 快捷键](../02-app/01-design.md#ubuntu-快捷键)时，在 Ubuntu 的 Wayland 桌面终端执行 `bash linux/dev.sh key-test`。测试用该会话的键盘映射，在隐藏的 GTK 测试窗口中验证按键的触发与解除。它不会更改桌面快捷键或向前台程序发按键。
+
+离线识字另用 `bash linux/dev.sh ocr-test` 验证。测试会在独立 GTK 会话里渲染中英文和数字，检查本机识别结果。当前研发机的 `target/ocr/` 内有 Tesseract 4、`libtesseract.so.4`、`liblept.so.5`、`chi_sim.traineddata` 和 `eng.traineddata`。这些文件取自与本机 APT 索引 SHA-256 一致的 Ubuntu 22.04 软件包，仅供本地研发，不提交。识字进程单独使用该目录的库和语言数据。没有项目内引擎时，改用系统已有的 `tesseract`。
+
+在 Ubuntu 图形终端执行 `bash linux/dev.sh run` 打开[桌面主界面](../02-app/01-design.md#ubuntu-桌面)。普通 SSH 会话可用[命令行收发](../10-lan-transfer/01-transfer.md#ubuntu-收发)。以下章节适用于 Windows。
+
 ## 1. 环境要求
 
 - 操作系统：Windows 10 / 11（x64）
 - Rust 工具链：已核实 `rustc 1.100.1`（`stable-x86_64-pc-windows-gnu`）
 - 局域网传输使用的 rustls 以 `ring` 为加密提供方。构建需要 MinGW GCC 与 `ar`，本机由 w64devkit 提供。Cargo 为子进程设置项目内的 `TMPDIR`，GNU 编译中间文件保留在 `target/build/`，无需修改系统环境。
 - 图标资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
-- 链接配置：仓库内 [`.cargo/config.toml`](../../.cargo/config.toml) 已为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
+- 链接配置：[根配置](../../.cargo/config.toml)为仓库根命令引用 [Windows 工程配置](../../windows/.cargo/config.toml)，后者为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
 
 调试配置保留行号信息（`profile.dev.debug = "line-tables-only"`），减少日常重编的符号数据。研发时从 `target\PanTools.exe` 启动托盘。
 
