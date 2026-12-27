@@ -50,10 +50,11 @@ struct Row {
     cancel: Option<CancellationToken>,
     retry: bool,
     manual: bool,
+    confirm_change: bool,
 }
 enum Content {
     Pending(String),
-    Text(String),
+    Text(String, Option<PathBuf>),
     File(PathBuf),
 }
 struct Record {
@@ -110,6 +111,7 @@ enum Action {
     Expand,
     Answer(String, bool, bool),
     Record(usize),
+    LocateMessage(usize),
 }
 fn find(receive: bool) -> HWND {
     WINDOWS.with(|slot| {
@@ -154,6 +156,7 @@ fn close(hwnd: HWND) {
         WINDOWS.with_borrow_mut(|v| v.iter().position(|w| w.hwnd == hwnd).map(|i| v.remove(i)));
     if let Some(mut w) = window {
         w.cancel(None);
+        w.worker.retire();
         unsafe {
             DestroyWindow(hwnd);
         }
@@ -206,7 +209,14 @@ fn show(hwnd: HWND) {
 
 fn hide(hwnd: HWND) {
     popup::unwatch(hwnd);
-    unsafe { ShowWindow(hwnd, SW_HIDE) };
+    let visible = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    if visible != 0 {
+        with(hwnd, |w| {
+            if let Some(o) = &w.offer {
+                tray::notify_lan("收到局域网请求", &format!("{} 等待确认", o.ip));
+            }
+        });
+    }
 }
 
 fn create(cfg: Settings, input: Option<Input>, ips: Vec<Ipv4Addr>) -> Result<HWND, String> {
@@ -298,12 +308,16 @@ fn create(cfg: Settings, input: Option<Input>, ips: Vec<Ipv4Addr>) -> Result<HWN
             offer: None,
             history: vec![],
         };
-        window.resize(dpi);
+        window.resize(dpi, None);
         if let Some(input) = input {
             window.add(Ok(input))
         }
         WINDOWS.with_borrow_mut(|v| v.push(window));
         ui::position_on_cursor_monitor(hwnd, scale(W, dpi), scale(H, dpi), 0.20);
+        let mut bounds: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut bounds) != 0 {
+            with(hwnd, |w| w.resize(ui::window_dpi(hwnd), Some(bounds)));
+        }
         ui::apply_dwm_rounded_corners(hwnd);
         if SetTimer(hwnd, 1, 100, None) == 0 {
             close(hwnd);
@@ -340,6 +354,20 @@ fn addresses(text: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     }
     Ok(out)
 }
+fn fit_window(dpi: u32, rect: RECT, work: RECT) -> (u32, i32, i32) {
+    let limit = |span: i32, size: i32| (span.max(1) * 96 / size).max(1) as u32;
+    let dpi = dpi
+        .min(limit(work.right - work.left, W))
+        .min(limit(work.bottom - work.top, H));
+    let x = rect
+        .left
+        .clamp(work.left, (work.right - scale(W, dpi)).max(work.left));
+    let y = rect
+        .top
+        .clamp(work.top, (work.bottom - scale(H, dpi)).max(work.top));
+    (dpi, x, y)
+}
+
 impl Window {
     fn dismiss_action(&self) -> Option<Action> {
         if self.pinned || self.busy() {
@@ -377,22 +405,37 @@ impl Window {
         Ok(())
     }
 
-    fn resize(&mut self, dpi: u32) {
-        self.dpi = dpi;
-        self.fonts = FontSet::new(dpi);
-        let s = |v| scale(v, dpi);
+    fn resize(&mut self, dpi: u32, suggested: Option<RECT>) {
         unsafe {
+            let (mut x, mut y) = (0, 0);
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE;
+            self.dpi = dpi;
+            if let Some(rect) = suggested {
+                let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    (self.dpi, x, y) = fit_window(dpi, rect, info.rcWork);
+                    flags &= !SWP_NOMOVE;
+                }
+            }
+            let fonts = FontSet::new(self.dpi);
+            if !self.edit.is_null() {
+                // EDIT 不拥有字体。先换入新句柄，再释放旧字体。
+                SendMessageW(self.edit, WM_SETFONT, fonts.body as usize, 0);
+            }
+            self.fonts = fonts;
+            self.hits.clear();
             SetWindowPos(
                 self.hwnd,
                 null_mut(),
-                0,
-                0,
-                s(W),
-                s(H),
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                x,
+                y,
+                scale(W, self.dpi),
+                scale(H, self.dpi),
+                flags,
             );
             if !self.edit.is_null() {
-                SendMessageW(self.edit, WM_SETFONT, self.fonts.body as usize, 1);
                 self.position_edit();
             }
         }
@@ -445,7 +488,9 @@ impl Window {
         self.page = self.page.min(self.last());
         self.position_edit();
         for row in &mut self.rows {
-            row.status = "待发送".into();
+            if !row.confirm_change {
+                row.status = "待发送".into();
+            }
             row.retry = false;
         }
     }
@@ -477,23 +522,51 @@ impl Window {
         }
         let mut batch = (*self.batch).clone();
         let tx = self.worker.tx.clone();
+        let stop = self.worker.stop.clone();
         self.worker.handle.spawn_blocking(move || {
-            let result = read().and_then(|input| batch.append(input)).map(|_| batch);
+            if stop.is_cancelled() {
+                return;
+            }
+            let result = read()
+                .and_then(|input| batch.append_until(input, &stop))
+                .map(|_| batch);
             let _ = tx.send(Event::Added(result));
         });
     }
     fn insert(&mut self, peer: Target, manual: bool) {
-        if let Some(row) = self.rows.iter_mut().find(|r| r.peer.addr == peer.addr) {
-            if manual {
-                if row.cancel.is_none() && row.peer.https != peer.https {
-                    row.peer = peer.clone()
-                }
-                row.checked = true;
-                row.manual = true
+        if let Some(i) = self.rows.iter().position(|r| r.peer.addr == peer.addr) {
+            let row = &mut self.rows[i];
+            if row.cancel.is_some() {
+                return;
             }
-            // 已选择的设备不因新的发现报文被替换指纹。
-            if !row.checked && row.cancel.is_none() && !manual {
-                row.peer = peer
+            if manual {
+                // 用户明确重加地址时重新查询证书，自动发现不能替用户确认变更。
+                row.peer = peer;
+                row.checked = true;
+                row.manual = true;
+                row.confirm_change = false;
+                row.retry = false;
+                row.status = "待发送".into();
+            } else if row.peer.https && !peer.https {
+                // 发现报文不能把已有 HTTPS 目标降级为明文。
+                return;
+            } else if let Some(previous) = row.peer.pin.as_deref()
+                && !peer
+                    .pin
+                    .as_deref()
+                    .is_some_and(|p| previous.eq_ignore_ascii_case(p))
+            {
+                // 重绘之前，旧设备行不能用于确认新身份或重试。
+                self.hits.retain(
+                    |(_, a)| !matches!(a, Action::Check(n) | Action::Run(Some(n)) if *n == i),
+                );
+                row.peer = peer;
+                row.checked = false;
+                row.retry = false;
+                row.confirm_change = true;
+                row.status = "指纹已变，请核对后勾选".into();
+            } else if !row.checked {
+                row.peer = peer;
             }
         } else if self.rows.len() < 256 {
             self.rows.push(Row {
@@ -503,6 +576,7 @@ impl Window {
                 cancel: None,
                 retry: false,
                 manual,
+                confirm_change: false,
             });
         } else {
             self.note = "最多 256 个目标".into()
@@ -525,7 +599,8 @@ impl Window {
         let batch = self.batch.selected_batch().ok_or("请先勾选要发送的内容")?;
         let mut count = 0;
         for (i, r) in self.rows.iter_mut().enumerate() {
-            if r.cancel.is_some() || !index.map_or(r.checked, |n| n == i) {
+            let selected = index.map_or(r.checked, |n| n == i && r.retry);
+            if !selected || r.cancel.is_some() || r.confirm_change {
                 continue;
             }
             let token = CancellationToken::new();
@@ -574,17 +649,22 @@ impl Window {
             Action::Next => self.page = (self.page + 1).min(self.last()),
             Action::Select(v) => {
                 for row in &mut self.rows {
-                    row.checked = v
+                    row.checked = v && !row.confirm_change
                 }
             }
             Action::Check(i) => {
                 if let Some(row) = self.rows.get_mut(i) {
+                    if row.confirm_change {
+                        row.status = "待发送".into();
+                        row.confirm_change = false;
+                    }
                     row.checked = !row.checked
                 }
             }
             Action::Scan => {
-                self.rows
-                    .retain(|r| r.manual || r.checked || r.cancel.is_some() || r.retry);
+                self.rows.retain(|r| {
+                    r.manual || r.checked || r.cancel.is_some() || r.retry || r.confirm_change
+                });
                 self.worker.refresh();
                 self.note.clear();
                 self.page = 0;
@@ -653,11 +733,16 @@ impl Window {
                 std::fs::create_dir_all(&self.cfg.dir).map_err(|e| e.to_string())?;
                 ui::open_directory_in_explorer(&self.cfg.dir)?;
             }
+            Action::LocateMessage(i) => {
+                if let Some(Content::Text(_, Some(p))) = self.history.get(i).map(|r| &r.content) {
+                    crate::mouse_actions::reveal(p)?;
+                }
+            }
             Action::Record(i) => {
                 if let Some(r) = self.history.get(i) {
                     match &r.content {
                         Content::File(p) => crate::mouse_actions::reveal(p)?,
-                        Content::Text(s) => {
+                        Content::Text(s, _) => {
                             clipboard::copy_text(self.hwnd, s)?;
                             self.note = "已复制文本".into()
                         }
@@ -711,6 +796,15 @@ impl Window {
                     self.ready = false
                 }
                 Event::Found(t) => self.insert(t, false),
+                Event::Verified(t) => {
+                    if let Some(r) = self
+                        .rows
+                        .iter_mut()
+                        .find(|r| r.peer.addr == t.addr && r.cancel.is_some())
+                    {
+                        r.peer = t;
+                    }
+                }
                 Event::Added(result) => {
                     self.adding = false;
                     match result {
@@ -735,7 +829,11 @@ impl Window {
                         r.retry = res.is_err();
                         r.status = res.unwrap_or_else(|e| e);
                     }
-                    if unsafe { GetForegroundWindow() } == self.hwnd {
+                    if self.dismiss_action().is_some()
+                        && unsafe { GetForegroundWindow() } != self.hwnd
+                    {
+                        popup::watch_background(self.hwnd, DISMISS);
+                    } else {
                         self.sync_dismissal();
                     }
                 }
@@ -773,15 +871,19 @@ impl Window {
                     });
                     notice = Some(("局域网接收完成", format!("已保存来自 {ip} 的文件")));
                 }
-                Event::Message(ip, text, copy) => {
+                Event::Message(ip, text, copy, path) => {
                     if copy {
                         self.note = clipboard::copy_text(self.hwnd, &text)
                             .map_or_else(|e| e, |_| "已接收并复制".into())
                     }
                     self.history.push(Record {
                         ip,
-                        label: text.clone(),
-                        content: Content::Text(text),
+                        label: text
+                            .split_whitespace()
+                            .take(100)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        content: Content::Text(text, path),
                     });
                     notice = Some(("局域网接收完成", format!("收到来自 {ip} 的文本")));
                 }
@@ -1180,7 +1282,11 @@ impl Window {
                 213,
                 &r.status,
                 f.body,
-                if r.retry { TEXT_DANGER } else { TEXT_SECONDARY },
+                if r.retry || r.confirm_change {
+                    TEXT_DANGER
+                } else {
+                    TEXT_SECONDARY
+                },
             );
             if r.cancel.is_some() {
                 c.button(503, y, 71, "取消", Action::Cancel(Some(i)), false)
@@ -1365,12 +1471,23 @@ impl Window {
                 for (i, r) in self.history.iter().enumerate().rev().skip(start).take(PAGE) {
                     let y = 186 + ((self.history.len() - 1 - i) - start) as i32 * 39;
                     c.label(22, y, 135, &r.ip.to_string(), f.body_bold, TEXT_PRIMARY);
-                    c.label(159, y, 322, &r.label, f.body, TEXT_SECONDARY);
+                    let saved = matches!(r.content, Content::Text(_, Some(_)));
+                    c.label(
+                        159,
+                        y,
+                        if saved { 226 } else { 322 },
+                        &r.label,
+                        f.body,
+                        TEXT_SECONDARY,
+                    );
+                    if saved {
+                        c.button(393, y, 86, "定位文件", Action::LocateMessage(i), false);
+                    }
                     match r.content {
                         Content::File(_) => {
                             c.button(488, y, 86, "定位文件", Action::Record(i), false)
                         }
-                        Content::Text(_) => {
+                        Content::Text(..) => {
                             c.button(488, y, 86, "复制文本", Action::Record(i), false)
                         }
                         _ => {}
@@ -1438,13 +1555,16 @@ pub(crate) fn handle_key(msg: &MSG) -> bool {
     match msg.wParam as u16 {
         VK_ESCAPE => close(hwnd),
         VK_RETURN => {
-            if msg.hwnd != hwnd && !ui::get_window_text(msg.hwnd).trim().is_empty() {
-                if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
-                    return false;
+            if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+                return false;
+            }
+            if msg.hwnd == hwnd {
+                // 加入 IP 后焦点转到父窗，长按回车产生的重复消息不能触发发送。
+                if msg.lParam & (1 << 30) == 0 {
+                    invoke(hwnd, Action::Run(None))
                 }
+            } else if !ui::get_window_text(msg.hwnd).trim().is_empty() {
                 invoke(hwnd, Action::Add)
-            } else {
-                invoke(hwnd, Action::Run(None))
             }
         }
         VK_V if msg.hwnd == hwnd && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 => {
@@ -1494,7 +1614,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ACTIVATE => with(hwnd, |w| w.sync_dismissal()),
             WM_TIMER => with(hwnd, Window::events),
             WM_DPICHANGED => {
-                with(hwnd, |w| w.resize(wp as u16 as u32));
+                let suggested = (lp as *const RECT).as_ref().copied();
+                with(hwnd, |w| w.resize(wp as u16 as u32, suggested));
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_DROPFILES if hwnd == find(false) => {
@@ -1725,7 +1846,7 @@ fn native_windows_render_at_multiple_dpis_and_honor_dismissal() {
     for hwnd in [sender, recv] {
         with(hwnd, |w| {
             for dpi in [96, 120, 144, 192] {
-                w.resize(dpi);
+                w.resize(dpi, None);
                 let screen = unsafe { GetDC(hwnd) };
                 let canvas = DoubleBuffer::new(screen, scale(W, dpi), scale(H, dpi)).unwrap();
                 unsafe {
@@ -1807,4 +1928,119 @@ fn native_windows_render_at_multiple_dpis_and_honor_dismissal() {
     assert_eq!(unsafe { IsWindow(sender) }, 0);
     stop_receiving();
     assert!(!receiving());
+}
+
+#[test]
+fn fit_scaled_window_with_negative_monitor_origin() {
+    let work = RECT {
+        left: -1920,
+        right: 0,
+        top: 0,
+        bottom: 1030,
+    };
+    let suggested = RECT {
+        left: -810,
+        right: 233,
+        top: 210,
+        bottom: 1120,
+    };
+    for request in [96, 144, 168, 192, 240] {
+        let (dpi, x, y) = fit_window(request, suggested, work);
+        assert!(dpi <= request && x >= work.left && y >= work.top);
+        assert!(x + scale(W, dpi) <= work.right && y + scale(H, dpi) <= work.bottom);
+    }
+}
+
+#[test]
+fn blank_enter_does_not_send_and_new_certificate_needs_confirmation() {
+    let cfg = Settings {
+        port: 0,
+        https: true,
+        auto: false,
+        dir: PathBuf::from(env!("OUT_DIR")),
+    };
+    let hwnd = create(cfg, Some(Input::Empty), vec![]).unwrap();
+    let mut key: MSG = unsafe { std::mem::zeroed() };
+    key.message = WM_KEYDOWN;
+    key.wParam = VK_RETURN as usize;
+    let addr = "127.0.0.1:53317".parse().unwrap();
+    let peer = |id: &str| Target {
+        addr,
+        https: true,
+        pin: Some(id.repeat(64)),
+    };
+    with(hwnd, |w| {
+        Arc::make_mut(&mut w.batch)
+            .append(Input::Text("test".into()))
+            .unwrap();
+        w.insert(peer("A"), false);
+        w.action(Action::Select(true)).unwrap();
+        key.hwnd = w.edit;
+        ui::set_window_text(w.edit, "  ");
+    });
+    handle_key(&key);
+    key.hwnd = hwnd;
+    key.lParam = 1 << 30;
+    handle_key(&key);
+    with(hwnd, |w| {
+        assert!(!w.busy());
+        w.rows[0].retry = true;
+        w.insert(peer("a"), false);
+        assert!(w.rows[0].checked && w.rows[0].retry);
+        w.insert(peer("B"), false);
+        assert!(!w.rows[0].checked && !w.rows[0].retry);
+        assert!(w.run(Some(0)).is_err());
+        w.batch_changed();
+        assert!(w.rows[0].status.contains("指纹已变"));
+        w.action(Action::Scan).unwrap();
+        w.action(Action::Select(true)).unwrap();
+        assert!(!w.rows[0].checked);
+        w.action(Action::Check(0)).unwrap();
+        assert!(w.rows[0].checked);
+        assert_eq!(w.rows[0].peer.pin, peer("B").pin);
+        w.insert(
+            Target {
+                addr,
+                https: false,
+                pin: None,
+            },
+            false,
+        );
+        assert!(w.rows[0].peer.https);
+        w.insert(
+            Target {
+                addr,
+                https: true,
+                pin: None,
+            },
+            true,
+        );
+        assert!(w.rows[0].checked && w.rows[0].peer.pin.is_none());
+    });
+    close(hwnd);
+}
+
+#[test]
+fn closing_does_not_join_a_blocked_import_on_the_ui_thread() {
+    use std::{sync::mpsc, time::Duration};
+    let cfg = Settings {
+        port: 0,
+        https: true,
+        auto: false,
+        dir: PathBuf::from(env!("OUT_DIR")),
+    };
+    let hwnd = create(cfg, Some(Input::Empty), vec![]).unwrap();
+    let (start, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    with(hwnd, |w| {
+        w.add_with(move || {
+            start.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            Ok(Input::Empty)
+        })
+    });
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    close(hwnd);
+    assert!(release.send(()).is_ok());
+    net::finish_shutdown();
 }

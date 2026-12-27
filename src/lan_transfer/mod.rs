@@ -202,17 +202,22 @@ pub(crate) fn timer(id: usize) -> bool {
 
 pub(crate) fn settings_changed() {
     if !app::tool_enabled("lan_transfer") {
-        shutdown()
+        close_windows()
     } else if let Some(c) = app::tool_config("lan_transfer")
         && let Ok(settings) = Settings::read(&c)
     {
         window::update_settings(settings);
     }
 }
-pub(crate) fn shutdown() {
+fn close_windows() {
     if PENDING.take().is_some() {
         unsafe { KillTimer(app::host_window(), TIMER) };
     }
     window::close_sender();
     stop_receiving();
+}
+
+pub(crate) fn shutdown() {
+    close_windows();
+    net::finish_shutdown();
 }

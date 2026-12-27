@@ -75,8 +75,8 @@ async fn pinned_tls_streams_directory_without_overwrite() {
     let (sender, t, rx) = pair(dst.clone(), true, true).await;
     let mut wrong = t.clone();
     wrong.pin = Some("0".repeat(64));
-    assert!(register(&sender, wrong).await.is_err());
-    let t = register(&sender, t).await.unwrap();
+    assert!(probe(&sender, wrong).await.is_err());
+    let t = probe(&sender, t).await.unwrap();
     assert_eq!(t.pin.as_ref().unwrap().len(), 64);
     let mut batch = Batch::default();
     batch.append(Input::Files(vec![src])).unwrap();
@@ -132,7 +132,7 @@ async fn manual_message_reject_copy_and_cancel() {
                         )
                     }
                 }
-                Event::Message(_, s, copy) => {
+                Event::Message(_, s, copy, None) => {
                     assert_eq!(s, "你好 😃");
                     assert!(copy);
                     got_text = true;
@@ -173,14 +173,14 @@ async fn raw_wire_rejects_bad_token_checksum_and_replay_after_cancel() {
         let url = format!("{path}{token}");
         let (s, t) = (sender.clone(), t.clone());
         async move {
-            post(&s, &t, &url, full(Bytes::from_static(b"abc")), 3)
+            request(&s, &t, &url, full(Bytes::from_static(b"abc")), 3)
                 .await
                 .unwrap_err()
         }
     };
     assert_eq!(upload("fake").await, status(403));
     assert_eq!(upload(key).await, status(422));
-    post(
+    request(
         &sender,
         &t,
         &format!("cancel?sessionId={sid}"),
@@ -237,9 +237,13 @@ async fn target_failure_is_isolated_and_auto_message_is_saved() {
         ),
         transfer(sender, target, batch, CancellationToken::new())
     );
+    let mut saved = None;
     let results: Vec<_> = events
         .try_iter()
         .filter_map(|event| {
+            if let Event::Message(_, _, _, Some(path)) = &event {
+                saved = Some(path.clone());
+            }
             if let Event::Sent(_, result) = event {
                 Some(result)
             } else {
@@ -247,6 +251,7 @@ async fn target_failure_is_isolated_and_auto_message_is_saved() {
             }
         })
         .collect();
+    assert_eq!(saved, Some(tmp.0.join("消息.txt")));
     assert_eq!(results.len(), 2);
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     assert_eq!(
@@ -277,6 +282,7 @@ async fn registration_callback_reports_ip_but_sender_cannot_receive() {
     announcement.announce = true;
     let wire = json!(announcement);
     assert_eq!(wire["announce"], true);
+    assert_eq!(wire["panToolsSendOnly"], true);
     assert_eq!(wire["version"], "2.2");
     assert_eq!(wire["protocol"], "https");
     tokio::spawn(net::serve(
@@ -284,7 +290,11 @@ async fn registration_callback_reports_ip_but_sender_cannot_receive() {
         Some(sender.key.server().unwrap()),
         sender,
     ));
-    register(&receiver, api.clone()).await.unwrap();
+    assert_eq!(
+        probe(&receiver, api.clone()).await.unwrap_err(),
+        status(404)
+    );
+    register(&receiver, &api).await.unwrap();
     let Event::Found(found) = next(&events).await else {
         panic!("没有注册回调")
     };
@@ -325,4 +335,75 @@ async fn only_checked_files_reach_the_receiver_after_removal_and_append() {
     assert_eq!(fs::read(dst.join("c.txt")).unwrap(), vec![42; 3]);
     assert_eq!(fs::read(dst.join("d.txt")).unwrap(), vec![42; 4]);
     assert!(paths.iter().all(|path| path.exists()));
+}
+
+#[test]
+fn private_text_and_cancelled_reads_never_enter_the_batch() {
+    let mut batch = Batch::default();
+    let text = format!("示例 {}{}", "sk-", "x".repeat(20));
+    assert!(batch.append(Input::Text(text)).is_err());
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(
+        batch
+            .append_until(Input::Files(vec!["Cargo.toml".into()]), &stop)
+            .is_err()
+    );
+    assert!(batch.items.is_empty());
+}
+
+#[test]
+fn directory_conflict_preserves_the_original_file_and_groups_siblings() {
+    let tmp = Temp::new();
+    fs::write(tmp.0.join("docs"), b"original").unwrap();
+    for name in ["a.txt", "b.txt"] {
+        let (part, file) = files::Partial::create(&tmp.0, &format!("docs/{name}")).unwrap();
+        drop(file);
+        assert_eq!(part.finish().unwrap(), tmp.0.join("docs (1)").join(name));
+    }
+    assert_eq!(fs::read(tmp.0.join("docs")).unwrap(), b"original");
+}
+
+#[test]
+fn long_path_rename_preserves_existing_file_and_returns_display_path() {
+    let tmp = Temp::new();
+    let name = format!("{}.txt", "文".repeat(251));
+    let original = tmp.0.join(&name);
+    fs::write(&original, b"original").unwrap();
+    let (part, file) = files::Partial::create(&tmp.0, &name).unwrap();
+    drop(file);
+    let saved = part.finish().unwrap();
+    assert_eq!(saved, tmp.0.join(format!("{} (1).txt", "文".repeat(247))));
+    assert_eq!(fs::metadata(saved).unwrap().len(), 0);
+    assert_eq!(fs::read(original).unwrap(), b"original");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn encoded_ids_and_mixed_protocol_identity() {
+    let tmp = Temp::new();
+    let (_, t, _) = pair(tmp.0.clone(), true, true).await;
+    let settings = Settings {
+        port: 53317,
+        https: false,
+        auto: false,
+        dir: tmp.0.clone(),
+    };
+    let (tx, _) = mpsc::channel();
+    let local = Local::new(&settings, 53317, false, tx).unwrap();
+    assert_eq!(local.info.fingerprint, local.key.id);
+    let t = probe(&local, t).await.unwrap();
+    let id = "a/ +&=字";
+    let req = json!({"info":local.info, "files":{(id):{
+        "fileName":"encoded.txt","fileType":"text/plain","size":3,"id":id}}});
+    let (res, _) = metadata(&local, &t, "prepare-upload", req, 5)
+        .await
+        .unwrap();
+    let sid = res["sessionId"].as_str().unwrap();
+    let token = res["files"][id].as_str().unwrap();
+    for (encoded, expected) in [("bad%ZZ", Some(400)), ("a%2F%20%2B%26%3D%E5%AD%97", None)] {
+        let path = format!("upload?sessionId={sid}&token={token}&fileId={encoded}");
+        let result = request(&local, &t, &path, full(Bytes::from_static(b"abc")), 3).await;
+        assert_eq!(result.err(), expected.map(status));
+    }
+    assert_eq!(fs::read(tmp.0.join("encoded.txt")).unwrap(), b"abc");
 }

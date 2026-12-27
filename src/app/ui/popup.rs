@@ -21,6 +21,8 @@ struct Windows {
 
 thread_local! {
     static WINDOWS: Cell<Windows> = Cell::new(Windows::default());
+    // 在后台完成发送的浮窗只等待下一次外部点击，不抢占当前菜单的监听。
+    static BACKGROUND: Cell<Windows> = Cell::new(Windows::default());
     static HOOK: Cell<HHOOK> = const { Cell::new(ptr::null_mut()) };
 }
 
@@ -41,6 +43,9 @@ pub(super) fn watch_with_main(hwnd: HWND, main: HWND) {
 
 /// 编辑器可在外部点击时收起草稿，显式关闭按钮仍走 WM_CLOSE。
 pub(crate) fn watch_with_dismiss(hwnd: HWND, main: HWND, dismiss: u32) {
+    if BACKGROUND.get().front == hwnd {
+        BACKGROUND.take();
+    }
     let previous = WINDOWS.replace(Windows {
         front: hwnd,
         main,
@@ -51,23 +56,40 @@ pub(crate) fn watch_with_dismiss(hwnd: HWND, main: HWND, dismiss: u32) {
             previous.request_close(old);
         }
     }
+    ensure_hook();
+}
+
+pub(crate) fn watch_background(hwnd: HWND, dismiss: u32) {
+    BACKGROUND.set(Windows {
+        front: hwnd,
+        dismiss,
+        main: ptr::null_mut(),
+    });
+    ensure_hook();
+}
+
+fn ensure_hook() {
     if HOOK.get().is_null() {
         HOOK.set(unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_click), module_handle(), 0) });
     }
 }
 
 pub fn unwatch(hwnd: HWND) {
+    let background = BACKGROUND.get().front == hwnd;
+    if background {
+        BACKGROUND.take();
+    }
     let mut windows = WINDOWS.get();
     if windows.front == hwnd {
         windows.front = std::mem::take(&mut windows.main);
         windows.dismiss = WM_CLOSE;
     } else if windows.main == hwnd {
         windows.main = ptr::null_mut();
-    } else {
+    } else if !background {
         return;
     }
     WINDOWS.set(windows);
-    if windows.front.is_null() {
+    if windows.front.is_null() && BACKGROUND.get().front.is_null() {
         let hook = HOOK.take();
         if !hook.is_null() {
             unsafe { UnhookWindowsHookEx(hook) };
@@ -144,6 +166,7 @@ unsafe extern "system" fn on_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     if code >= 0 && result == 0 && lp != 0 && is_mouse_down(wp) {
         let target = unsafe { WindowFromPoint((*(lp as *const MSLLHOOKSTRUCT)).pt) };
         WINDOWS.get().dismiss_outside(target);
+        BACKGROUND.get().dismiss_outside(target);
     }
     result
 }
@@ -244,6 +267,26 @@ mod tests {
             DestroyWindow(calendar);
             DestroyWindow(front);
             DestroyWindow(main);
+        }
+    }
+
+    #[test]
+    fn background_sender_does_not_displace_the_active_popup() {
+        let sender = window(w!("STATIC"), WS_POPUP, ptr::null_mut());
+        let menu = window(w!("STATIC"), WS_POPUP, ptr::null_mut());
+        watch(menu);
+        watch_background(sender, WM_CLOSE);
+        assert!(!close_requested(menu) && !close_requested(sender));
+        assert_eq!(WINDOWS.get().front, menu);
+        BACKGROUND.get().dismiss_outside(menu);
+        assert!(close_requested(sender));
+        unwatch(menu);
+        assert_eq!(BACKGROUND.get().front, sender);
+        unwatch(sender);
+        assert!(BACKGROUND.get().front.is_null());
+        unsafe {
+            DestroyWindow(menu);
+            DestroyWindow(sender);
         }
     }
 

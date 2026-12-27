@@ -449,10 +449,10 @@ impl Menu {
             && items.is_empty() && context.copied.is_none()
         {
             format!("已复制文字  {} 字", text.chars().count())
-        } else if actions
-            .iter()
-            .all(|a| matches!(a.group, Group::Clipboard | Group::Window | Group::Lan))
-            && let Some(target) = &context.copied
+        } else if actions.iter().all(|a| {
+            matches!(a.group, Group::Clipboard | Group::Window)
+                || (a.group == Group::Lan && items.is_empty())
+        }) && let Some(target) = &context.copied
         {
             target.title().to_owned()
         } else {
@@ -1061,6 +1061,31 @@ mod tests {
                 .any(|r| r.action.searches_folder() && r.action.group == Group::Navigate)
         );
         assert!(menu.rows.iter().any(|r| r.action.searches_clipboard_folder() && r.action.group == Group::Clipboard));
+    }
+
+    #[test]
+    fn lan_menu_prefers_selected_file_over_clipboard_url() {
+        use crate::mouse_actions::{actions, selection::Item};
+        let ctx = Context {
+            items: vec![Item {
+                path: r"C:\demo\file.txt".into(),
+                directory: false,
+            }],
+            copied: Target::parse("https://example.org/"),
+            ..Default::default()
+        };
+        let actions = actions::enabled(&Default::default())
+            .into_iter()
+            .filter(|a| matches!(a.group, Group::Clipboard | Group::Lan) && (a.available)(&ctx))
+            .collect();
+        let menu = Menu::new(ctx, actions, 96);
+        assert_eq!(menu.title, "已选中文件 1 个");
+        let clipboard_only = actions::enabled(&Default::default())
+            .into_iter()
+            .filter(|a| a.group == Group::Clipboard && (a.available)(&menu.context))
+            .collect();
+        let menu = Menu::new(menu.context, clipboard_only, 96);
+        assert_eq!(menu.title, "已复制网页链接");
     }
 
     #[test]

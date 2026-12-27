@@ -39,6 +39,7 @@ pub(super) enum Event {
     Interfaces(Vec<Ipv4Addr>),
     Failed(String),
     Found(Target),
+    Verified(Target),
     Added(Result<Batch, String>),
     Sending(SocketAddr, String),
     Sent(SocketAddr, Result<String, String>),
@@ -46,7 +47,7 @@ pub(super) enum Event {
     Dismiss(String),
     Progress(String, IpAddr, String),
     Received(String, IpAddr, PathBuf),
-    Message(IpAddr, String, bool),
+    Message(IpAddr, String, bool, Option<PathBuf>),
 }
 #[derive(Clone, Debug)]
 pub(super) struct Target {
@@ -67,6 +68,13 @@ pub(super) struct Info {
     pub download: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub announce: bool,
+    // LocalSend v2 没有区分发现回调与接收端口的字段，PanTools 之间跳过仅发送的窗口。
+    #[serde(
+        rename = "panToolsSendOnly",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub send_only: bool,
 }
 impl Info {
     fn target(&self, ip: IpAddr) -> Option<Target> {
@@ -102,11 +110,8 @@ impl Local {
             alias: "PanTools".into(),
             version: "2.2".into(),
             device_type: Some("desktop".into()),
-            fingerprint: if cfg.https {
-                key.id.clone()
-            } else {
-                tls::token()
-            },
+            fingerprint: key.id.clone(),
+            send_only: !receive,
             port,
             protocol: if cfg.https { "https" } else { "http" }.into(),
             download: false,
@@ -126,6 +131,16 @@ impl Local {
     }
 }
 
+thread_local! {
+    static RETIRED: std::cell::RefCell<Vec<thread::JoinHandle<()>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn finish_shutdown() {
+    for worker in RETIRED.take() {
+        let _ = worker.join();
+    }
+}
+
 pub(super) struct Worker {
     pub events: mpsc::Receiver<Event>,
     pub tx: Events,
@@ -133,7 +148,8 @@ pub(super) struct Worker {
     pub local: Arc<Local>,
     refresh: Arc<tokio::sync::Notify>,
     pub transfers: tokio_util::task::TaskTracker,
-    stop: CancellationToken,
+    pub stop: CancellationToken,
+    released: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Worker {
@@ -160,6 +176,7 @@ impl Worker {
         let pending = transfers.clone();
         let refresh = Arc::new(tokio::sync::Notify::new());
         let (done, scan, node) = (stop.clone(), refresh.clone(), local.clone());
+        let (release, released) = mpsc::channel();
         let thread = thread::Builder::new().name("lan-transfer".into()).spawn(move || {
             rt.block_on(async move {
                 let run = async {
@@ -186,8 +203,11 @@ impl Worker {
                     }
                 }
             });
+            // 监听器已释放。Runtime 仍可能等待磁盘读写或 PNG 编码完成。
+            let _ = release.send(());
         }).map_err(|e| e.to_string())?;
         Ok(Self {
+            released,
             events,
             tx,
             handle,
@@ -198,6 +218,20 @@ impl Worker {
             thread: Some(thread),
         })
     }
+    pub fn retire(&mut self) {
+        self.stop.cancel();
+        if let Some(worker) = self.thread.take() {
+            if self.local.receiver.is_some() {
+                // 允许立即重开同一接收端口，慢盘任务不会无限阻塞消息线程。
+                let _ = self.released.recv_timeout(Duration::from_millis(40));
+            }
+            RETIRED.with_borrow_mut(|workers| {
+                workers.retain(|w| !w.is_finished());
+                workers.push(worker);
+            });
+        }
+    }
+
     pub fn refresh(&self) {
         self.refresh.notify_one()
     }
@@ -274,6 +308,27 @@ async fn discover(
     }
 }
 
+async fn multicast(udp: &UdpSocket, ips: &[Ipv4Addr], port: u16, data: &[u8]) {
+    for ip in ips {
+        // 同一线程的多个发现任务共用套接字，切换网卡与发送之间不让出执行权。
+        if udp.writable().await.is_ok()
+            && socket2::SockRef::from(udp).set_multicast_if_v4(ip).is_ok()
+        {
+            let _ = udp.try_send_to(data, (GROUP, port).into());
+        }
+    }
+}
+
+async fn discovery_fallback(local: &Local, target: &Target) -> Option<Vec<u8>> {
+    if local.receiver.is_none() || send::register(local, target).await.is_ok() {
+        return None;
+    }
+    // 回退公告必须显式关闭 announce，避免其他设备再次尝试反向注册。
+    let mut reply = serde_json::json!(local.info);
+    reply["announce"] = false.into();
+    Some(reply.to_string().into_bytes())
+}
+
 async fn listen_multicast(local: &Arc<Local>, port: u16, ips: &[Ipv4Addr]) {
     let udp = (|| -> std::io::Result<_> {
         use socket2::*;
@@ -297,6 +352,8 @@ async fn listen_multicast(local: &Arc<Local>, port: u16, ips: &[Ipv4Addr]) {
         sleep(Duration::from_secs(10)).await;
         return;
     };
+    let udp = Arc::new(udp);
+    let interfaces: Arc<[Ipv4Addr]> = ips.into();
     let mut info = local.info.clone();
     info.announce = true;
     let data = serde_json::to_vec(&info).unwrap();
@@ -309,11 +366,7 @@ async fn listen_multicast(local: &Arc<Local>, port: u16, ips: &[Ipv4Addr]) {
     loop {
         let packet = tokio::select! {
             _ = &mut next, if armed => {
-                for ip in ips {
-                    if socket2::SockRef::from(&udp).set_multicast_if_v4(ip).is_ok() {
-                        let _ = udp.send_to(&data, (GROUP,port)).await;
-                    }
-                }
+                multicast(&udp, ips, port, &data).await;
                 if let Some(ms) = delays.next() {
                     next.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ms));
                 } else {
@@ -342,18 +395,24 @@ async fn listen_multicast(local: &Arc<Local>, port: u16, ips: &[Ipv4Addr]) {
         let Some(target) = msg.target(src.ip()) else {
             continue;
         };
+        if local.receiver.is_none() {
+            if !msg.send_only {
+                local.found(target);
+            }
+            continue;
+        }
         if !msg.announce {
-            local.found(target);
             continue;
         }
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
         let local = local.clone();
+        let (udp, interfaces) = (udp.clone(), interfaces.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            if let Ok(peer) = send::register(&local, target).await {
-                local.found(peer)
+            if let Some(reply) = discovery_fallback(&local, &target).await {
+                multicast(&udp, &interfaces, port, &reply).await;
             }
         });
     }
@@ -449,16 +508,22 @@ async fn route(
 ) -> Result<Reply, u16> {
     let path = req.uri().path().strip_prefix(API).ok_or(404u16)?;
     match (req.method().as_str(), path) {
-        ("GET", "info") => {}
+        ("GET", "info") if local.receiver.is_some() => {}
         ("POST", "register") => {
             let info: Info = json(req.into_body()).await?;
             if cert.is_some_and(|s| !s.eq_ignore_ascii_case(&info.fingerprint)) {
                 return Err(403);
             }
-            if let Some(t) = info.target(ip)
-                && info.fingerprint != local.info.fingerprint
-            {
-                local.found(t)
+            if local.receiver.is_none() {
+                if !info.send_only
+                    && info.fingerprint != local.info.fingerprint
+                    && let Some(t) = info.target(ip)
+                {
+                    local.found(t)
+                }
+                // LocalSend 1.19 只把 200 和设备信息视为注册成功。发送窗只收录对端，
+                // 返回空回执，避免对方将本机临时回调端口当作接收端口。
+                return Ok(reply(204, serde_json::Value::Null));
             }
         }
         ("POST", "prepare-upload" | "upload" | "cancel") if local.receiver.is_some() => {
@@ -467,4 +532,33 @@ async fn route(
         _ => return Err(404),
     }
     Ok(reply(200, serde_json::json!(local.info)))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_receiver_falls_back_when_tcp_registration_fails() {
+    let cfg = Settings {
+        port: 53317,
+        https: true,
+        auto: false,
+        dir: PathBuf::from(env!("OUT_DIR")),
+    };
+    let (tx, _) = mpsc::channel();
+    let sender = Local::new(&cfg, 60123, false, tx.clone()).unwrap();
+    let receiver = Local::new(&cfg, cfg.port, true, tx).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target {
+        addr: listener.local_addr().unwrap(),
+        https: false,
+        pin: None,
+    };
+    assert!(discovery_fallback(&sender, &target).await.is_none());
+    let (reply, _) = tokio::join!(discovery_fallback(&receiver, &target), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(socket);
+    });
+    let json: serde_json::Value = serde_json::from_slice(&reply.unwrap()).unwrap();
+    assert_eq!(json["announce"], false);
+    assert_eq!(json["port"], cfg.port);
+    assert_eq!(json["fingerprint"], receiver.key.id);
+    assert!(json.get("panToolsSendOnly").is_none());
 }

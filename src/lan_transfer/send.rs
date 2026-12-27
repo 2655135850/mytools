@@ -82,14 +82,14 @@ impl Drop for Connection {
     }
 }
 
-async fn post(
+async fn request(
     local: &Local,
     target: &Target,
     path: &str,
     body: Body,
     len: u64,
 ) -> Result<(Value, Option<String>), String> {
-    if target.https && target.pin.is_none() && path != "register" {
+    if target.https && target.pin.is_none() && path != "info" {
         return Err("未验证对方指纹".into());
     }
     let (io, pin) = timeout(Duration::from_secs(5), connect(local, target))
@@ -101,19 +101,24 @@ async fn post(
     let _connection = Connection(tokio::spawn(async move {
         let _ = conn.await;
     }));
-    let req = Request::post(format!("{API}{path}"))
-        .header("Host", target.addr.to_string())
-        .header(
-            "Content-Type",
-            if path.starts_with("upload?") {
-                "application/octet-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .header("Content-Length", len)
-        .body(body)
-        .map_err(|_| "无效的请求")?;
+    let uri = format!("{API}{path}");
+    let req = if path == "info" {
+        Request::get(uri)
+    } else {
+        Request::post(uri)
+    }
+    .header("Host", target.addr.to_string())
+    .header(
+        "Content-Type",
+        if path.starts_with("upload?") {
+            "application/octet-stream"
+        } else {
+            "application/json"
+        },
+    )
+    .header("Content-Length", len)
+    .body(body)
+    .map_err(|_| "无效的请求")?;
     let res = client
         .send_request(req)
         .await
@@ -151,25 +156,29 @@ async fn metadata(
     let n = data.len() as u64;
     timeout(
         Duration::from_secs(seconds),
-        post(local, t, path, full(data), n),
+        request(local, t, path, full(data), n),
     )
     .await
     .map_err(|_| "连接超时")?
 }
-fn advertised(local: &Local, t: &Target) -> Value {
-    let mut info = local.info.clone();
-    if t.https {
-        info.fingerprint = local.key.id.clone()
-    }
-    json!(info)
+pub(super) async fn register(local: &Local, target: &Target) -> Result<(), String> {
+    metadata(local, target, "register", json!(local.info), 5).await?;
+    Ok(())
 }
-pub(super) async fn register(local: &Local, mut target: Target) -> Result<Target, String> {
-    let (obj, pin) = metadata(local, &target, "register", advertised(local, &target), 5).await?;
+
+// 手动输入的地址只查询接收端信息，不把本机发现回调端口注册到对端。
+async fn probe(local: &Local, mut target: Target) -> Result<Target, String> {
+    let (obj, pin) = timeout(
+        Duration::from_secs(5),
+        request(local, &target, "info", full(Bytes::new()), 0),
+    )
+    .await
+    .map_err(|_| "连接超时")??;
     let fp = obj["fingerprint"]
         .as_str()
         .ok_or("对方不是 LocalSend 设备")?;
     if pin.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(fp)) {
-        return Err("注册指纹不匹配".into());
+        return Err("设备信息与证书指纹不匹配".into());
     }
     target.pin = pin;
     Ok(target)
@@ -197,7 +206,10 @@ pub(super) async fn transfer(
     let mut session = None;
     let run = async {
         if target.pin.is_none() {
-            target = register(&local, target.clone()).await?
+            target = probe(&local, target.clone()).await?;
+            if target.https {
+                let _ = local.events.send(Event::Verified(target.clone()));
+            }
         }
         let files: BTreeMap<_, _> = batch.items.iter().map(|x| (&x.meta.id, &x.meta)).collect();
         let _ = local
@@ -207,7 +219,7 @@ pub(super) async fn transfer(
             &local,
             &target,
             "prepare-upload",
-            json!({"info":advertised(&local,&target),"files":files}),
+            json!({"info":local.info,"files":files}),
             300,
         )
         .await?;
@@ -252,7 +264,7 @@ pub(super) async fn transfer(
                 Frame::data(bytes)
             });
             let body = StreamBody::new(stream).boxed_unsync();
-            let upload = post(&local, &target, &path, body, len);
+            let upload = request(&local, &target, &path, body, len);
             tokio::pin!(upload);
             let mut previous = counter.load(Ordering::Relaxed);
             let mut changed = Instant::now();
@@ -295,7 +307,7 @@ pub(super) async fn transfer(
         let path = format!("cancel?sessionId={sid}");
         let _ = timeout(
             Duration::from_secs(2),
-            post(&local, &target, &path, full(Bytes::new()), 0),
+            request(&local, &target, &path, full(Bytes::new()), 0),
         )
         .await;
     }

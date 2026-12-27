@@ -65,6 +65,27 @@ impl Receiver {
     }
 }
 type Reply = Result<Response<Full<Bytes>>, u16>;
+fn decode_query(value: &str) -> Result<String, u16> {
+    let mut data = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        data.push(match b {
+            b'%' => {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|c| (c as char).to_digit(16))
+                        .ok_or(400u16)
+                };
+                (digit()? * 16 + digit()?) as u8
+            }
+            b'+' => b' ',
+            _ => b,
+        });
+    }
+    String::from_utf8(data).map_err(|_| 400)
+}
+
 pub(super) async fn request(
     req: Request<Incoming>,
     local: Arc<Local>,
@@ -76,14 +97,17 @@ pub(super) async fn request(
         let payload: Prepare = net::json(req.into_body()).await?;
         return prepare(&local, rx, ip, cert, payload).await;
     }
-    let args: BTreeMap<_, _> = req
-        .uri()
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .collect();
-    let id = args.get("sessionId").ok_or(400u16)?.to_string();
+    let mut args = BTreeMap::new();
+    for pair in req.uri().query().unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').ok_or(400u16)?;
+        if args
+            .insert(decode_query(name)?, decode_query(value)?)
+            .is_some()
+        {
+            return Err(400);
+        }
+    }
+    let id = args.remove("sessionId").ok_or(400u16)?;
     let (file, cancel) = {
         let mut slot = rx.session.lock().unwrap();
         let session = slot.as_mut().filter(|s| s.id == id).ok_or(409u16)?;
@@ -98,8 +122,8 @@ pub(super) async fn request(
                 .send(Event::Progress(id, ip, "对方已取消".into()));
             return Ok(reply(200, Value::Null));
         }
-        let fid = *args.get("fileId").ok_or(400u16)?;
-        let token = *args.get("token").ok_or(400u16)?;
+        let fid = args.get("fileId").ok_or(400u16)?;
+        let token = args.get("token").ok_or(400u16)?;
         if !session
             .waiting
             .get(fid)
@@ -238,24 +262,30 @@ async fn prepare(
         {
             return Err(422);
         }
-        if auto {
+        let saved = if auto {
             let dir = rx.cfg.dir.clone();
             let content = text.to_owned();
-            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                use std::io::Write;
-                let (part, mut file) = Partial::create(&dir, "消息.txt")?;
-                file.write_all(content.as_bytes())?;
-                drop(file);
-                part.finish()?;
-                Ok(())
-            })
-            .await
-            .map_err(|_| 500u16)?
-            .map_err(|_| 500u16)?;
-        }
-        let _ = local
-            .events
-            .send(Event::Message(ip, text.into(), decision == Decision::Copy));
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Write;
+                    let (part, mut file) = Partial::create(&dir, "消息.txt")?;
+                    file.write_all(content.as_bytes())?;
+                    drop(file);
+                    part.finish()
+                })
+                .await
+                .map_err(|_| 500u16)?
+                .map_err(|_| 500u16)?,
+            )
+        } else {
+            None
+        };
+        let _ = local.events.send(Event::Message(
+            ip,
+            text.into(),
+            decision == Decision::Copy,
+            saved,
+        ));
         return Ok(reply(204, Value::Null));
     }
     let mut waiting = BTreeMap::new();

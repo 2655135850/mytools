@@ -1,4 +1,4 @@
-//! LocalSend 以自签名证书的 DER 指纹标识设备。未获知对方指纹时，HTTPS 客户端只能先注册。
+//! LocalSend 以自签名证书的 DER 指纹标识设备。未获知对方指纹时，HTTPS 客户端只能先查询设备信息。
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
