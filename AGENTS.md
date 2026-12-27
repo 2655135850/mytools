@@ -46,59 +46,74 @@
 
 ### 仓库与当前状态
 
-- PanTools 为单个 Git 仓库（默认分支 `master`）。根目录的 `Cargo.toml` 定义 Rust 包 `pantools` 和唯一的二进制目标 `PanTools`，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
-- 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。[待办管理](docs/09-todo/01-tasks.md)支持从文字和图片创建草稿，通过托盘发送到期通知。
+- PanTools 为单个 Git 仓库（默认分支 `master`）。Windows 工程的 [windows/Cargo.toml](windows/Cargo.toml) 定义 Rust 包 `pantools` 和唯一的二进制目标 `PanTools`，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
+- `core/` 和 `linux/` 目前只有目录占位，尚无独立构建入口。局域网传输、AI、待办和文件搜索的实现仍在 `windows/src/`。后续提取公共逻辑时，将平台 API 和窗口交互留在对应平台目录，并核对各平台调用方。
+- Windows 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。[待办管理](docs/09-todo/01-tasks.md)支持从文字和图片创建草稿，通过托盘发送到期通知。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
 ### 目录分工
 
 | 相对路径 | 角色 | 源码入口 / 状态 |
 | --- | --- | --- |
-| `Cargo.toml`、`.cargo/config.toml` | Rust 单 `.exe` 工程清单与 `windows-gnu` 自包含链接配置 | 已初始化 |
-| `src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [src/main.rs](src/main.rs) · `main` |
-| `src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [src/app/mod.rs](src/app/mod.rs) · `run`, `build_registry` |
-| `src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [src/screenshot/mod.rs](src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
-| `src/mouse_actions/` | 鼠标快捷操作（窗口置顶、选词、文件选择、剪贴板图片与地址导航） | [src/mouse_actions/mod.rs](src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
-| `src/ai/` | 服务商、模型列表、密钥、识别翻译与结果对照窗口 | [src/ai/mod.rs](src/ai/mod.rs) · `Assistant`, `submit` |
-| `src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [src/clipboard_history/mod.rs](src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
-| `src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [src/file_search/mod.rs](src/file_search/mod.rs) · `FileSearch`, `shutdown` |
-| `src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [src/memory_cleaner/mod.rs](src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
-| `src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [src/todo/mod.rs](src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
-| `src/lan_transfer/` | 局域网按 IP 批量发送、LocalSend 发现与按需接收 | [src/lan_transfer/mod.rs](src/lan_transfer/mod.rs) · `LanTransfer`, `capture_selection`, `shutdown` |
+| `core/` | 公共业务逻辑，按 `lan_transfer/`、`ai/`、`todo/`、`file_search/` 分目录 | 预留 |
+| `windows/` | Windows 原生实现，包含 `Cargo.toml`、`Cargo.lock` 与 `src/` | [工程清单](windows/Cargo.toml) |
+| `linux/` | Ubuntu 原生实现 | 预留 |
+| `.cargo/config.toml` | 项目内构建目录、临时目录与 `windows-gnu` 自包含链接配置 | 已配置 |
+| `windows/src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [windows/src/main.rs](windows/src/main.rs) · `main` |
+| `windows/src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [windows/src/app/mod.rs](windows/src/app/mod.rs) · `run`, `build_registry` |
+| `windows/src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [windows/src/screenshot/mod.rs](windows/src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
+| `windows/src/mouse_actions/` | 鼠标快捷操作（窗口置顶、选词、文件选择、剪贴板图片与地址导航） | [windows/src/mouse_actions/mod.rs](windows/src/mouse_actions/mod.rs) · `MouseActions`, `close_if_active` |
+| `windows/src/ai/` | 服务商、模型列表、密钥、识别翻译与结果对照窗口 | [windows/src/ai/mod.rs](windows/src/ai/mod.rs) · `Assistant`, `submit` |
+| `windows/src/clipboard_history/` | 剪贴板监听、内存历史和重新复制 | [windows/src/clipboard_history/mod.rs](windows/src/clipboard_history/mod.rs) · `ClipboardHistory`, `configure` |
+| `windows/src/file_search/` | 文件搜索、内存索引、目录变更监听与结果窗口 | [windows/src/file_search/mod.rs](windows/src/file_search/mod.rs) · `FileSearch`, `shutdown` |
+| `windows/src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [windows/src/memory_cleaner/mod.rs](windows/src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
+| `windows/src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [windows/src/todo/mod.rs](windows/src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
+| `windows/src/lan_transfer/` | 局域网按 IP 批量发送、LocalSend 发现与按需接收 | [windows/src/lan_transfer/mod.rs](windows/src/lan_transfer/mod.rs) · `LanTransfer`, `capture_selection`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | Git 忽略，见[构建与验证](docs/01-development/01-build.md) |
 
-各工具均实现 `src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和资源清理。
+`windows/docs/07-file-search/.gitkeep` 仅供[文件搜索测试](windows/src/file_search/window.rs)读取非空目录。项目说明统一放在根目录的 `docs/`。
+
+Windows 各工具均实现 `windows/src/app/module.rs` 中的 `ToolModule`，由主体程序的 `build_registry` 注册。修改模块契约或注册、启动与退出流程时，同步核对各工具的实现和资源清理。
 
 ### 硬性开发约束
 
 - **开发阶段无需向后兼容**。本条优先于上方 PanKit 通用规范中的旧数据兼容性检查。接口、配置和数据格式以当前版本需求为准，变更时同步更新当前调用方、测试和文档。确认废弃的配置字段可以移除，保留仍在使用的设置。仅在确有必要时再与用户确认适配范围，默认不保留旧接口、不写迁移逻辑或旧版本兼容性测试。
 - **研发阶段不安装程序**。源码、可执行文件、构建缓存和验证产物都必须留在项目内。不得把程序复制到项目外、创建外部启动入口或在开发、验证或打包时注册开机自启。开机自启动默认关闭，仅允许用户在本体设置中主动开启并保存后登记当前用户的普通登录启动项。不要为了绕过权限问题把构建目录移到用户目录或修改系统环境。
-- **用户数据**。所有入口通过 Windows 已知文件夹 `FOLDERID_Profile` 定位当前用户的 `%USERPROFILE%\.PanTools\`，在该目录原子保存 `config.json` 和 `tasks.json`。不按 EXE 或工作目录定位，不自动删除旧数据。设置窗的两个入口打开同一目录并选中对应文件，文件尚未创建时只打开目录。只允许个人配置和数据外置，禁止纳入 Git 或包内。截图等导出沿用用户指定位置，默认保存在系统「图片」目录下的 `PanTools` 子目录。
-- **技术栈与形态**：使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能；目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
-- **严格模块目录管理**：严格遵守“一个模块一个目录”。主体程序位于 `src/app/`，其余工具模块统一与 `app` 同级放在 `src/<模块名>/`。除单 crate 必需的 `src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
+- **Windows 用户数据**。所有入口通过 Windows 已知文件夹 `FOLDERID_Profile` 定位当前用户的 `%USERPROFILE%\.PanTools\`，在该目录原子保存 `config.json` 和 `tasks.json`。不按 EXE 或工作目录定位，不自动删除旧数据。设置窗的两个入口打开同一目录并选中对应文件，文件尚未创建时只打开目录。只允许个人配置和数据外置，禁止纳入 Git 或包内。截图等导出沿用用户指定位置，默认保存在系统「图片」目录下的 `PanTools` 子目录。
+- **Windows 技术栈与形态**。使用纯 Rust + Windows 原生 API（`windows-sys` 自绘极简风）编写 Windows 个人专属一体化效率工具，追求高性能。目标交付为单个 `.exe` 可执行文件，单进程源码直调，不做插件系统，不引入多进程/多 IPC 架构。
+- **严格模块目录管理**。严格遵守“一个模块一个目录”。Windows 主体程序位于 `windows/src/app/`，其余工具模块统一与 `app` 同级放在 `windows/src/<模块名>/`。除单 crate 必需的 `windows/src/main.rs` 根入口外，绝对禁止出现无目录归属的散乱程序文件。
 - **范围边界**。当前工具模块以目录分工表为准。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
-- **敏感数据**。密钥由 Windows 当前用户 DPAPI 加密后写入唯一配置。不得在仓库、日志或测试中写入真实密钥。只有显式选择在线操作时才发送对应内容，剪贴板历史仅在内存中保留。
-- **统一设置界面**。本体设置与各工具配置共用同一套配置窗口引擎（`src/app/ui/config_window.rs`）。
+- **敏感数据**。Windows 端使用当前用户的 DPAPI 加密密钥，再写入唯一配置。不得在仓库、日志或测试中写入真实密钥。只有显式选择在线操作时才发送对应内容，剪贴板历史仅在内存中保留。
+- **Windows 统一设置界面**。本体设置与各工具配置共用同一套配置窗口引擎（`windows/src/app/ui/config_window.rs`）。
 
-### 构建与验证
+### Ubuntu 远程研发与测试红线
 
-所有命令均在项目根目录（`c:\Users\SGKJ\Desktop\Pan_Work\Temp\mytools`）执行；`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
+- **指定主机**。Ubuntu 研发和测试通过 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `pan-virtual-machine`），不使用 WSL。Windows 工程仍在本机构建。`linux/` 当前没有可执行的构建或测试命令。
+- **连接与凭据**。沿用本机 OpenSSH 配置和 `known_hosts` 校验。自动连接时，用当前 Windows 用户的凭据管理器读取普通凭据 `PanTools/SSH/pan@192.168.106.128:22`（`CredReadW`），仅在内存中交给 SSH 客户端。本机可用 Python Paramiko，须加载已知主机并拒绝未知主机。不得把密码写入仓库、日志、命令行参数或远端文件。
+- **连接失败**。立即停止远端操作，说明错误并提醒用户核对或更换 IP。认证失败或主机指纹不符时说明具体原因，禁止跳过校验、自动改信新指纹、扫描或改连其他地址。更换 IP 后先核实主机身份，再使用匹配该地址的凭据。
+- **唯一允许写入的远端目录**为 `/home/pan/Pan_Work/PanTools` 及其子目录。上传、同步、解压、构建、测试、缓存、临时文件、日志和清理均受此限制。禁止先传至主目录、`/tmp` 等位置再移动，禁止在目录外安装、写入或删除任何项目文件。不得修改远端 SSH 配置或借助提权绕过限制。
+- **每次传输或执行前**先核对用户、主机名和指定根目录的物理路径。远程命令须先 `cd -P /home/pan/Pan_Work/PanTools`，确认 `pwd -P` 与指定路径完全一致后才能继续。SFTP 等独立连接须单独核验目标路径。逐项检查实际目标和已有父目录，按路径组件判断归属，拒绝 `..`、符号链接越界、同名前缀目录和指向目录外的解压条目。目录不存在、校验失败或无法保证写入范围时，停止并报告，不得回退到默认工作目录。
+- **传输与清理范围**。按任务逐项选择必要文件，将构建输出、依赖缓存和临时目录显式设在指定根目录内。保留已有用户文件，不做整目录镜像删除。清理仅限本次产生且已核对路径的文件。
 
-项目的 `.cargo/config.toml` 将 Cargo 产物放入 `target\build\`。构建和清理前核对 `cargo metadata` 返回的 `target_directory` 和 `build_directory`，确保两者均指向该目录。测试临时文件也放在 `target\` 内，测试结束后清理本次创建的文件。
+### Windows 构建与验证
 
-构建需要 MinGW GCC、`ar` 和 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
+以下命令均在仓库根目录执行，通过 `--manifest-path windows/Cargo.toml` 选择 Windows 工程。`.cargo/config.toml` 已为 `x86_64-pc-windows-gnu` 开启 `-C link-self-contained=yes` 以避免与系统外部 GCC 冲突。详细说明见 [构建与验证](docs/01-development/01-build.md)。
 
-1. 运行 `cargo check` 检查类型。
-2. 运行 `cargo test`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
-3. 运行 `cargo build` 构建调试版。成功后按[编译与运行](README.md#编译与运行)使用 `Move-Item` 将 `target\build\debug\PanTools.exe` 移至 `target\PanTools.exe`。
+项目的 `.cargo/config.toml` 将 Cargo 产物放入 `target\build\`。构建和清理前核对 `cargo metadata --manifest-path windows/Cargo.toml --no-deps --format-version 1` 返回的 `target_directory` 和 `build_directory`，确保两者均指向该目录。测试临时文件也放在 `target\` 内，测试结束后清理本次创建的文件。
 
-### 单版本目录与打包规范
+构建需要 MinGW GCC、`ar` 和 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](windows/src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
+
+1. 运行 `cargo check --manifest-path windows/Cargo.toml` 检查类型。
+2. 运行 `cargo test --manifest-path windows/Cargo.toml`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
+3. 运行 `cargo build --manifest-path windows/Cargo.toml` 构建调试版。成功后按[编译与运行](README.md#编译与运行)使用 `Move-Item` 将 `target\build\debug\PanTools.exe` 移至 `target\PanTools.exe`。
+
+### Windows 单版本目录与打包规范
 
 1. **单一入口**。研发只从 `target\PanTools.exe` 启动，不从 Cargo 中间目录启动程序，不另建快捷方式或备份版本。
 2. **更新与清理**。替换前核对进程路径并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。清理 Cargo 缓存只针对 `target\build\`，禁止整体删除 `target\`。
 3. **打包只生成免安装 EXE**。日常研发默认不打包。工程没有安装版、正式版或自动发布流程。用户要求打包时，仅以当前代码构建可独立运行的单文件。打包禁止创建系统启动项、计划任务、安装记录或项目外程序副本。
-4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --release --locked`。`release` 只是优化构建参数。成功后仅复制 `target\build\release\PanTools.exe` 到 `target\package\PanTools.exe`，核对哈希、嵌入图标和目录内容。重复打包保留已有用户文件，个人配置、待办、凭据和构建缓存都不随 EXE 打包。打包不替换 `target\PanTools.exe`，不自动运行程序或写入用户配置。
+4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --manifest-path windows/Cargo.toml --release --locked`。`release` 只是优化构建参数。成功后仅复制 `target\build\release\PanTools.exe` 到 `target\package\PanTools.exe`，核对哈希、嵌入图标和目录内容。重复打包保留已有用户文件，个人配置、待办、凭据和构建缓存都不随 EXE 打包。打包不替换 `target\PanTools.exe`，不自动运行程序或写入用户配置。
 
 ## 技能索引
 

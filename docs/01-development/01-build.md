@@ -12,10 +12,10 @@
 
 ## 2. 常用命令
 
-在项目根目录打开 PowerShell。构建、打包和清理前，先核对实际输出目录以及运行中的程序路径。
+在仓库根目录打开 PowerShell。Windows 工程清单位于 [windows/Cargo.toml](../../windows/Cargo.toml)，下列路径均相对于仓库根目录。构建、打包和清理前，先核对实际输出目录以及运行中的程序路径。
 
 ```powershell
-cargo metadata --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
+cargo metadata --manifest-path windows/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
 Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
 ```
 
@@ -23,16 +23,16 @@ Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
 
 ```powershell
 # 静态类型检查
-cargo check
+cargo check --manifest-path windows/Cargo.toml
 
 # 检查配置、触发、文件操作筛选、菜单定位、识框、标注编辑、PNG 导出、滚动拼接和局域网回环传输等行为
-cargo test
+cargo test --manifest-path windows/Cargo.toml
 
 # 本机已安装当前用户及简体中文 OCR 语言包时，同时运行 Windows 系统识别测试
-cargo test -- --include-ignored
+cargo test --manifest-path windows/Cargo.toml -- --include-ignored
 
 # 调试构建（在 Cargo 构建目录的 debug 子目录生成 PanTools.exe）
-cargo build
+cargo build --manifest-path windows/Cargo.toml
 ```
 
 Rust 包名为 `pantools`，二进制目标为 `PanTools`。调试构建成功后，按[编译与运行](../../README.md#编译与运行)使用 `Move-Item` 将 `target\build\debug\PanTools.exe` 移到 `target\PanTools.exe`，同名替换旧版本。失败时保留原入口。日常研发默认不打包。
@@ -44,7 +44,7 @@ Rust 包名为 `pantools`，二进制目标为 `PanTools`。调试构建成功�
 在项目根目录的 PowerShell 中执行。`release` 表示 Cargo 优化构建。打包只复制 EXE，完成后核对 SHA-256。
 
 ```powershell
-cargo build --release --locked
+cargo build --manifest-path windows/Cargo.toml --release --locked
 if ($LASTEXITCODE -ne 0) { throw '构建失败，保留旧文件' }
 $source = '.\target\build\release\PanTools.exe'
 $package = '.\target\package\PanTools.exe'
@@ -56,7 +56,7 @@ if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $pac
 Get-ChildItem -LiteralPath .\target\package -Force
 ```
 
-验证本次只向打包目录写入 `target\package\PanTools.exe`，没有替换研发入口 `target\PanTools.exe` 或覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
+验证本次只向打包目录写入 `target\package\PanTools.exe`，没有替换研发入口 `target\PanTools.exe` 或覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../windows/src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
 
 只交付 `target\package\PanTools.exe`。构建缓存、个人配置、加密密钥和待办原文均不随程序分发。打包不启动程序、不安装、不注册启动项。
 
@@ -66,7 +66,7 @@ Get-ChildItem -LiteralPath .\target\package -Force
 
 项目根目录只使用 `target\` 存放构建产物。[`.cargo/config.toml`](../../.cargo/config.toml) 指定 `target\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
 
-测试临时目录也放在 `target\` 内，测试结束后只清理本次生成的临时文件。确认 Cargo 的两个目录均为 `target\build\` 后，可按需运行 `cargo clean` 清理缓存。保留研发入口和已有打包产物，禁止整体删除 `target\`。
+测试临时目录也放在 `target\` 内，测试结束后只清理本次生成的临时文件。确认 Cargo 的两个目录均为 `target\build\` 后，可按需运行 `cargo clean --manifest-path windows/Cargo.toml` 清理缓存。保留研发入口和已有打包产物，禁止整体删除 `target\`。
 
 ### 核对用户目录和登录启动
 
@@ -80,6 +80,6 @@ Get-ChildItem -LiteralPath .\target\package -Force
 
 ## 4. 运行与调试注意事项
 
-- 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`。运行 `PanTools.exe` 时不会弹出控制台黑窗，执行 `cargo test` 时仍正常输出测试日志。
+- 程序使用 `#![cfg_attr(not(test), windows_subsystem = "windows")]`。运行 `PanTools.exe` 时不会弹出控制台黑窗，执行 `cargo test --manifest-path windows/Cargo.toml` 时仍正常输出测试日志。
 - 更新入口时若遇到 `拒绝访问 (os error 5)`，先检查 `target\PanTools.exe` 是否仍在运行。右键托盘选择「退出 PanTools」后再替换。
-- 使用 `cargo test --locked -- --include-ignored` 检查快捷键、原子保存、启动与托盘逻辑以及已安装的 OCR 语言包。
+- 使用 `cargo test --manifest-path windows/Cargo.toml --locked -- --include-ignored` 检查快捷键、原子保存、启动与托盘逻辑以及已安装的 OCR 语言包。

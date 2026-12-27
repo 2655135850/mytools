@@ -1,6 +1,6 @@
 # 03 - 截图工具模块（screenshot）
 
-源码入口：[mod.rs](../../src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active`；自动识框：[detect.rs](../../src/screenshot/detect.rs) · `RectDetector`；选区覆盖层：[overlay.rs](../../src/screenshot/overlay.rs) · `start_capture`, `close_capture`。
+源码入口：[mod.rs](../../windows/src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active`；自动识框：[detect.rs](../../windows/src/screenshot/detect.rs) · `RectDetector`；选区覆盖层：[overlay.rs](../../windows/src/screenshot/overlay.rs) · `start_capture`, `close_capture`。
 
 ## 文档列表
 

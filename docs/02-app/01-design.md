@@ -1,33 +1,33 @@
 # 主体程序设计与模块接入
 
-`src/app/` 是 `PanTools` 的主体程序目录，负责后台驻留、托盘入口、三套极简窗口、单一配置持久化、全局热键调度以及同级内部工具模块的统一注册与直调。
+`windows/src/app/` 是 `PanTools` 的主体程序目录，负责后台驻留、托盘入口、三套极简窗口、单一配置持久化、全局热键调度以及同级内部工具模块的统一注册与直调。
 
 ## 1. 内部文件分工
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/app/mod.rs` | 单实例命名互斥体、Per-Monitor V2 DPI 初始化、隐藏宿主窗口、动作队列与主消息循环 |
-| `src/app/module.rs` | `ToolModule` 内部模块契约、`SettingSpec`/`SettingValue` 声明式配置元数据、`ModuleRegistry` 检索与快捷启动筛选 |
-| `src/app/config.rs` | 解析 Windows 用户目录、读取 `config.json` 和原子替换保存 |
-| [`src/app/startup.rs`](../../src/app/startup.rs) | 核对当前用户的登录启动项，按用户保存的开关变更启用或关闭 |
-| [`src/app/elevation.rs`](../../src/app/elevation.rs) | 核对当前进程权限，向 Windows 申请以管理员身份启动当前 EXE |
-| `src/app/hotkey.rs` | 统一触发器（键盘组合键 + 鼠标中键/侧键/长按右键）解析、规范化显示与注册管理 |
-| `src/app/mouse_trigger.rs` | 低级鼠标钩子 `WH_MOUSE_LL`（仅存在鼠标触发绑定时按需挂载，支持侧键/中键与右键长按判定） |
-| `src/app/clipboard.rs` | 剪贴板文字、图片和文件快照读取，以及统一的剪贴板写入接口 |
-| [`src/app/build.rs`](../../src/app/build.rs) | 构建时生成 16 至 256 像素的 10 档图标并链接到 EXE，供资源管理器、托盘及设置窗共用 |
-| `src/app/theme.rs` | 极简配色规范、DPI 缩放、ClearType 字体、双缓冲绘制辅助及程序图标资源加载 |
-| `src/app/tray.rs` | 系统托盘图标管理、资源管理器重启恢复（`TaskbarCreated`）、右键菜单、待办提醒与局域网接收通知 |
-| `src/app/ui/main_window.rs` | 固定大小可滚动极简主设置窗（顶部定位搜索、中部工具列表双击进配置、底部 App 本体设置） |
-| `src/app/ui/config_window.rs` | 统一极简配置窗口引擎（App 本体设置与所有内置工具配置共用） |
-| [`src/app/ui/select.rs`](../../src/app/ui/select.rs) | 固定选项共用单列滚动下拉框，供配置窗和 AI 结果窗使用。弹出时保留原窗口焦点，随所属窗口关闭释放 |
-| [快捷启动](../../src/app/ui/quick_launch.rs)、[工具图标](../../src/app/ui/tool_icons.rs) | 快捷启动与主设置窗按模块 ID 共用同一套图标 |
-| [`src/app/ui/popup.rs`](../../src/app/ui/popup.rs) | 统一处理临时窗口的外部点击和失活，最后一个窗口关闭时卸载监听 |
+| `windows/src/app/mod.rs` | 单实例命名互斥体、Per-Monitor V2 DPI 初始化、隐藏宿主窗口、动作队列与主消息循环 |
+| `windows/src/app/module.rs` | `ToolModule` 内部模块契约、`SettingSpec`/`SettingValue` 声明式配置元数据、`ModuleRegistry` 检索与快捷启动筛选 |
+| `windows/src/app/config.rs` | 解析 Windows 用户目录、读取 `config.json` 和原子替换保存 |
+| [`windows/src/app/startup.rs`](../../windows/src/app/startup.rs) | 核对当前用户的登录启动项，按用户保存的开关变更启用或关闭 |
+| [`windows/src/app/elevation.rs`](../../windows/src/app/elevation.rs) | 核对当前进程权限，向 Windows 申请以管理员身份启动当前 EXE |
+| `windows/src/app/hotkey.rs` | 统一触发器（键盘组合键 + 鼠标中键/侧键/长按右键）解析、规范化显示与注册管理 |
+| `windows/src/app/mouse_trigger.rs` | 低级鼠标钩子 `WH_MOUSE_LL`（仅存在鼠标触发绑定时按需挂载，支持侧键/中键与右键长按判定） |
+| `windows/src/app/clipboard.rs` | 剪贴板文字、图片和文件快照读取，以及统一的剪贴板写入接口 |
+| [`windows/src/app/build.rs`](../../windows/src/app/build.rs) | 构建时生成 16 至 256 像素的 10 档图标并链接到 EXE，供资源管理器、托盘及设置窗共用 |
+| `windows/src/app/theme.rs` | 极简配色规范、DPI 缩放、ClearType 字体、双缓冲绘制辅助及程序图标资源加载 |
+| `windows/src/app/tray.rs` | 系统托盘图标管理、资源管理器重启恢复（`TaskbarCreated`）、右键菜单、待办提醒与局域网接收通知 |
+| `windows/src/app/ui/main_window.rs` | 固定大小可滚动极简主设置窗（顶部定位搜索、中部工具列表双击进配置、底部 App 本体设置） |
+| `windows/src/app/ui/config_window.rs` | 统一极简配置窗口引擎（App 本体设置与所有内置工具配置共用） |
+| [`windows/src/app/ui/select.rs`](../../windows/src/app/ui/select.rs) | 固定选项共用单列滚动下拉框，供配置窗和 AI 结果窗使用。弹出时保留原窗口焦点，随所属窗口关闭释放 |
+| [快捷启动](../../windows/src/app/ui/quick_launch.rs)、[工具图标](../../windows/src/app/ui/tool_icons.rs) | 快捷启动与主设置窗按模块 ID 共用同一套图标 |
+| [`windows/src/app/ui/popup.rs`](../../windows/src/app/ui/popup.rs) | 统一处理临时窗口的外部点击和失活，最后一个窗口关闭时卸载监听 |
 
 ## 2. 核心交互闭环
 
 1. **后台常驻与托盘**。确认管理员权限后建立托盘宿主和全局触发。双击托盘按需创建主设置窗，关闭窗口后托盘继续运行。启用「待办管理」时可从托盘右键菜单或点击到期通知打开列表。右键选择「退出 PanTools」会释放全局触发器和托盘图标。
 2. **主设置窗**的逻辑尺寸为 `420 × 560`，按显示器 DPI 缩放。顶部搜索栏筛选内置工具。每行左侧的图标与快捷启动一致，图标右下角的绿点表示已启用，灰点表示已停用。用滚轮滚动、上下键选择，双击图标或文字、按回车均可打开对应配置。底部入口打开 App 本体设置。
-3. **统一配置窗**的工具页使用逻辑尺寸 `450 × 520`。本体页按六行内容调整高度，小屏幕可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text`、可刷新且可手动输入的 [`EditableSelect`](../../src/app/ui/choices.rs)、密钥输入框 `Secret` 和可定位文件的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」及各工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。「鼠标快捷操作」管理菜单触发键，「局域网传输」可单独绑定接收和选中快速发送。保存时校验输入、原子写盘并重新注册触发器。本体设置还提供「开机自启动」「重复启动时打开设置」和两个文件定位入口。
+3. **统一配置窗**的工具页使用逻辑尺寸 `450 × 520`。本体页按六行内容调整高度，小屏幕可滚动。支持 `Toggle`、`Hotkey`、`Select`、`Text`、可刷新且可手动输入的 [`EditableSelect`](../../windows/src/app/ui/choices.rs)、密钥输入框 `Secret` 和可定位文件的 `ReadOnlyPath`。「呼出主界面触发」「快捷启动入口触发」及各工具启动键均可录制键盘组合键或鼠标侧键、中键和长按右键。录制期间暂停全局热键与鼠标钩子并拦截 `Alt+Space` 系统菜单。「鼠标快捷操作」管理菜单触发键，「局域网传输」可单独绑定接收和选中快速发送。保存时校验输入、原子写盘并重新注册触发器。本体设置还提供「开机自启动」「重复启动时打开设置」和两个文件定位入口。
 4. **快捷启动浮窗**默认按 `Alt + Space` 在光标所在屏幕呼出，可在本体设置修改触发键。每行左侧显示工具图标，右侧显示已绑定的快捷键。上下键选择后，鼠标在原行内微动会保留键盘选择，移入另一行时才切换。点击图标、文字或按回车，浮窗先关闭再启动工具。按 `Esc`、失焦或点击外部可收起，外部点击会继续传给目标窗口。
 
 两个列表共用工具搜索。输入名称、拼音简称或英文关键词均可筛选，空格分隔的词需要全部匹配。模块注册时会把标识、名称、说明和关键词整理为小写文本。主设置窗筛选时只更新匹配的行号，清空搜索后会滚动到原先选中的工具。快捷启动只显示当前已启用且加入快捷启动的工具。
@@ -79,7 +79,7 @@
 
 两行各有「打开目录」按钮，点击后在同一个文件夹中选中对应文件。文件尚未创建或无法选中时只打开目录，缺失的目录会先创建。程序不会自动删除旧数据。手动清理前请先退出托盘并备份文件。删除 `config.json` 会重置设置，删除 `tasks.json` 会清空待办。若还需取消开机自启动，先在本体设置关闭并保存。
 
-保存时先写同目录的临时文件，再原子替换 `config.json`。待办的启动键、「划选建待办」触发键及提醒偏好保存在 `tools.todo` 下。待办内容和提醒状态另由[待办存储模块](../../src/todo/store.rs)原子写入同一目录的 `tasks.json`。以下为配置结构示例。
+保存时先写同目录的临时文件，再原子替换 `config.json`。待办的启动键、「划选建待办」触发键及提醒偏好保存在 `tools.todo` 下。待办内容和提醒状态另由[待办存储模块](../../windows/src/todo/store.rs)原子写入同一目录的 `tasks.json`。以下为配置结构示例。
 
 ```json
 {
@@ -200,8 +200,8 @@
 
 严格遵循“一模块一目录”原则，个人后续新增工具时仅需两步：
 
-1. 在 `src/<模块名>/mod.rs` 实现 `crate::app::module::ToolModule`（声明 `ToolMeta`、可选专属 `setting_specs()` 以及 `launch()` 入口）。
-2. 在 `src/main.rs` 声明 `mod <模块名>;`，并在 `src/app/mod.rs` 的 `build_registry()` 中增加一行 `registry.register(...)`。
+1. 在 `windows/src/<模块名>/mod.rs` 实现 `crate::app::module::ToolModule`（声明 `ToolMeta`、可选专属 `setting_specs()` 以及 `launch()` 入口）。
+2. 在 `windows/src/main.rs` 声明 `mod <模块名>;`，并在 `windows/src/app/mod.rs` 的 `build_registry()` 中增加一行 `registry.register(...)`。
 
 接入后，该工具将自动获得主设置窗搜索/列表管理、统一风格配置界面、JSON 配置持久化、独立触发键绑定。`ToolMeta.default_hotkey` 用于首次初始化与恢复默认设置。只有 `supports_quick_launch` 为真的工具支持无选中快捷启动。注册时 `ToolModule::mouse_scope` 根据工具配置返回过滤函数。低级钩子只检查前台窗口与剪贴板格式标志，在工具线程读取选中项、剪贴板文字和图片。
 

@@ -1,6 +1,6 @@
 # 02 - 主体程序模块（app）
 
-源码入口：[mod.rs](../../src/app/mod.rs) · `run`, `build_registry`；模块契约：[module.rs](../../src/app/module.rs) · `ToolModule`, `ModuleRegistry`。
+源码入口：[mod.rs](../../windows/src/app/mod.rs) · `run`, `build_registry`；模块契约：[module.rs](../../windows/src/app/module.rs) · `ToolModule`, `ModuleRegistry`。
 
 ## 文档列表
 

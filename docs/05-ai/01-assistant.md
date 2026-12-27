@@ -18,7 +18,7 @@ OpenAI 使用 [Responses API](https://developers.openai.com/api/docs/guides/migr
 选中文字、剪贴板文字、截图和剪贴板图片共用「目标语言」。AI 在一次请求中识别原文语言并翻译，无需手选源语言。遇到多种语言混排时，要求模型按段识别，统一译为同一目标语言，保留已符合目标语言的内容、代码和网址。实际效果取决于所选模型。
 
 - **智能互译**为默认模式。中文为主的内容译为英语，其他内容译为简体中文。
-- **固定目标**可从[语言列表](../../src/ai/language.rs)选择 29 种目标语言或文字变体。例如，选「简体中文」并保存后，含有英语、韩语和中文的截图会统一译为简体中文。选择「繁体中文」可同时转换简体字。
+- **固定目标**可从[语言列表](../../windows/src/ai/language.rs)选择 29 种目标语言或文字变体。例如，选「简体中文」并保存后，含有英语、韩语和中文的截图会统一译为简体中文。选择「繁体中文」可同时转换简体字。
 - **临时重译**可在请求结束后点击结果窗右上角的语言下拉框。选择不同目标会将最初的原文或原图重新发送给同一服务商，产生一次新请求，可能计费。不会读取新的剪贴板内容，也不会修改默认设置。取消选择或重复选中当前项不会发送请求。
 
 设置页和结果窗共用单列语言列表。展开后定位到当前语言，最多显示 7 项。可用滚轮、拖动右侧滚动条、方向键或翻页键浏览，点击条目或按 `Enter` 确认。`Esc` 只收起列表。滚动浏览不会触发重译。
@@ -29,7 +29,7 @@ OpenAI 使用 [Responses API](https://developers.openai.com/api/docs/guides/migr
 
 - DeepSeek 和 OpenAI 各自使用本行对应的密钥，支持已保存的密钥或刚粘贴的新值。清空密钥后不会继续使用原密钥。刷新不会切换服务商或修改已选模型。
 - 仅在首次展开空列表或点「刷新」时向对应的 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) 或 [OpenAI 模型列表](https://developers.openai.com/api/reference/resources/models/methods/list/) 发起 GET 请求。查询不包含原文、图片和剪贴板内容，不调用生成接口。
-- [模型列表](../../src/ai/models.rs)按 ID 排序、去重。当前名称未出现在返回结果中时会提示，仍可保留或改选。列出模型并不保证它支持识图或当前请求接口。查询失败时可以重试或手动输入。
+- [模型列表](../../windows/src/ai/models.rs)按 ID 排序、去重。当前名称未出现在返回结果中时会提示，仍可保留或改选。列出模型并不保证它支持识图或当前请求接口。查询失败时可以重试或手动输入。
 - 更换密钥、恢复默认设置、切换配置窗口或关闭时丢弃相应列表和未返回的查询结果。配置文件只保存选定的模型名和原有设置。
 
 ## 操作与数据范围
@@ -41,7 +41,7 @@ OpenAI 使用 [Responses API](https://developers.openai.com/api/docs/guides/migr
 
 ## 对照与复制
 
-[结果窗口](../../src/ai/result.rs)默认左侧显示原文或原图，右侧显示译文或识别结果。点「收起对照」可让结果占满窗口，再点「展开对照」恢复。可调整窗口大小。鼠标在[原图](../../src/ai/preview.rs)上时可滚轮缩放、按住左键平移、双击还原。
+[结果窗口](../../windows/src/ai/result.rs)默认左侧显示原文或原图，右侧显示译文或识别结果。点「收起对照」可让结果占满窗口，再点「展开对照」恢复。可调整窗口大小。鼠标在[原图](../../windows/src/ai/preview.rs)上时可滚轮缩放、按住左键平移、双击还原。
 
 | 操作 | 快捷键 | 效果 |
 | --- | --- | --- |
@@ -59,6 +59,6 @@ OpenAI 使用 [Responses API](https://developers.openai.com/api/docs/guides/migr
 
 ## 密钥管理
 
-[secret.rs](../../src/ai/secret.rs) 使用 Windows 当前用户的 [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。[统一配置](../02-app/01-design.md)的 `tools.ai.settings.deepseek_key` 和 `openai_key` 存放带有 `dpapi:` 前缀的密文。保存后再次打开只显示固定掩码，保持不动会保留原值，全选后粘贴可替换，清空后保存可移除。还原默认设置并保存会清除两把密钥。
+[secret.rs](../../windows/src/ai/secret.rs) 使用 Windows 当前用户的 [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。[统一配置](../02-app/01-design.md)的 `tools.ai.settings.deepseek_key` 和 `openai_key` 存放带有 `dpapi:` 前缀的密文。保存后再次打开只显示固定掩码，保持不动会保留原值，全选后粘贴可替换，清空后保存可移除。还原默认设置并保存会清除两把密钥。
 
 更换电脑或 Windows 用户后可能需要重新输入。不要将密钥直接写进 JSON、提交到 Git 或贴入聊天。配置加密不能隔离同一用户权限下运行的所有程序。

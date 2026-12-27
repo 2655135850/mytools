@@ -35,8 +35,8 @@ PanTools [启动时必须取得管理员权限](../02-app/01-design.md#登录启
 
 用 REA 静态检查 Mem Reduct 3.5.2 x64，手动清理入口为 `0x1400235E0`，`ReductMask2` 默认值为 `0xE7`。该版本在 `0x140023220` 枚举卷并写回文件缓存，在 `0x14001A400` 读取清理前后内存用量。以上地址对应映像基址 `0x140000000`。
 
-[系统清理](../../src/memory_cleaner/native.rs)按上述顺序执行。工作集和页面列表对应 `NtSetSystemInformation` 信息类 80 的命令 2、3、4、5，注册表和页面合并分别使用信息类 155、130。文件缓存改用 [SetSystemFileCacheSize](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setsystemfilecachesize)，卷写回使用 [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)，范围限定为本机固定卷。运行时无需安装 Mem Reduct。
+[系统清理](../../windows/src/memory_cleaner/native.rs)按上述顺序执行。工作集和页面列表对应 `NtSetSystemInformation` 信息类 80 的命令 2、3、4、5，注册表和页面合并分别使用信息类 155、130。文件缓存改用 [SetSystemFileCacheSize](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setsystemfilecachesize)，卷写回使用 [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)，范围限定为本机固定卷。运行时无需安装 Mem Reduct。
 
-打开浮窗时会再次检查权限。如果权限检查失败，工具会跳过系统级操作，仅允许[在当前登录会话内](../../src/memory_cleaner/session.rs)对可访问的进程调用 [EmptyWorkingSet](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset)。
+打开浮窗时会再次检查权限。如果权限检查失败，工具会跳过系统级操作，仅允许[在当前登录会话内](../../windows/src/memory_cleaner/session.rs)对可访问的进程调用 [EmptyWorkingSet](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset)。
 
-在项目根目录运行 `cargo test memory_cleaner`。测试用模拟操作检查系统级执行顺序和失败处理，真实工作集整理仅针对测试进程自身。
+在项目根目录运行 `cargo test --manifest-path windows/Cargo.toml memory_cleaner`。测试用模拟操作检查系统级执行顺序和失败处理，真实工作集整理仅针对测试进程自身。

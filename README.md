@@ -1,29 +1,44 @@
 # PanTools
 
-面向个人使用的 Windows 极简一体化后台效率工具箱。采用纯 Rust + Windows 原生 API（`windows-sys`）开发，无重型 GUI/WebView 依赖，目标编译为单个 `.exe` 可执行文件，由个人在源码中按模块直接维护，不做插件体系与多进程 IPC。
+PanTools 是一套个人桌面效率工具。目前可运行的是 Windows 版，采用纯 Rust + Windows 原生 API（`windows-sys`）开发，无重型 GUI/WebView 依赖，目标编译为单个 `.exe` 可执行文件，由个人在源码中按模块直接维护，不做插件体系与多进程 IPC。
 
 ## 目录结构
 
-项目使用单个 Git 仓库。Rust 包 `pantools` 的唯一二进制目标为 `PanTools`。
+项目使用单个 Git 仓库。Windows 版的所有功能仍在 `windows/src/`，公共逻辑尚未拆出。`core/` 和 `linux/` 目前仅保留目录。
 
 | 路径 | 用途 | 状态 |
 | --- | --- | --- |
-| `Cargo.toml`、`.cargo/config.toml` | Rust 工程配置与 `windows-gnu` 自包含链接配置 | 已就绪 |
-| `src/main.rs` | 极简程序根入口（仅挂接模块并启动 `app::run()`） | 已实现 |
-| `src/app/` | 主体程序模块（单实例、后台托盘、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | 已实现 |
-| `src/screenshot/` | 自动识框、可编辑矩形和涂鸦、PNG 保存、贴图、复制、离线文字识别和可调速长截图 | 已实现 |
-| `src/mouse_actions/` | 窗口置顶、剪贴板图片、选词翻译、图文建待办、文件选择和地址导航 | 已实现 |
-| `src/ai/` | DeepSeek / OpenAI 截图识字、图文翻译和待办整理 | 需自行填写密钥 |
-| `src/clipboard_history/` | 文字、图片和文件的内存历史，点击重新复制 | 已实现 |
-| `src/file_search/` | 本机文件和目录的即时搜索、筛选与定位 | 已实现 |
-| `src/memory_cleaner/` | 物理内存用量、手动整理进程工作集与系统缓存 | 已实现 |
-| `src/todo/` | 待办管理、图文导入、搜索筛选、重复任务和到期提醒 | 已实现 |
-| `src/lan_transfer/` | [局域网传输](docs/10-lan-transfer/01-transfer.md)、按 IP 批量发送与按需接收 | 已实现 |
+| `core/` | 公共业务逻辑，分为 `lan_transfer/`、`ai/`、`todo/`、`file_search/` | 已预留 |
+| `windows/` | Windows 原生工程，含 [Cargo.toml](windows/Cargo.toml)、`Cargo.lock` 和源码 | 已实现 |
+| `linux/` | Ubuntu 原生实现 | 已预留 |
+| `.cargo/config.toml` | Cargo 输出目录与 `windows-gnu` 自包含链接配置 | 已就绪 |
+| `windows/src/main.rs` | 极简程序根入口（仅挂接模块并启动 `app::run()`） | 已实现 |
+| `windows/src/app/` | 主体程序模块（单实例、后台托盘、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | 已实现 |
+| `windows/src/screenshot/` | 自动识框、可编辑矩形和涂鸦、PNG 保存、贴图、复制、离线文字识别和可调速长截图 | 已实现 |
+| `windows/src/mouse_actions/` | 窗口置顶、剪贴板图片、选词翻译、图文建待办、文件选择和地址导航 | 已实现 |
+| `windows/src/ai/` | DeepSeek / OpenAI 截图识字、图文翻译和待办整理 | 需自行填写密钥 |
+| `windows/src/clipboard_history/` | 文字、图片和文件的内存历史，点击重新复制 | 已实现 |
+| `windows/src/file_search/` | 本机文件和目录的即时搜索、筛选与定位 | 已实现 |
+| `windows/src/memory_cleaner/` | 物理内存用量、手动整理进程工作集与系统缓存 | 已实现 |
+| `windows/src/todo/` | 待办管理、图文导入、搜索筛选、重复任务和到期提醒 | 已实现 |
+| `windows/src/lan_transfer/` | [局域网传输](docs/10-lan-transfer/01-transfer.md)、按 IP 批量发送与按需接收 | 已实现 |
 | `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | 本地生成，Git 忽略 |
 | `docs/` | 项目文档目录（PanKit 两级索引） | 已维护 |
 | `AGENTS.md` | PanKit 开发规范与项目硬性约束 | 已维护 |
 
-## 技术栈与环境要求
+## Ubuntu 远程研发
+
+Ubuntu 研发使用 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `pan-virtual-machine`），不使用 WSL。`linux/` 目前只预留目录，尚无 Ubuntu 构建入口。
+
+**远端只允许在 `/home/pan/Pan_Work/PanTools` 及其子目录内传输和写入项目文件**，包括临时文件、缓存和构建产物。每次操作前核对主机和实际路径。连接失败时停止操作，提醒用户核对或更换 IP。详见[远程研发与测试红线](AGENTS.md#ubuntu-远程研发与测试红线)。
+
+本机已配置 SSH 用户。可在 PowerShell 中执行以下只读检查，依次核对用户、主机名和物理路径。手动登录时按 SSH 提示输入密码。
+
+```powershell
+ssh -T -o StrictHostKeyChecking=yes pan@192.168.106.128 'cd -P /home/pan/Pan_Work/PanTools && id -un && hostname && pwd -P'
+```
+
+## Windows 技术栈与环境要求
 
 - **目标平台**：Windows 10 / 11（后台托盘常驻）
 - **工具链**：Rust 2024 edition（本机已核实 `rustc 1.100.1`、`stable-x86_64-pc-windows-gnu`）
@@ -45,21 +60,21 @@
 
 ## 编译与运行
 
-在项目根目录的 PowerShell 中核对 Cargo 输出目录和正在运行的程序路径。
+在仓库根目录打开 PowerShell。以下命令通过 `--manifest-path windows/Cargo.toml` 选择 Windows 工程。Rust 包 `pantools` 的唯一二进制目标为 `PanTools`。先核对 Cargo 输出目录和正在运行的程序路径。
 
 ```powershell
-cargo metadata --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
+cargo metadata --manifest-path windows/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json | Select-Object target_directory,build_directory
 Get-Process -Name PanTools -ErrorAction SilentlyContinue | Select-Object Id,Path
 ```
 
 确认两个 Cargo 目录均指向项目内的 `target\build\`。若研发入口正在运行，先右键托盘图标选择「退出 PanTools」。检查、测试和构建均成功后再更新研发入口。
 
 ```powershell
-cargo check
+cargo check --manifest-path windows/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw '类型检查失败' }
-cargo test
+cargo test --manifest-path windows/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw '测试失败' }
-cargo build
+cargo build --manifest-path windows/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw '构建失败，保留原入口' }
 Move-Item -LiteralPath .\target\build\debug\PanTools.exe -Destination .\target\PanTools.exe -Force -ErrorAction Stop
 ```
@@ -124,6 +139,7 @@ AI 结果窗支持原文或原图对照。原图可滚轮缩放、拖动平移�
 - [鼠标快捷操作](docs/04-mouse-actions/01-actions.md)
 - [AI 助手与密钥设置](docs/05-ai/01-assistant.md)
 - [剪贴板历史](docs/06-clipboard-history/01-history.md)
+- [文件搜索](docs/07-file-search/01-search.md)
 - [内存清理](docs/08-memory-cleaner/01-clean.md)
 - [待办管理](docs/09-todo/01-tasks.md)
 - [局域网传输](docs/10-lan-transfer/01-transfer.md)

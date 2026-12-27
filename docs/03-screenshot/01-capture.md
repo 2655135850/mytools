@@ -54,15 +54,15 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [mod.rs](../../src/screenshot/mod.rs) | 工具设置、触发入口、关闭覆盖层 |
-| [detect.rs](../../src/screenshot/detect.rs) | 显示器、顶层和子窗口、按需异步探测 UIA 控件边界 |
-| [visual.rs](../../src/screenshot/visual.rs) | 在冻结画面中判断小图片边缘与图标边界 |
-| [overlay.rs](../../src/screenshot/overlay.rs) | 冻结桌面、选区调整、操作调度与资源释放 |
-| [geometry.rs](../../src/screenshot/geometry.rs) | 选区和矩形标注共用的控制点定位、缩放、平移和边界限制 |
-| [toolbar.rs](../../src/screenshot/toolbar.rs) | 选区与长截图共用的工具栏绘制、笔迹、撤销与预览到原图的坐标换算 |
-| [output.rs](../../src/screenshot/output.rs) | BGRA 图像、系统 PNG 编码与剪贴板输出 |
-| [pin.rs](../../src/screenshot/pin.rs) | 可拖动并编辑的独立贴图窗口 |
-| [scroll.rs](../../src/screenshot/scroll.rs) | 滚轮接管、外部点击取消、自动滚动、重叠检测与纵向拼接 |
-| [scroll_view.rs](../../src/screenshot/scroll_view.rs) | 滚动选区边框、长图缩略预览、自动切换、完成与直接复制 |
-| [recognition.rs](../../src/screenshot/recognition.rs) | Windows 离线 OCR、分行读取与候选选择，以及 AI 模块准备图片请求时使用的 `ImageRecognizer` 和 `ImageTranslator` 接口 |
-| [ocr_image.rs](../../src/screenshot/ocr_image.rs) | 离线识字的底色与行高估计、子像素和灰度放大、字形与数字标点核对 |
+| [mod.rs](../../windows/src/screenshot/mod.rs) | 工具设置、触发入口、关闭覆盖层 |
+| [detect.rs](../../windows/src/screenshot/detect.rs) | 显示器、顶层和子窗口、按需异步探测 UIA 控件边界 |
+| [visual.rs](../../windows/src/screenshot/visual.rs) | 在冻结画面中判断小图片边缘与图标边界 |
+| [overlay.rs](../../windows/src/screenshot/overlay.rs) | 冻结桌面、选区调整、操作调度与资源释放 |
+| [geometry.rs](../../windows/src/screenshot/geometry.rs) | 选区和矩形标注共用的控制点定位、缩放、平移和边界限制 |
+| [toolbar.rs](../../windows/src/screenshot/toolbar.rs) | 选区与长截图共用的工具栏绘制、笔迹、撤销与预览到原图的坐标换算 |
+| [output.rs](../../windows/src/screenshot/output.rs) | BGRA 图像、系统 PNG 编码与剪贴板输出 |
+| [pin.rs](../../windows/src/screenshot/pin.rs) | 可拖动并编辑的独立贴图窗口 |
+| [scroll.rs](../../windows/src/screenshot/scroll.rs) | 滚轮接管、外部点击取消、自动滚动、重叠检测与纵向拼接 |
+| [scroll_view.rs](../../windows/src/screenshot/scroll_view.rs) | 滚动选区边框、长图缩略预览、自动切换、完成与直接复制 |
+| [recognition.rs](../../windows/src/screenshot/recognition.rs) | Windows 离线 OCR、分行读取与候选选择，以及 AI 模块准备图片请求时使用的 `ImageRecognizer` 和 `ImageTranslator` 接口 |
+| [ocr_image.rs](../../windows/src/screenshot/ocr_image.rs) | 离线识字的底色与行高估计、子像素和灰度放大、字形与数字标点核对 |

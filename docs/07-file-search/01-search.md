@@ -4,7 +4,7 @@
 
 按快捷启动触发键（默认 `Alt+Space`），输入「文件搜索」并按回车。也可在主设置窗双击「文件搜索」录制专用组合键或鼠标侧键。默认启用并加入快捷启动，不占用额外快捷键。
 
-[标题栏](../../src/file_search/caption.rs)左侧使用文件夹和放大镜图标，标题旁显示当前匹配数量。拖动顶栏空白处移动窗口，双击可最大化或还原。拖动窗口边缘可调整大小，右侧细滚动条仅作用于结果列表。
+[标题栏](../../windows/src/file_search/caption.rs)左侧使用文件夹和放大镜图标，标题旁显示当前匹配数量。拖动顶栏空白处移动窗口，双击可最大化或还原。拖动窗口边缘可调整大小，右侧细滚动条仅作用于结果列表。
 
 每次打开窗口都会重新扫描，底部显示已索引的数量。扫描期间可搜索已收录的部分，等索引完成后再判断是否有遗漏。顶部可切换「全部」「文件」「文件夹」或「匹配路径」。点列名排序，再点反向。完整排序在扫描结束后生效。
 
@@ -47,12 +47,12 @@
 
 - 统一配置中的 `tools.file_search.settings.roots` 留空时枚举本机固定盘。也可以填写绝对目录，多个目录用英文分号分隔，如 `C:\资料;D:\项目`。重复或嵌套目录合并后最多 63 个。保存文件搜索设置会关闭该窗口并释放旧索引，下次打开时重新扫描。
 - 沿用 [PanTools 启动时取得的权限](../02-app/01-design.md#登录启动与权限)读取文件名、目录、大小和修改时间，不读取文件正文。跳过无权读取的目录，不递归进入重解析点，不索引网络共享。不安装服务，不启动或连接 Everything，不把索引和查询写到磁盘。
-- [索引线程](../../src/file_search/index.rs)按需并行枚举目录。[目录监听](../../src/file_search/watch.rs)使用 Windows [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw) 合并名称变更，按父目录重读并更新结果。首次扫描期间的通知在扫描结束后合并处理。通知缓冲区溢出时重建索引。
+- [索引线程](../../windows/src/file_search/index.rs)按需并行枚举目录。[目录监听](../../windows/src/file_search/watch.rs)使用 Windows [ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw) 合并名称变更，按父目录重读并更新结果。首次扫描期间的通知在扫描结束后合并处理。通知缓冲区溢出时重建索引。
 - 只修改文件内容时，大小和修改时间仍可能是上次扫描的值。需要最新属性、磁盘重新接入或看到部分目录监听失败的提示时，按 `F5`。文件数量越多，扫描耗时和内存占用越高，可在设置中缩小索引目录。
 
 ## 验证
 
-在项目根目录运行 `cargo test -- file_search`，覆盖目录范围、[查询解析](../../src/file_search/query.rs)、文件变更通知、排序取消、索引释放和[窗口交互](../../src/file_search/window.rs)。
+在项目根目录运行 `cargo test --manifest-path windows/Cargo.toml -- file_search`，覆盖目录范围、[查询解析](../../windows/src/file_search/query.rs)、文件变更通知、排序取消、索引释放和[窗口交互](../../windows/src/file_search/window.rs)。
 
 手动验证目录监听时，先安排后台任务在测试目录中分时创建、重命名和删除同一个测试文件。打开该目录的搜索窗口，保持窗口在前台，观察每次变更是否同步。另选一项核对复制路径和定位功能。
 

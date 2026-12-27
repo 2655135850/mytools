@@ -1,6 +1,6 @@
 # 07 - 文件搜索
 
-源码入口见 [mod.rs](../../src/file_search/mod.rs) 的 `FileSearch` 和 `shutdown`。
+源码入口见 [mod.rs](../../windows/src/file_search/mod.rs) 的 `FileSearch` 和 `shutdown`。
 
 | 编号 | 文档 | 说明 |
 | --- | --- | --- |
