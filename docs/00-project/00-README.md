@@ -1,6 +1,6 @@
 # 00 - 项目概览与需求
 
-本章节保留 Windows 原始需求。当前 Windows 和 Ubuntu 分别维护，工程边界见[目录分工](../../AGENTS.md#目录分工)，两端的运行方式见[构建与验证](../01-development/01-build.md)。
+本章节保留 Windows 原始需求。工程边界见[目录分工](../../AGENTS.md#目录分工)，运行方式见[构建与验证](../01-development/01-build.md)。
 
 ## 文档列表
 

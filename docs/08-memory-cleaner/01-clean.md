@@ -1,13 +1,5 @@
 # 手动清理内存
 
-## Ubuntu 内存清理
-
-从主界面选择「内存清理」，或在[项目目录](../01-development/01-build.md#ubuntu-研发主机)运行 `bash linux/dev.sh run memory_cleaner`。窗口每两秒读取 `/proc/meminfo` 中的物理内存总量和可用量，以及 `/proc/self/status` 中的进程驻留量。
-
-点击「释放本进程空闲内存」后，程序调用 glibc 的 `malloc_trim`，尝试将分配器可释放的页面交还系统。界面显示前后驻留量。仍在使用的内存和剪贴板记录会保留。该操作无需提权，只影响 PanTools 本身，驻留量可能不变。
-
-以下操作适用于 Windows。
-
 ## 打开与配置
 
 按 `Alt+Space`，输入「内存清理」、`ncql` 或 `Mem Reduct`，按回车打开浮窗。这里每秒刷新物理内存的已用比例、容量和可用量。按 `Esc`、点外部或切换应用可关闭窗口。

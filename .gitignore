@@ -1,7 +1,6 @@
 # PanTools executable, Cargo cache, test files and optional package
 /target/
 /windows/target/
-/linux/target/
 # Protect personal files restored from older builds
 /.dev/
 /dist/

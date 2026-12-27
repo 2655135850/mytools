@@ -47,7 +47,7 @@
 ### 仓库与当前状态
 
 - PanTools 为单个 Git 仓库（默认分支 `master`）。Windows 工程的 [windows/Cargo.toml](windows/Cargo.toml) 定义 Rust 包 `pantools` 和唯一的二进制目标 `PanTools`，使用 Rust 2024 edition 和 `x86_64-pc-windows-gnu` 工具链。
-- `windows/` 和 `linux/` 是两个独立的 Rust 工程，分别维护源码、Cargo 清单、锁文件、平台配置和测试。禁止跨工程引用源码、依赖另一个工程的构建产物或在根目录引入公共业务层。代码改动只构建和验证涉及的平台。局域网互通通过 LocalSend v2 协议实现，变更协议行为时检查收发双方。
+- 本仓库只维护 Windows 版 PanTools。局域网收发遵循 LocalSend v2 协议，变更协议行为时检查收发双方。
 - Windows 主体程序启动时创建托盘宿主，按需创建设置和快捷启动窗口。[截图工具](docs/03-screenshot/01-capture.md)保留本机 OCR，截图和[鼠标快捷操作](docs/04-mouse-actions/01-actions.md)通过[AI 助手](docs/05-ai/01-assistant.md)提供手动识字与翻译。[剪贴板](docs/06-clipboard-history/01-history.md)独立维护内存历史。[待办管理](docs/09-todo/01-tasks.md)支持从文字和图片创建草稿，通过托盘发送到期通知。
 - 详细原始需求见 [原始需求文档](docs/00-project/01-requirements.md)，文档总入口见 [文档总索引](docs/README.md)。
 
@@ -56,8 +56,7 @@
 | 相对路径 | 角色 | 源码入口 / 状态 |
 | --- | --- | --- |
 | `windows/` | Windows 原生实现，包含 `Cargo.toml`、`Cargo.lock` 与 `src/` | [工程清单](windows/Cargo.toml) |
-| `linux/` | Ubuntu Rust + GTK 3 主程序、八个同级工具与收发命令行 | [main.rs](linux/src/main.rs) · `main`、[app/mod.rs](linux/src/app/mod.rs) · `run`、`TOOLS`、`launch` |
-| [windows/.cargo/config.toml](windows/.cargo/config.toml) | Windows 自包含链接和构建目录 | [根配置](.cargo/config.toml)供仓库根目录命令引用，Ubuntu 主机无需同步 |
+| [windows/.cargo/config.toml](windows/.cargo/config.toml) | Windows 自包含链接和构建目录 | [根配置](.cargo/config.toml)供仓库根目录命令引用 |
 | `windows/src/main.rs` | 极简程序根入口（仅挂接模块与调用 `app::run()`） | [windows/src/main.rs](windows/src/main.rs) · `main` |
 | `windows/src/app/` | 主体程序模块（单实例、托盘驻留、主设置窗、统一配置窗、无选中快捷启动浮窗、键盘与鼠标侧键全局触发及配置管理） | [windows/src/app/mod.rs](windows/src/app/mod.rs) · `run`, `build_registry` |
 | `windows/src/screenshot/` | 截图工具模块（选区交互、编辑、滚动捕获、导出与本地识别） | [windows/src/screenshot/mod.rs](windows/src/screenshot/mod.rs) · `ScreenshotTool`, `close_if_active` |
@@ -85,21 +84,6 @@ Windows 各工具均实现 `windows/src/app/module.rs` 中的 `ToolModule`，由
 - **范围边界**。当前工具模块以目录分工表为准。未经用户明确要求，不得擅自规划、预设或新建其他工具目录与代码骨架。
 - **敏感数据**。Windows 端使用当前用户的 DPAPI 加密密钥，再写入唯一配置。不得在仓库、日志或测试中写入真实密钥。只有显式选择在线操作时才发送对应内容，剪贴板历史仅在内存中保留。
 - **Windows 统一设置界面**。本体设置与各工具配置共用同一套配置窗口引擎（`windows/src/app/ui/config_window.rs`）。
-
-### Ubuntu 远程研发与测试红线
-
-- **指定主机**。Ubuntu 研发和测试通过 SSH 连接 `pan@192.168.106.128`（端口 `22`，主机名 `pan-virtual-machine`），不使用 WSL。Windows 工程仍在本机构建。Ubuntu 工具与 `linux/src/app/` 同级，遵守一个模块一个目录。见[桌面操作和平台限制](docs/02-app/01-design.md#ubuntu-桌面)。
-- **连接与凭据**。沿用本机 OpenSSH 配置和 `known_hosts` 校验。自动连接时，用当前 Windows 用户的凭据管理器读取普通凭据 `PanTools/SSH/pan@192.168.106.128:22`（`CredReadW`），仅在内存中交给 SSH 客户端。本机可用 Python Paramiko，须加载已知主机并拒绝未知主机。不得把密码写入仓库、日志、命令行参数或远端文件。
-- **连接失败**。立即停止远端操作，说明错误并提醒用户核对或更换 IP。认证失败或主机指纹不符时说明具体原因，禁止跳过校验、自动改信新指纹、扫描或改连其他地址。更换 IP 后先核实主机身份，再使用匹配该地址的凭据。
-- **唯一允许写入的远端目录**为 `/home/pan/Pan_Work/PanTools` 及其子目录。上传、同步、解压、构建、测试、缓存、临时文件、日志和清理均受此限制。禁止先传至主目录、`/tmp` 等位置再移动，禁止在目录外安装、写入或删除任何项目文件。不得修改远端 SSH 配置或借助提权绕过限制。
-- **每次传输或执行前**先核对用户、主机名和指定根目录的物理路径。远程命令须先 `cd -P /home/pan/Pan_Work/PanTools`，确认 `pwd -P` 与指定路径完全一致后才能继续。SFTP 等独立连接须单独核验目标路径。逐项检查实际目标和已有父目录，按路径组件判断归属，拒绝 `..`、符号链接越界、同名前缀目录和指向目录外的解压条目。目录不存在、校验失败或无法保证写入范围时，停止并报告，不得回退到默认工作目录。
-- **传输与清理范围**。按任务逐项选择必要文件，将构建输出、依赖缓存和临时目录显式设在指定根目录内。保留已有用户文件，不做整目录镜像删除。清理仅限本次产生且已核对路径的文件。
-
-### Ubuntu 构建与验证
-
-- 只同步 `linux/` 中对应的源码、样式、清单、锁文件和研发脚本，跳过本地构建产物。操作前先执行上面的 SSH 身份与目录校验。
-- 在指定远端根目录执行 `bash linux/dev.sh check`、`bash linux/dev.sh test`、`bash linux/dev.sh build`。窗口改动另运行 `bash linux/dev.sh ui-test`。涉及 Wayland 窗口内按键时，使用同一用户的 Wayland 图形会话运行 `bash linux/dev.sh key-test`。涉及 Wayland 截图时运行 `bash linux/dev.sh portal-test`，验证门户协商和合成画面取帧。禁止代用户选择共享内容、写入系统快捷键或更改桌面会话。涉及离线识字时运行 `bash linux/dev.sh ocr-test`。脚本以 Bubblewrap 限定写入范围，检查 Cargo 输出目录。依赖、缓存、临时文件和接收内容均留在远端项目的 `target/`。隔离失败须停止，不能通过禁用隔离继续。
-- Ubuntu 桌面运行 `bash linux/dev.sh run`，SSH 终端运行 `bash linux/dev.sh run --help`。配置、待办和截图在 `target/data/`，AI 密钥仅在内存中保存。传输默认 HTTPS，接收须逐批确认。详见[构建与验证](docs/01-development/01-build.md#ubuntu-研发主机)及[Ubuntu 收发](docs/10-lan-transfer/01-transfer.md#ubuntu-收发)。
 
 ### Windows 构建与验证
 
