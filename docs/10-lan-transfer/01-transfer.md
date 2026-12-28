@@ -1,5 +1,14 @@
 # 局域网发送与接收
 
+## LocalSend 来源与许可
+
+局域网传输模块参考 [LocalSend v2 协议](https://github.com/localsend/protocol)和 [LocalSend v1.19.0 上游实现](https://github.com/localsend/localsend/tree/v1.19.0/packages/core/src)，用于兼容设备发现和文件传输。
+
+- 上游项目：[LocalSend](https://github.com/localsend/localsend)
+- 原版权声明：Copyright 2022-2026 Tien Do Nam
+- 上游许可证：Apache License 2.0（[完整许可及版权声明](assets/LocalSend-LICENSE.txt) · [上游原文](https://github.com/localsend/localsend/blob/v1.19.0/LICENSE)）
+- 如有引用或修改上游源码，相关部分应保留原版权、许可及适用声明，并标明修改。本项目并非 LocalSend 官方产品，与 LocalSend 无隶属或授权背书关系。
+
 ## 固定与唤回
 
 - 发送窗和接收窗各有一个，默认均未固定。点右上角的图钉，按钮变蓝，窗口保持置顶。可切到资源管理器，分批拖入文件。再点一次取消固定。关闭窗口后固定状态重置。

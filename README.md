@@ -76,3 +76,13 @@ Move-Item -LiteralPath .\target\build\debug\PanTools.exe -Destination .\target\P
 ## 文档入口
 
 从[文档总索引](docs/README.md)查找各工具的操作说明、配置和排障步骤。开发新工具请先阅读[模块接入方式](docs/02-app/01-design.md#4-新增同级工具模块的接入方式)。
+
+## 开源许可与版权说明
+
+本项目采用 [GPL-3.0](LICENSE) 开源协议。
+
+感谢 LocalSend 项目。局域网传输功能参考其公开协议及上游实现，LocalSend v1.19.0 采用 Apache-2.0 许可证，原版权归 Tien Do Nam 等相关权利人所有。[查看来源与完整许可声明](docs/10-lan-transfer/01-transfer.md#localsend-来源与许可)。
+
+如发现本项目存在版权、商标或其他侵权问题，请联系我核实处理。
+
+**联系 QQ：2655135850**
