@@ -2,6 +2,13 @@
 
 PanTools 是一款 Windows 10 / 11（x64）桌面效率工具。九个内置工具随同一个 `PanTools.exe` 运行，通过托盘、快捷启动和鼠标菜单调用。界面使用 Rust 和 Win32 原生 API 绘制。
 
+## 下载便携版
+
+**[⬇️ 直接下载 PanTools.exe（Windows 10 / 11 x64）](https://github.com/2655135850/mytools/releases/latest/download/PanTools.exe)**
+
+单文件免安装，下载后即可运行。首次启动按提示确认管理员授权。
+[查看最新版本与发布说明](https://github.com/2655135850/mytools/releases/latest) · [全部历史版本](https://github.com/2655135850/mytools/releases)
+
 ## 快速上手
 
 1. 双击 `PanTools.exe` 并确认管理员授权。程序启动后驻留在系统托盘。首次从源码运行请先完成[编译与运行](#编译与运行)。
