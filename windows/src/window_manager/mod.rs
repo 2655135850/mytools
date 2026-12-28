@@ -1,6 +1,7 @@
 //! 主线程上的单主窗口调度。工具可用与本次是否接管桌面分开控制。
 mod desktop;
 mod frames;
+mod glass;
 mod layout;
 mod panel;
 mod session;
@@ -119,13 +120,13 @@ impl ToolModule for WindowManager {
             toggle(
                 "light",
                 "浅色主题",
-                "浅色沿用本体配色，关闭时使用石墨深色",
+                "切换侧栏毛玻璃的浅色与深色，透明效果跟随系统",
                 false,
             ),
             toggle(
                 "motion",
                 "切换动效",
-                "原主窗口缩回卡片或侧栏把手，遵循系统动画设置",
+                "收回原窗口并展开目标窗口，遵循系统动画设置",
                 true,
             ),
             SettingSpec {

@@ -2,6 +2,7 @@
 use super::{
     desktop::*,
     frames::{FRAME, Frames},
+    glass::{self, Glass},
     layout::*,
     style::{Icon, Palette, expand},
     with_session,
@@ -67,21 +68,24 @@ impl Thumb {
             .then_some(size)
     }
     fn show(&self, area: RECT, clip: RECT, size: SIZE, opacity: u8) -> bool {
+        let Some((dest, source)) = projection(area, clip, size) else {
+            return false;
+        };
+        self.present(dest, Some(source), opacity)
+    }
+    fn present(&self, dest: RECT, source: Option<RECT>, opacity: u8) -> bool {
         unsafe {
-            let Some((dest, source)) = projection(area, clip, size) else {
-                return false;
-            };
-            let flags = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_RECTSOURCE
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY,
+            let mut flags = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                 opacity,
                 rcDestination: dest,
-                rcSource: source,
                 fVisible: 1,
                 ..zeroed()
             };
+            if let Some(source) = source {
+                flags.dwFlags |= DWM_TNP_RECTSOURCE;
+                flags.rcSource = source;
+            }
             DwmUpdateThumbnailProperties(self.0, &flags) >= 0
         }
     }
@@ -123,7 +127,7 @@ struct Card {
     emphasis: f32,
 }
 
-// 临时合成窗口只呈现退场的 DWM 预览，真实应用立即可输入，不接收鼠标。
+// 透明合成层只显示 DWM 预览，不接收鼠标，也不覆盖桌面空白处。
 struct Flight {
     hwnd: HWND,
     thumb: Option<Thumb>,
@@ -133,16 +137,17 @@ struct Flight {
     to: RECT,
 }
 impl Flight {
-    fn new(id: Id, to: RECT) -> Option<Self> {
-        let from = frame(id.hwnd);
-        let work = monitor_info().rcWork;
+    fn new(id: Id, from: RECT, to: RECT) -> Option<Self> {
+        let screen = monitor_info().rcMonitor;
         if !id.alive()
-            || width(from) <= width(to)
-            || height(from) <= height(to)
-            || from.left < work.left - 12
-            || from.right > work.right + 12
-            || from.top < work.top - 12
-            || from.bottom > work.bottom + 12
+            || [from, to].iter().any(|&r| {
+                width(r) <= 0
+                    || height(r) <= 0
+                    || r.left < screen.left - 16
+                    || r.right > screen.right + 16
+                    || r.top < screen.top - 16
+                    || r.bottom > screen.bottom + 16
+            })
         {
             return None;
         }
@@ -210,7 +215,15 @@ impl Flight {
             Some(f)
         }
     }
-    fn draw(&self, t: f32) -> bool {
+    fn draw(&self, t: f32, entering: bool) -> bool {
+        let alpha = if entering {
+            (255.0 * ease(t / 0.48)) as u8
+        } else {
+            (242.0 * (1.0 - ease((t - 0.4) / 0.6))) as u8
+        };
+        self.render(t, entering, alpha)
+    }
+    fn render(&self, t: f32, entering: bool, alpha: u8) -> bool {
         let r = travel(self.from, self.to, t);
         let local = RECT {
             left: r.left - self.bounds.left,
@@ -218,12 +231,16 @@ impl Flight {
             right: r.right - self.bounds.left,
             bottom: r.bottom - self.bounds.top,
         };
-        let alpha = (242.0 * (1.0 - ease((t - 0.4) / 0.6))) as u8;
-        if !self
-            .thumb
-            .as_ref()
-            .is_some_and(|thumb| thumb.show(local, local, self.size, alpha))
-        {
+        let Some(thumb) = &self.thumb else {
+            return false;
+        };
+        // 展开层始终使用完整源。让 DWM 随还原自动更新，避免沿用旧尺寸裁切新画面。
+        let shown = if entering {
+            thumb.present(local, None, alpha)
+        } else {
+            thumb.show(local, local, self.size, alpha)
+        };
+        if !shown {
             return false;
         }
         unsafe {
@@ -237,8 +254,9 @@ impl Flight {
 }
 impl Drop for Flight {
     fn drop(&mut self) {
-        self.thumb.take();
         unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            self.thumb.take();
             DestroyWindow(self.hwnd);
         }
     }
@@ -258,20 +276,178 @@ fn travel(from: RECT, to: RECT, t: f32) -> RECT {
         bottom: lerp(from.bottom, to.bottom),
     }
 }
-struct Return {
+struct Transition {
     id: Id,
     start: Instant,
     duration: Duration,
     flight: Option<Flight>,
 }
-impl Return {
-    fn progress(&self) -> f32 {
-        (self.start.elapsed().as_secs_f32() / self.duration.as_secs_f32()).min(1.)
+impl Transition {
+    fn progress(&self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.start).as_secs_f32() / self.duration.as_secs_f32())
+            .min(1.)
+    }
+}
+// IsIconic 和窗口边界会先于系统的任务栏还原动画到位。只在自绘展开交接时
+// 抑制目标窗口的 DWM 过渡，取消、打断和正常结束都由同一条释放路径处理。
+struct RestoreGuard(Id);
+impl RestoreGuard {
+    fn acquire(id: Id) -> Option<Self> {
+        if !id.alive() || unsafe { IsIconic(id.hwnd) == 0 } {
+            return None;
+        }
+        Self::set(id.hwnd, TRUE).then(|| Self(id))
+    }
+    fn set(hwnd: HWND, disabled: BOOL) -> bool {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as _,
+                ptr::from_ref(&disabled).cast(),
+                size_of::<BOOL>() as _,
+            ) >= 0
+        }
+    }
+}
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        if self.0.alive() {
+            // 此属性只支持写入。撤销强制禁用，交回系统控制。
+            Self::set(self.0.hwnd, FALSE);
+        }
+    }
+}
+
+struct Handoff {
+    start: Instant,
+    restore: Option<RestoreGuard>,
+    native_transition: bool,
+    positioned: bool,
+    stable: Option<(RECT, Instant)>,
+    fading: Option<Instant>,
+}
+impl Handoff {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            restore: None,
+            native_transition: false,
+            positioned: false,
+            stable: None,
+            fading: None,
+        }
+    }
+    fn begin(start: Instant, id: Id) -> Self {
+        let mut handoff = Self::new(start);
+        handoff.restore = RestoreGuard::acquire(id);
+        handoff.native_transition = handoff.restore.is_none();
+        handoff
+    }
+    fn opacity(&mut self, now: Instant, bounds: Option<RECT>, target: RECT) -> u8 {
+        let deadline = self.start + Duration::from_millis(400);
+        if self.fading.is_none() {
+            if now >= deadline {
+                self.fading = Some(deadline);
+            } else if let Some(r) = bounds {
+                if let Some((last, since)) = self.stable
+                    && same(r, last)
+                {
+                    // 已经逐像素对齐的窗口只需确认连续几帧稳定。应用自行限宽或
+                    // 改变排版时保留较长的观察期，避免露出未完成的还原画面。
+                    let aligned = same(r, target) && now >= since + Duration::from_millis(24);
+                    let settled = now >= self.start + Duration::from_millis(140)
+                        && now >= since + Duration::from_millis(60);
+                    // 若系统拒绝设置属性，从实窗出现后起算，盖住原生还原动效。
+                    let ready = if self.native_transition {
+                        now >= since + Duration::from_millis(180)
+                    } else {
+                        aligned || settled
+                    };
+                    if ready {
+                        self.fading = Some(now);
+                    }
+                } else {
+                    self.stable = Some((r, now));
+                }
+            } else {
+                self.stable = None;
+            }
+        }
+        if self.fading.is_some() {
+            self.restore.take();
+        }
+        self.fading.map_or(255, |start| {
+            let t = now.saturating_duration_since(start).as_secs_f32() / 0.08;
+            (255. * (1. - ease(t))) as u8
+        })
+    }
+}
+struct Expansion {
+    motion: Transition,
+    handoff: Option<Handoff>,
+}
+impl Expansion {
+    fn advance(&mut self, now: Instant) -> bool {
+        let m = &self.motion;
+        let Some(flight) = &m.flight else {
+            return false;
+        };
+        if !m.id.alive() {
+            return false;
+        }
+        let t = m.progress(now);
+        // 系统过渡关闭后，实窗能立即显示。先让预览完整覆盖目标再还原。
+        if t < 1. {
+            return t == 0. || flight.draw(t, true);
+        }
+        let handoff = self
+            .handoff
+            .get_or_insert_with(|| Handoff::begin(now, m.id));
+        let h = m.id.hwnd;
+        let bounds = (handoff.positioned && unsafe { IsIconic(h) == 0 && IsWindowVisible(h) != 0 })
+            .then(|| frame(h))
+            .filter(|&r| width(r) > 0 && height(r) > 0);
+        let alpha = handoff.opacity(now, bounds, flight.to);
+        // 应用还原时 DWM 可能短暂无法更新，下一帧重试，保留已提交的画面。
+        flight.render(t, true, alpha);
+        alpha != 0
     }
 }
 struct Slide {
     from: i32,
     start: Instant,
+}
+// 外部打开的窗口已获得焦点，只平移真实窗口，避免重新最小化或逐帧缩放内容。
+struct Arrival {
+    id: Id,
+    from: RECT,
+    to: RECT,
+    start: Instant,
+    last_x: i32,
+}
+impl Arrival {
+    fn advance(&mut self, progress: f32) -> bool {
+        if !self.id.alive()
+            || unsafe {
+                IsIconic(self.id.hwnd) != 0
+                    || IsWindowVisible(self.id.hwnd) == 0
+                    || IsZoomed(self.id.hwnd) != 0
+            }
+        {
+            return false;
+        }
+        let r = travel(self.from, self.to, progress);
+        if self.last_x != r.left {
+            place(
+                self.id.hwnd,
+                ptr::null_mut(),
+                r,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+            );
+            self.last_x = r.left;
+        }
+        r.left != self.to.left
+    }
 }
 impl Slide {
     fn width_at(&self, target: i32, now: Instant) -> i32 {
@@ -302,14 +478,16 @@ fn animations_enabled() -> bool {
 
 pub(super) struct Panel {
     pub hwnd: HWND,
-    back: HWND,
     palette: Palette,
+    glass: Option<Glass>,
     motion: bool,
     fps: u32,
     switch_time: Duration,
     frames: Option<Frames>,
     last_frame: Instant,
-    returning: Option<Return>,
+    returning: Option<Transition>,
+    opening: Option<Expansion>,
+    arrival: Option<Arrival>,
     fonts: FontSet,
     dpi: u32,
     area: RECT,
@@ -345,48 +523,35 @@ impl Panel {
             if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err("窗口管理注册失败".into());
             }
-            let create = |extra| {
-                let style = WS_EX_TOOLWINDOW | extra;
-                CreateWindowExW(
-                    style,
-                    class,
-                    if extra == WS_EX_TOPMOST {
-                        w!("PanTools · 窗口管理")
-                    } else {
-                        ptr::null()
-                    },
-                    WS_POPUP,
-                    0,
-                    0,
-                    1,
-                    1,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    instance,
-                    ptr::null(),
-                )
-            };
-            let hwnd = create(WS_EX_TOPMOST);
-            let back = create(WS_EX_NOACTIVATE);
-            if hwnd.is_null() || back.is_null() {
-                if !hwnd.is_null() {
-                    DestroyWindow(hwnd);
-                }
-                if !back.is_null() {
-                    DestroyWindow(back);
-                }
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                class,
+                w!("PanTools · 窗口管理"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
                 return Err("无法创建窗口管理侧栏".into());
             }
             Ok(Self {
                 hwnd,
-                back,
                 palette: Palette::new(light),
+                glass: None,
                 motion: true,
                 fps: super::DEFAULT_FPS.parse().unwrap(),
                 switch_time: Duration::from_millis(super::DEFAULT_SWITCH_MS as u64),
                 frames: None,
                 last_frame: Instant::now(),
                 returning: None,
+                opening: None,
+                arrival: None,
                 fonts: FontSet::new(96),
                 dpi: 96,
                 area: zeroed(),
@@ -410,6 +575,8 @@ impl Panel {
     }
     pub fn suspend(&mut self) {
         self.frames.take();
+        self.arrival = None;
+        self.opening = None;
         self.returning = None;
         self.slide = None;
         self.scroll = None;
@@ -424,31 +591,16 @@ impl Panel {
             KillTimer(self.hwnd, EDGE);
             ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.hide_backdrop();
-    }
-    pub fn hide_backdrop(&self) {
-        unsafe {
-            ShowWindow(self.back, SW_HIDE);
-        }
-    }
-    pub fn behind(&self, id: Id, work: RECT) {
-        unsafe {
-            if !id.alive() || IsIconic(id.hwnd) != 0 {
-                return;
-            }
-            if IsWindowVisible(self.back) != 0
-                && same(rect(self.back), work)
-                && GetWindow(id.hwnd, GW_HWNDNEXT) == self.back
-            {
-                return;
-            }
-            place(self.back, id.hwnd, work, SWP_SHOWWINDOW);
-        }
     }
     fn s(&self, n: i32) -> i32 {
         scale(n, self.dpi)
     }
     pub fn resize(&mut self, layout: &Layout, count: i32, pinned: bool) {
+        match (glass::enabled(), self.glass.is_some()) {
+            (true, false) => self.glass = Glass::new(self.hwnd),
+            (false, true) => self.glass = None,
+            _ => (),
+        }
         self.returning = None;
         self.slide = None;
         if self.dpi != layout.dpi {
@@ -539,7 +691,11 @@ impl Panel {
             if edge && !self.wait_for_exit {
                 self.set_expanded(true);
             }
-        } else if inside || self.pressed.is_some() || self.returning.is_some() {
+        } else if inside
+            || self.pressed.is_some()
+            || self.returning.is_some()
+            || self.opening.is_some()
+        {
             self.hide_at = None;
         } else if now >= *self.hide_at.get_or_insert(now + LEAVE_DELAY) {
             self.set_expanded(false);
@@ -677,9 +833,20 @@ impl Panel {
         } else {
             let v = self.viewport();
             if card.thumb.is_none() || card.preview.top < v.top || card.preview.bottom > v.bottom {
-                return None;
+                let y = if card.preview.top < v.top {
+                    v.top
+                } else {
+                    v.bottom
+                };
+                RECT {
+                    left: v.left,
+                    right: v.left + self.s(16),
+                    top: y - self.s(5),
+                    bottom: y + self.s(5),
+                }
+            } else {
+                card.preview
             }
-            card.preview
         };
         to.left += self.area.left;
         to.right += self.area.left;
@@ -687,21 +854,106 @@ impl Panel {
         to.bottom += self.area.top;
         Some(to)
     }
-    pub fn return_to_slot(&mut self, id: Id) {
-        if !self.motion || unsafe { IsIconic(id.hwnd) != 0 || IsWindowVisible(id.hwnd) == 0 } {
+    pub fn cancel_switch(&mut self) {
+        self.arrival = None;
+        self.opening = None;
+        self.returning = None;
+    }
+    pub fn motion(&self) -> bool {
+        self.motion
+    }
+    pub fn arrive(&mut self, id: Id, from: RECT, to: RECT) {
+        self.arrival = Some(Arrival {
+            id,
+            from,
+            to,
+            start: Instant::now(),
+            last_x: from.left,
+        });
+        self.animate();
+    }
+    pub fn stop_arrival(&mut self, id: Id) {
+        if self.arrival.as_ref().is_some_and(|a| a.id == id) {
+            self.arrival = None;
+        }
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|a| a.motion.id == id && a.handoff.is_some())
+        {
+            self.opening = None;
+        }
+    }
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+    pub fn ready_to_restore(&self) -> bool {
+        self.opening.as_ref().is_none_or(|r| r.handoff.is_some())
+    }
+    pub fn positioned(&mut self, id: Id) {
+        if let Some(opening) = &mut self.opening
+            && opening.motion.id == id
+            && let Some(handoff) = &mut opening.handoff
+        {
+            handoff.positioned = true;
+        }
+    }
+    pub fn open_from_slot(&mut self, id: Id, to: RECT, exchanging: bool) -> bool {
+        if !self.motion {
+            return false;
+        }
+        let Some(from) = self.return_target(id) else {
+            return false;
+        };
+        let Some(flight) = Flight::new(id, from, to) else {
+            return false;
+        };
+        // 收回先行，展开在后半程接力。两段共享用户设置的总时长。
+        let delay = if exchanging {
+            self.switch_time.mul_f32(0.32)
+        } else {
+            Duration::ZERO
+        };
+        self.opening = Some(Expansion {
+            motion: Transition {
+                id,
+                start: Instant::now() + delay,
+                duration: self.switch_time - delay,
+                flight: Some(flight),
+            },
+            handoff: None,
+        });
+        self.animate();
+        self.opening()
+    }
+    pub fn return_to_slot(&mut self, id: Id, from: RECT, front: Option<Id>) {
+        if !self.motion || !id.alive() || unsafe { IsWindowVisible(id.hwnd) == 0 } {
             return;
         }
         let Some(to) = self.return_target(id) else {
             return;
         };
-        let mut flight = Flight::new(id, to);
-        if flight.as_ref().is_some_and(|f| !f.draw(0.)) {
+        let mut flight = Flight::new(id, from, to);
+        // 任务栏或外部启动已把新窗口放到前台，旧窗口的动画不能再次挡住它。
+        if let (Some(f), Some(main)) = (&flight, front)
+            && main.alive()
+            && unsafe { IsIconic(main.hwnd) == 0 }
+        {
+            let flags = SWP_NOSIZE | SWP_NOMOVE;
+            place(f.hwnd, HWND_NOTOPMOST, f.bounds, flags);
+            place(f.hwnd, main.hwnd, f.bounds, flags | SWP_SHOWWINDOW);
+        }
+        if flight.as_ref().is_some_and(|f| !f.draw(0., false)) {
             flight = None
         }
-        self.returning = Some(Return {
+        self.returning = Some(Transition {
             id,
             start: Instant::now(),
-            duration: self.switch_time,
+            duration: if self.opening() {
+                self.switch_time.mul_f32(0.59)
+            } else {
+                self.switch_time
+            },
             flight,
         });
         self.sync();
@@ -729,7 +981,7 @@ impl Panel {
                 card.thumb = Thumb::new(self.hwnd, card.id.hwnd)
             }
             let returning = self.returning.as_ref().filter(|r| r.id == card.id);
-            let t = returning.map_or(1., |r| ease(r.progress()));
+            let t = returning.map_or(1., |r| ease(r.progress(Instant::now())));
             let inset = s(10) - (card.emphasis * s(4) as f32).round() as i32;
             let shift = if returning.is_some_and(|r| r.flight.is_none()) {
                 ((1. - t) * s(12) as f32).round() as i32
@@ -794,6 +1046,10 @@ impl Panel {
     }
     fn finish_animation(&mut self) {
         self.frames.take();
+        if let Some(mut arrival) = self.arrival.take() {
+            arrival.advance(1.);
+        }
+        self.opening = None;
         self.returning = None;
         self.slide = None;
         self.scroll = None;
@@ -823,6 +1079,15 @@ impl Panel {
     fn tick_at(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
+        // 展开预览和外部窗口平移由单独的窗口完成，不必逐帧重绘未变化的侧栏。
+        let mut sidebar_changed =
+            self.returning.is_some() || self.scroll.is_some() || self.slide.is_some();
+        if let Some(a) = &mut self.arrival {
+            let elapsed = now.saturating_duration_since(a.start).as_secs_f32();
+            if !a.advance(elapsed / (self.switch_time.as_secs_f32() * 0.7)) {
+                self.arrival = None;
+            }
+        }
         let target = self.target_width();
         if let Some(slide) = &self.slide {
             let extent = slide.width_at(target, now);
@@ -851,22 +1116,32 @@ impl Panel {
         for (i, c) in self.cards.iter_mut().enumerate() {
             let dest = if self.hover == Some(i) { 1. } else { 0. };
             let difference: f32 = dest - c.emphasis;
+            sidebar_changed |= difference.abs() > 0.001;
             c.emphasis += difference.clamp(-step, step);
             hovering |= (dest - c.emphasis).abs() > 0.001;
         }
         if let Some(r) = &mut self.returning {
-            let t = r.progress();
-            if t >= 1.
-                || !r.id.alive()
-                || unsafe { IsIconic(r.id.hwnd) != 0 || IsWindowVisible(r.id.hwnd) == 0 }
-            {
+            let t = r.progress(now);
+            if t >= 1. || !r.id.alive() || unsafe { IsWindowVisible(r.id.hwnd) == 0 } {
                 self.returning = None
-            } else if r.flight.as_ref().is_some_and(|f| !f.draw(t)) {
+            } else if r.flight.as_ref().is_some_and(|f| !f.draw(t, false)) {
                 r.flight = None
             }
         }
-        self.sync();
-        hovering || self.returning.is_some() || self.scroll.is_some() || self.slide.is_some()
+        if let Some(r) = &mut self.opening
+            && !r.advance(now)
+        {
+            self.opening = None;
+        }
+        if sidebar_changed {
+            self.sync();
+        }
+        hovering
+            || self.arrival.is_some()
+            || self.returning.is_some()
+            || self.opening.is_some()
+            || self.scroll.is_some()
+            || self.slide.is_some()
     }
     fn mouse(&mut self, x: i32, y: i32) {
         unsafe {
@@ -900,19 +1175,29 @@ impl Panel {
         self.hover = None;
         self.animate();
     }
-    fn paint(&self, h: HWND, dc: HDC) {
+    fn paint(&mut self, h: HWND, dc: HDC) {
         let mut client: RECT = unsafe { zeroed() };
         unsafe {
             GetClientRect(h, &mut client);
         }
-        let style = &self.palette;
-        if h == self.back {
-            style.background(dc, client);
-            return;
+        if let Some(glass) = &self.glass {
+            if glass.paint(dc, client, self.palette.light, |canvas| {
+                self.paint_content(canvas, client)
+            }) {
+                return;
+            }
+            self.glass = None;
         }
         let buffer = DoubleBuffer::new(dc, width(client), height(client));
         let canvas = buffer.as_ref().map_or(dc, |b| b.hdc);
-        style.background(canvas, client);
+        self.palette.background(canvas, client);
+        self.paint_content(canvas, client);
+        if let Some(b) = buffer {
+            b.present(dc)
+        }
+    }
+    fn paint_content(&self, canvas: HDC, mut client: RECT) {
+        let style = &self.palette;
         if self.extent <= self.s(GRIP) {
             let color = if self.returning.is_some() {
                 style.ink
@@ -920,9 +1205,6 @@ impl Panel {
                 style.muted
             };
             fill_round_rect(canvas, self.grip(), self.s(2), color, None);
-            if let Some(b) = buffer {
-                b.present(dc)
-            }
             return;
         }
         unsafe {
@@ -932,6 +1214,22 @@ impl Panel {
         client.right = width(self.area);
         let v = self.viewport();
         let flags = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+        let caption = |text: &str, bounds: RECT, font, color, format| {
+            if self.glass.is_some() {
+                let shade = if style.light {
+                    rgb(248, 250, 255)
+                } else {
+                    rgb(36, 44, 55)
+                };
+                let shadow = RECT {
+                    top: bounds.top + self.s(1),
+                    bottom: bounds.bottom + self.s(1),
+                    ..bounds
+                };
+                draw_text(canvas, text, shadow, font, shade, format);
+            }
+            draw_text(canvas, text, bounds, font, color, format);
+        };
         if self.focus_failed.is_some() {
             let header = RECT {
                 left: 0,
@@ -939,8 +1237,7 @@ impl Panel {
                 right: width(client),
                 bottom: self.s(20),
             };
-            draw_text(
-                canvas,
+            caption(
                 "请从任务栏激活",
                 header,
                 self.fonts.caption,
@@ -949,8 +1246,7 @@ impl Panel {
             );
         }
         if self.cards.is_empty() {
-            draw_text(
-                canvas,
+            caption(
                 "暂无其他窗口",
                 self.row(0),
                 self.fonts.caption,
@@ -973,11 +1269,17 @@ impl Panel {
                 .returning
                 .as_ref()
                 .filter(|r| r.id == c.id)
-                .map_or(0., |r| 1. - r.progress());
+                .map_or(0., |r| 1. - r.progress(Instant::now()));
             let emphasis = c.emphasis.max(pulse);
-            let frame = expand(c.preview, self.s(4));
+            let frame = expand(c.preview, self.s(if self.glass.is_some() { 2 } else { 4 }));
             if width(frame) > 0 && height(frame) > 0 {
-                style.preview(canvas, frame, tone, emphasis, self.dpi);
+                style.preview(
+                    canvas,
+                    frame,
+                    self.glass.is_none().then_some(tone),
+                    emphasis,
+                    self.dpi,
+                );
             }
             if c.thumb.is_none()
                 && let Some(icon) = &c.icon
@@ -1017,7 +1319,7 @@ impl Panel {
                 top: close.top,
                 bottom: close.bottom,
             };
-            draw_text(canvas, &c.text, label, self.fonts.caption, style.ink, flags);
+            caption(&c.text, label, self.fonts.caption, style.ink, flags);
             if hot {
                 let cx = (close.left + close.right) / 2;
                 let cy = (close.top + close.bottom) / 2;
@@ -1046,7 +1348,7 @@ impl Panel {
             };
             fill_round_rect(canvas, track, self.s(2), style.scroll, None);
             let first = self.offset / self.step() + 1;
-            let caption = format!(
+            let range = format!(
                 "{}–{}  /  {}",
                 first,
                 first + self.rows - 1,
@@ -1058,9 +1360,8 @@ impl Panel {
                 right: width(client),
                 bottom: v.bottom + self.s(20),
             };
-            draw_text(
-                canvas,
-                &caption,
+            caption(
+                &range,
                 footer,
                 self.fonts.badge,
                 style.muted,
@@ -1071,18 +1372,15 @@ impl Panel {
         unsafe {
             RestoreDC(canvas, -1);
         }
-        if let Some(b) = buffer {
-            b.present(dc)
-        }
     }
 }
 impl Drop for Panel {
     fn drop(&mut self) {
         self.frames.take();
+        self.glass.take();
         self.cards.clear();
         PENDING.set(false);
         unsafe {
-            DestroyWindow(self.back);
             DestroyWindow(self.hwnd);
         }
     }
@@ -1126,8 +1424,15 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 }
                 _ => (),
             },
-            MANUAL => with_session(|s| s.manual(l as HWND)),
-            FOREGROUND if GetForegroundWindow() == l as HWND => with_session(|s| s.refresh(false)),
+            MANUAL => with_session(|s| {
+                s.panel.stop_arrival(Id::get(l as HWND));
+                if w as u32 == EVENT_SYSTEM_MOVESIZEEND {
+                    s.manual(l as HWND);
+                }
+            }),
+            FOREGROUND if GetForegroundWindow() == l as HWND => {
+                with_session(|s| s.refresh_for(l as HWND, false))
+            }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
                 with_session(|s| {
                     if h == s.panel.hwnd {
@@ -1138,6 +1443,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             FRAME => with_session(|s| {
                 if h == s.panel.hwnd && !s.paused {
                     s.panel.tick();
+                    s.finish_opening();
                 }
             }),
             WM_TIMER => {
@@ -1184,6 +1490,45 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 mod tests {
     use super::*;
     #[test]
+    fn handoff_waits_for_stable_bounds_and_fades_only_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let a = RECT {
+            left: 8,
+            top: 8,
+            right: 800,
+            bottom: 600,
+        };
+        let b = RECT { left: 40, ..a };
+        let mut h = Handoff::new(start);
+        assert_eq!(h.opacity(at(0), None, a), 255);
+        assert_eq!(h.opacity(at(16), Some(b), a), 255);
+        assert_eq!(h.opacity(at(32), Some(a), a), 255);
+        assert_eq!(h.opacity(at(48), Some(a), a), 255);
+        assert_eq!(h.opacity(at(64), Some(a), a), 255);
+        let mid = h.opacity(at(104), Some(a), a);
+        assert!((1..255).contains(&mid));
+        assert!(h.opacity(at(124), None, a) < mid);
+        assert_eq!(h.opacity(at(144), Some(b), a), 0);
+
+        let mut constrained = Handoff::new(start);
+        assert_eq!(constrained.opacity(at(45), Some(b), a), 255);
+        assert_eq!(constrained.opacity(at(120), Some(b), a), 255);
+        assert_eq!(constrained.opacity(at(140), Some(b), a), 255);
+        assert!(constrained.opacity(at(180), Some(b), a) < 255);
+
+        let mut stalled = Handoff::new(start);
+        assert_eq!(stalled.opacity(at(300), None, a), 255);
+        assert_eq!(stalled.opacity(at(500), None, a), 0);
+
+        let mut fallback = Handoff::begin(start, Id::get(ptr::null_mut()));
+        assert_eq!(fallback.opacity(at(16), Some(a), a), 255);
+        assert_eq!(fallback.opacity(at(64), Some(a), a), 255);
+        assert_eq!(fallback.opacity(at(160), Some(a), a), 255);
+        assert_eq!(fallback.opacity(at(196), Some(a), a), 255);
+        assert_eq!(fallback.opacity(at(276), Some(a), a), 0);
+    }
+    #[test]
     fn hidden_animation_clock_only_requests_frames_while_moving() {
         for fps in [30, 60, 120, 240] {
             let mut panel = Panel::new(false).unwrap();
@@ -1224,14 +1569,14 @@ mod tests {
     fn edge_reopens_hidden_previews_without_mouse_messages() {
         let mut panel = Panel::new(false).unwrap();
         let source = Panel::new(false).unwrap();
-        let id = Id::get(source.back);
+        let id = Id::get(source.hwnd);
         let src = RECT {
             left: 0,
             top: 0,
             right: 640,
             bottom: 480,
         };
-        place(source.back, ptr::null_mut(), src, SWP_NOZORDER);
+        place(source.hwnd, ptr::null_mut(), src, SWP_NOZORDER);
         panel.pinned = false;
         panel.expanded = false;
         for dpi in [96, 120, 144, 192] {
@@ -1328,8 +1673,8 @@ mod tests {
             right: 1280,
             bottom: 800,
         };
-        place(source.back, ptr::null_mut(), src, SWP_NOZORDER);
-        panel.update_cards(vec![Id::get(source.back); 5]);
+        place(source.hwnd, ptr::null_mut(), src, SWP_NOZORDER);
+        panel.update_cards(vec![Id::get(source.hwnd); 5]);
         for (c, label) in panel.cards.iter_mut().zip([
             "文件资源管理器",
             "PanTools – Visual Studio Code",
@@ -1369,7 +1714,7 @@ mod tests {
             .map(|src| {
                 unsafe {
                     SetWindowPos(
-                        src.back,
+                        src.hwnd,
                         ptr::null_mut(),
                         0,
                         0,
@@ -1378,7 +1723,7 @@ mod tests {
                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                Id::get(src.back)
+                Id::get(src.hwnd)
             })
             .collect();
         for dpi in [96, 120, 144, 192] {
@@ -1481,9 +1826,9 @@ mod tests {
             right: 144,
             bottom: 96,
         };
-        place(source.back, ptr::null_mut(), from, SWP_NOZORDER);
-        let id = Id::get(source.back);
-        let flight = Flight::new(id, to).unwrap();
+        place(source.hwnd, ptr::null_mut(), from, SWP_NOZORDER);
+        let id = Id::get(source.hwnd);
+        let flight = Flight::new(id, from, to).unwrap();
         let h = flight.hwnd;
         assert_eq!(unsafe { IsWindowVisible(h) }, 0);
         assert!(
@@ -1493,7 +1838,7 @@ mod tests {
                 .unwrap()
                 .show(to, to, flight.size, 200)
         );
-        panel.returning = Some(Return {
+        panel.returning = Some(Transition {
             id,
             start: Instant::now(),
             duration: panel.switch_time,
@@ -1534,7 +1879,9 @@ mod native {
         thread,
         time::{Duration, Instant},
     };
+    use windows_sys::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
     const TEST: &str = "window_manager::panel::native::desktop_session";
+    const FIXTURE_COLOR: u32 = rgb(29, 119, 82);
     fn pump(ms: u64) {
         let until = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < until {
@@ -1546,6 +1893,68 @@ mod native {
                 }
             }
             thread::sleep(Duration::from_millis(4));
+        }
+    }
+    #[test]
+    #[ignore = "需要可见 DWM 桌面，使用测试色块验证侧栏背景"]
+    fn frosted_sidebar() {
+        unsafe {
+            use windows_sys::Win32::UI::HiDpi::*;
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let work = monitor_info().rcWork;
+            let (x, y) = (work.left + 32, work.top + 48);
+            let r = RECT {
+                left: x,
+                top: y,
+                right: x + 240,
+                bottom: y + 360,
+            };
+            let bg = Panel::new(false).unwrap();
+            place(bg.hwnd, HWND_TOPMOST, r, SWP_SHOWWINDOW);
+            UpdateWindow(bg.hwnd);
+            let dc = GetDC(bg.hwnd);
+            let mut area = zeroed();
+            GetClientRect(bg.hwnd, &mut area);
+            fill_rect(dc, area, rgb(16, 30, 76));
+            fill_rect(dc, RECT { top: 180, ..area }, rgb(203, 229, 246));
+            ReleaseDC(bg.hwnd, dc);
+            pump(80);
+            assert!(glass::enabled(), "需要开启 Windows 透明效果并关闭高对比度");
+            for light in [false, true] {
+                let mut panel = Panel::new(light).unwrap();
+                let h = panel.hwnd;
+                panel.glass = Some(Glass::new(h).unwrap());
+                panel.area = r;
+                panel.extent = width(r);
+                panel.rows = 2;
+                place(h, HWND_TOPMOST, r, SWP_SHOWWINDOW);
+                panel.update_cards(vec![Id::get(bg.hwnd); 2]);
+                panel.cards[0].text = "文件资源管理器".into();
+                panel.cards[1].text = "Visual Studio Code".into();
+                panel.hover = Some(0);
+                panel.sync();
+                UpdateWindow(h);
+                let dc = GetDC(h);
+                panel.paint(h, dc);
+                ReleaseDC(h, dc);
+                assert!(panel.glass.is_some());
+                pump(240);
+                DwmFlush();
+                let dc = GetDC(ptr::null_mut());
+                let [top, above, below, bottom] =
+                    [60, 179, 180, 290].map(|v| (GetPixel(dc, x + 20, y + v) & 255) as i32);
+                let close = panel.close_box(panel.row(0));
+                let red = GetPixel(dc, x + close.left + 7, y + close.top + 14);
+                let preview = panel.cards[0].preview;
+                let blue = GetPixel(dc, x + 120, y + preview.top + 20);
+                ReleaseDC(ptr::null_mut(), dc);
+                // 两块底色仍可分辨，分界线已模糊，前景色不随背景淡化。
+                assert!(bottom - top > 115 && top < above && below < bottom);
+                assert!((above - below).abs() < 8);
+                assert!(top < 60 && bottom > 140, "背景透色不足 {top}–{bottom}");
+                assert_eq!(red, rgb(228, 83, 78));
+                assert_eq!(blue, rgb(16, 30, 76));
+            }
         }
     }
     #[test]
@@ -1568,16 +1977,17 @@ mod native {
                 ..from
             };
             let fixture = Panel::new(false).unwrap();
+            let sample = Panel::new(false).unwrap();
             let background = rgb(24, 38, 56);
             let source = rgb(42, 162, 126);
-            for (h, color) in [(fixture.back, source), (fixture.hwnd, background)] {
+            for (h, color) in [(sample.hwnd, source), (fixture.hwnd, background)] {
                 place(h, HWND_TOPMOST, from, SWP_SHOWWINDOW);
                 UpdateWindow(h);
                 let dc = GetDC(h);
                 let mut area = zeroed();
                 GetClientRect(h, &mut area);
                 fill_rect(dc, area, color);
-                if h == fixture.back {
+                if h == sample.hwnd {
                     fill_rect(dc, RECT { right: 44, ..area }, rgb(0, 0, 0));
                     fill_rect(dc, RECT { left: 132, ..area }, rgb(255, 255, 255));
                 }
@@ -1595,12 +2005,12 @@ mod native {
             };
             settle();
             assert_eq!(pixel(x + 8, y + 8), background, "未显示测试底板");
-            let flight = Flight::new(Id::get(fixture.back), to).unwrap();
-            assert!(flight.draw(0.));
+            let flight = Flight::new(Id::get(sample.hwnd), from, to).unwrap();
+            assert!(flight.draw(0., false));
             settle();
             assert!((pixel(x + 16, y + 48) & 255) < 12, "预览内的纯黑内容被抠除");
             assert!((pixel(x + 160, y + 48) & 255) > 210, "预览内的白色内容丢失");
-            assert!(flight.draw(0.45));
+            assert!(flight.draw(0.45, false));
             settle();
             let r = travel(from, to, 0.45);
             let cx = (r.left + r.right) / 2;
@@ -1613,16 +2023,79 @@ mod native {
             );
             assert_eq!(edge, background, "预览外沿漏出底色");
             assert_eq!(pixel(x + 160, y + 48), background, "缩放后残留上一帧");
-            assert!(flight.draw(0.75));
+            assert!(flight.draw(0.75, false));
             settle();
             let late = travel(from, to, 0.75);
             let green =
                 pixel((late.left + late.right) / 2, (late.top + late.bottom) / 2) >> 8 & 255;
             assert!((45..120).contains(&green), "预览未逐渐淡出");
             assert_eq!(pixel(cx, cy), background, "淡出时残留上一帧");
-            assert!(flight.draw(1.));
+            assert!(flight.draw(1., false));
             settle();
             assert_eq!(pixel(x + 6, y + 26), background, "预览末帧未完全透明");
+            drop(flight);
+            ShowWindow(sample.hwnd, SW_SHOWMINNOACTIVE);
+            settle();
+            let incoming = Flight::new(Id::get(sample.hwnd), to, from).unwrap();
+            assert!(incoming.draw(0.55, true));
+            settle();
+            let mid = travel(to, from, 0.55);
+            let green = pixel((mid.left + mid.right) / 2, (mid.top + mid.bottom) / 2);
+            assert!(
+                (green >> 8 & 255) > 110,
+                "最小化预览内容丢失 {green:x} {}x{}",
+                incoming.size.cx,
+                incoming.size.cy
+            );
+            assert_eq!(pixel(x + 170, y + 8), background, "展开边缘不透明");
+            let start = Instant::now();
+            let mut expansion = Expansion {
+                motion: Transition {
+                    id: Id::get(sample.hwnd),
+                    start,
+                    duration: Duration::from_millis(100),
+                    flight: Some(incoming),
+                },
+                handoff: None,
+            };
+            let last = start + expansion.motion.duration;
+            assert!(expansion.advance(last - Duration::from_millis(12)));
+            assert!(expansion.handoff.is_none());
+            assert!(expansion.advance(last - Duration::from_millis(6)));
+            assert!(expansion.handoff.is_none(), "未覆盖目标区域前不得还原实窗");
+            assert!(expansion.advance(last));
+            assert!(expansion.handoff.as_ref().unwrap().restore.is_some());
+            settle();
+            assert_eq!(pixel(x + 88, y + 48), source);
+            ShowWindow(sample.hwnd, SW_SHOWNOACTIVATE);
+            place(
+                sample.hwnd,
+                expansion.motion.flight.as_ref().unwrap().hwnd,
+                from,
+                SWP_SHOWWINDOW,
+            );
+            UpdateWindow(sample.hwnd);
+            let dc = GetDC(sample.hwnd);
+            let mut area = zeroed();
+            GetClientRect(sample.hwnd, &mut area);
+            fill_rect(dc, area, source);
+            ReleaseDC(sample.hwnd, dc);
+            expansion.handoff.as_mut().unwrap().positioned = true;
+            for ms in [20, 40, 60, 80, 100, 120, 140] {
+                assert_eq!(
+                    expansion.advance(last + Duration::from_millis(ms)),
+                    ms < 140
+                );
+                settle();
+                assert_eq!(pixel(x + 88, y + 48), source, "交接时露出底板 {ms}ms");
+            }
+            assert!(expansion.handoff.as_ref().unwrap().restore.is_none());
+            drop(expansion);
+            settle();
+            assert_eq!(pixel(x + 88, y + 48), source, "移除预览时露出底板");
+            ShowWindow(sample.hwnd, SW_HIDE);
+            settle();
+            assert_eq!(pixel(x + 88, y + 48), background);
         }
     }
     struct Fixtures(Child);
@@ -1633,10 +2106,185 @@ mod native {
             let _ = self.0.wait();
         }
     }
+    struct TestDesktop(HDESK, HDESK);
+    impl TestDesktop {
+        fn attach(name: &str) -> Self {
+            unsafe {
+                let original = GetThreadDesktop(GetCurrentThreadId());
+                let desktop = CreateDesktopW(
+                    crate::app::ui::to_wide(name).as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    DESKTOP_CREATEWINDOW
+                        | DESKTOP_READOBJECTS
+                        | DESKTOP_WRITEOBJECTS
+                        | DESKTOP_ENUMERATE
+                        | DESKTOP_HOOKCONTROL
+                        | DESKTOP_CREATEMENU,
+                    ptr::null(),
+                );
+                assert!(!desktop.is_null(), "CreateDesktop {}", GetLastError());
+                assert_ne!(
+                    SetThreadDesktop(desktop),
+                    0,
+                    "SetThreadDesktop {}",
+                    GetLastError()
+                );
+                Self(original, desktop)
+            }
+        }
+    }
+    impl Drop for TestDesktop {
+        fn drop(&mut self) {
+            unsafe {
+                SetThreadDesktop(self.0);
+                CloseDesktop(self.1);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "在隔离的 Windows 桌面上验证双向动画、最小化、关闭与恢复"]
+    fn single_stage() {
+        let name = format!("PanToolsTest_{}", std::process::id());
+        let _desktop = TestDesktop::attach(&name);
+        unsafe {
+            use windows_sys::Win32::UI::HiDpi::*;
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let exe = std::env::current_exe().unwrap();
+            let fixtures = Fixtures(
+                Process::new(&exe)
+                    .args(["--ignored", "--exact", TEST])
+                    .env("PANTOOLS_WINDOW_FIXTURE", "1")
+                    .env("PANTOOLS_TEST_DESKTOP", name)
+                    .creation_flags(0x08000000)
+                    .spawn()
+                    .unwrap(),
+            );
+            let find = || {
+                windows()
+                    .into_iter()
+                    .filter(|&h| Id::get(h).pid == fixtures.0.id() && candidate(h).is_some())
+                    .collect::<Vec<_>>()
+            };
+            for _ in 0..100 {
+                if find().len() == 5 {
+                    break;
+                }
+                pump(20);
+            }
+            let original = find().into_iter().map(|h| (h, rect(h))).collect::<Vec<_>>();
+            assert_eq!(original.len(), 5);
+            let visible = || {
+                find()
+                    .into_iter()
+                    .filter(|&h| IsIconic(h) == 0)
+                    .collect::<Vec<_>>()
+            };
+            let mut cfg = ToolConfig::default();
+            cfg.settings.insert(
+                "include".into(),
+                exe.file_name().unwrap().to_str().unwrap().into(),
+            );
+            cfg.settings.insert("auto_hide".into(), true.into());
+            cfg.settings.insert("elevated".into(), true.into());
+            cfg.settings.insert("switch_ms".into(), "560".into());
+            start(&cfg).unwrap();
+            pump(300);
+            assert_eq!(visible().len(), 1);
+            let first = visible()[0];
+            let mut second = ptr::null_mut();
+            with_session(|s| {
+                s.panel.motion = true;
+                second = s.panel.cards[1].id.hwnd;
+                s.activate(Id::get(second), false);
+                assert!(s.panel.returning.is_some() && s.panel.opening());
+                assert_eq!(s.panel.cards[1].id.hwnd, first);
+            });
+            pump(240);
+            assert!(visible().is_empty(), "交接期间真实窗口应已收起");
+            with_session(|s| assert!(s.panel.opening()));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while IsIconic(second) != 0 && Instant::now() < deadline {
+                pump(5);
+            }
+            assert_eq!(visible(), [second]);
+            with_session(|s| assert!(s.panel.opening(), "实窗刚还原时必须保留末帧"));
+            pump(540);
+            with_session(|s| assert!(!s.panel.opening(), "交接完成应释放预览"));
+            assert_eq!(visible(), [second]);
+            ShowWindowAsync(second, SW_SHOWMINNOACTIVE);
+            pump(220);
+            with_session(|s| {
+                assert_eq!(s.panel.cards.len(), 5);
+                assert!(s.panel.returning.is_some());
+            });
+            pump(480);
+            assert!(visible().is_empty(), "最小化后不得补位");
+            with_session(|s| s.activate(Id::get(first), false));
+            pump(110);
+            with_session(|s| s.activate(Id::get(second), false));
+            pump(840);
+            assert_eq!(visible(), [second], "快速切换只允许最后一次激活");
+            // 在还原请求已发出、预览尚未淡出时再次切换。
+            with_session(|s| s.activate(Id::get(first), false));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while IsIconic(first) != 0 && Instant::now() < deadline {
+                pump(4);
+            }
+            with_session(|s| {
+                let expansion = s.panel.opening.as_ref().unwrap();
+                assert!(expansion.handoff.is_some());
+                let overlay = expansion.motion.flight.as_ref().unwrap().hwnd;
+                s.activate(Id::get(second), false);
+                assert_eq!(IsWindow(overlay), 0, "中断时应释放旧预览");
+            });
+            pump(900);
+            assert_eq!(visible(), [second], "交接中断后不能再次显示旧窗口");
+            // 隔离桌面没有资源管理器，模拟任务栏还原后收到的真实窗口前台通知。
+            ShowWindow(first, SW_SHOWNOACTIVATE);
+            with_session(|s| {
+                s.refresh_for(first, false);
+                assert!(s.panel.arrival.is_some());
+                assert_eq!(s.panel.returning.as_ref().unwrap().id.hwnd, second);
+            });
+            pump(700);
+            assert_eq!(visible(), [first], "外部切换后只能保留一个主窗口");
+            with_session(|s| {
+                assert!(s.panel.arrival.is_none());
+                s.activate(Id::get(second), false);
+            });
+            pump(800);
+            assert_eq!(visible(), [second]);
+            PostMessageW(second, WM_CLOSE, 0, 0);
+            pump(300);
+            assert_eq!(find().len(), 4);
+            assert!(visible().is_empty(), "关闭后不得补位");
+            with_session(|s| {
+                assert_eq!(s.panel.cards.len(), 4);
+                s.panel.set_motion(false);
+                s.activate(Id::get(first), false);
+                assert!(!s.panel.opening());
+            });
+            pump(400);
+            assert_eq!(visible(), [first]);
+            shutdown();
+            pump(350);
+            assert_eq!(visible().len(), 4);
+            for (h, before) in original {
+                if h != second {
+                    assert!(same(rect(h), before), "退出时还原位置和显示状态");
+                }
+            }
+        }
+    }
     // 仅显式运行。进程白名单限制到测试二进制，临时申请并释放主屏工作区。
     #[test]
     #[ignore = "需要 Explorer、DWM 和交互式桌面"]
     fn desktop_session() {
+        let _desktop = std::env::var("PANTOOLS_TEST_DESKTOP")
+            .ok()
+            .map(|name| TestDesktop::attach(&name));
         unsafe {
             use windows_sys::Win32::UI::HiDpi::*;
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1644,7 +2292,7 @@ mod native {
             if std::env::var_os("PANTOOLS_WINDOW_FIXTURE").is_some() {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(DefWindowProcW),
-                    hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+                    hbrBackground: CreateSolidBrush(FIXTURE_COLOR),
                     hInstance: module_handle(),
                     lpszClassName: class,
                     ..zeroed()
@@ -1720,11 +2368,12 @@ mod native {
                     s.panel.cards.iter().filter(|c| c.thumb.is_some()).count(),
                     3
                 );
-                assert_ne!(IsWindowVisible(s.panel.back), 0);
+                assert!(s.panel.cards.iter().all(|card| IsIconic(card.id.hwnd) != 0));
                 click = s.panel.cards[0].id.hwnd;
                 s.panel.wheel(-120);
             });
             pump(400);
+            let mut expected = None;
             with_session(|s| {
                 assert_eq!(s.panel.offset, s.panel.step());
                 assert!(s.panel.cards[0].thumb.is_none());
@@ -1732,6 +2381,9 @@ mod native {
                 s.panel.sync();
                 if std::env::var_os("PANTOOLS_INTERACTIVE").is_none() {
                     s.activate(Id::get(click), false);
+                    if let Some(expansion) = &s.panel.opening {
+                        expected = Some(expansion.motion.flight.as_ref().unwrap().to);
+                    }
                 }
             });
             if std::env::var_os("PANTOOLS_INTERACTIVE").is_some() {
@@ -1744,7 +2396,30 @@ mod native {
                     pump(20)
                 }
             }
-            pump(250);
+            if let Some(r) = expected {
+                // 靠近右上角的内容在系统还原过程中最后才到位，中心色块无法发现二次展开。
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while IsIconic(click) != 0 && Instant::now() < deadline {
+                    pump(4);
+                }
+                let start = Instant::now();
+                pump(70);
+                let mut samples = Vec::new();
+                let dc = GetDC(ptr::null_mut());
+                while start.elapsed() < Duration::from_millis(260) {
+                    pump(5);
+                    let pixel = GetPixel(dc, r.right - 60, r.top + 96);
+                    samples.push((start.elapsed().as_millis(), pixel == FIXTURE_COLOR));
+                }
+                ReleaseDC(ptr::null_mut(), dc);
+                assert!(
+                    !samples.is_empty() && samples.iter().all(|&(_, ok)| ok),
+                    "展开后再次露出底色 {samples:?}"
+                );
+                pump(100);
+            } else {
+                pump(750);
+            }
             assert_eq!(
                 GetForegroundWindow(),
                 click,
@@ -1755,6 +2430,10 @@ mod native {
             with_session(|s| {
                 assert!(!s.panel.cards.iter().any(|c| c.id.hwnd == click));
                 assert!(frame(click).left >= s.layout.work.left);
+                if let Some(expected) = expected {
+                    assert!(same(frame(click), expected), "展开末帧与实窗可见边界不一致");
+                    assert!(!s.panel.opening(), "实窗稳定后应释放预览");
+                }
             });
             command(Command::Sidebar);
             pump(200);

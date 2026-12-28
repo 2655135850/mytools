@@ -33,6 +33,68 @@ fn shell(message: u32, data: &mut APPBARDATA) -> usize {
     unsafe { SHAppBarMessage(message, data) }
 }
 
+// 还原的第一帧，DWM 的可见边界可能仍缺少底部缩放边框。使用最小化前的实测值。
+#[derive(Clone, Copy)]
+struct Insets(RECT);
+impl Insets {
+    fn capture(h: HWND) -> Option<Self> {
+        if unsafe { IsZoomed(h) != 0 || IsIconic(h) != 0 } {
+            return None;
+        }
+        let raw = rect(h);
+        let visible = frame(h);
+        // 跨进程读取期间窗口也可能正在移动或最小化，不能把位置差记为边框。
+        (same(raw, rect(h))
+            && width(visible) > 0
+            && height(visible) > 0
+            && visible.left >= raw.left
+            && visible.top >= raw.top
+            && visible.right <= raw.right
+            && visible.bottom <= raw.bottom)
+            .then(|| Self::measure(raw, visible))
+    }
+    fn measure(raw: RECT, visible: RECT) -> Self {
+        Self(RECT {
+            left: visible.left - raw.left,
+            top: visible.top - raw.top,
+            right: raw.right - visible.right,
+            bottom: raw.bottom - visible.bottom,
+        })
+    }
+    fn visible(self, raw: RECT) -> RECT {
+        RECT {
+            left: raw.left + self.0.left,
+            top: raw.top + self.0.top,
+            right: raw.right - self.0.right,
+            bottom: raw.bottom - self.0.bottom,
+        }
+    }
+    fn outer(self, visible: RECT) -> RECT {
+        RECT {
+            left: visible.left - self.0.left,
+            top: visible.top - self.0.top,
+            right: visible.right + self.0.right,
+            bottom: visible.bottom + self.0.bottom,
+        }
+    }
+}
+
+// WINDOWPLACEMENT 使用工作区相对坐标。一次请求同时还原并排版。
+fn show_at(h: HWND, mut p: WINDOWPLACEMENT, r: RECT, show: SHOW_WINDOW_CMD) -> bool {
+    let info = monitor_info();
+    let dx = info.rcWork.left - info.rcMonitor.left;
+    let dy = info.rcWork.top - info.rcMonitor.top;
+    p.rcNormalPosition = RECT {
+        left: r.left - dx,
+        top: r.top - dy,
+        right: r.right - dx,
+        bottom: r.bottom - dy,
+    };
+    p.showCmd = show as u32;
+    p.flags = WPF_ASYNCWINDOWPLACEMENT;
+    unsafe { SetWindowPlacement(h, &p) != 0 }
+}
+
 pub(super) struct Layout {
     pub bar: RECT,
     pub work: RECT,
@@ -40,7 +102,7 @@ pub(super) struct Layout {
     pub registered: bool,
     reservation: Option<RECT>,
     reserved: i32,
-    touched: Vec<Id>,
+    touched: Vec<(Id, Option<Insets>)>,
 }
 impl Layout {
     pub fn new() -> Self {
@@ -78,8 +140,14 @@ impl Layout {
     pub fn update(&mut self, hwnd: HWND, opt: &Options, pinned: bool) {
         unsafe {
             let mut dy = 96;
+            let old_dpi = self.dpi;
             GetDpiForMonitor(primary(), MDT_EFFECTIVE_DPI, &mut self.dpi, &mut dy);
             self.dpi = self.dpi.clamp(96, 480);
+            if self.dpi != old_dpi {
+                for (_, insets) in &mut self.touched {
+                    *insets = None;
+                }
+            }
             if pinned && !self.registered {
                 // 托盘宿主可能提权，Explorer 的通知仅触发重新查询，不从消息读取指针。
                 ChangeWindowMessageFilterEx(hwnd, APPBAR, MSGFLT_ALLOW, ptr::null_mut());
@@ -146,21 +214,60 @@ impl Layout {
         if !id.alive() || !remember(id.hwnd, self.reserved) {
             return false;
         }
-        if !self.touched.contains(&id) {
-            self.touched.retain(|id| id.alive());
-            self.touched.push(id);
+        if !self.touched.iter().any(|&(w, _)| w == id) {
+            self.touched.retain(|(w, _)| w.alive());
+            self.touched.push((id, None));
         }
         true
     }
+    pub fn minimize(&mut self, id: Id) -> bool {
+        if !self.remember(id) {
+            return false;
+        }
+        if let Some((_, saved)) = self.touched.iter_mut().find(|(w, _)| *w == id) {
+            *saved = Insets::capture(id.hwnd);
+        }
+        unsafe { ShowWindowAsync(id.hwnd, SW_SHOWMINNOACTIVE) != 0 }
+    }
+    fn insets(&self, id: Id) -> Option<Insets> {
+        self.touched.iter().find(|(w, _)| *w == id)?.1
+    }
+    pub fn restore_at(&self, id: Id, dest: RECT) -> bool {
+        let (Some(insets), Some(p)) = (self.insets(id), placement(id.hwnd)) else {
+            return false;
+        };
+        p.flags & WPF_RESTORETOMAXIMIZED == 0
+            && show_at(id.hwnd, p, insets.outer(dest), SW_SHOWNORMAL)
+    }
     pub fn restore_session(&mut self) {
         // 只在异常重启时扫描整个桌面。普通关闭只处理本次会话修改过且身份仍匹配的窗口。
-        for id in self.touched.drain(..) {
+        for (id, _) in self.touched.drain(..) {
             if id.alive() {
                 restore(id.hwnd);
             }
         }
     }
-    pub fn fit(&mut self, id: Id, opt: &Options) {
+    // 最小化窗口的屏幕坐标在工作区外，展开终点用还原位置和主区的同一套布局规则计算。
+    pub fn destination(&self, id: Id, opt: &Options, manual: bool) -> Option<RECT> {
+        let mut r = placement(id.hwnd)?.rcNormalPosition;
+        let info = monitor_info();
+        let dx = info.rcWork.left - info.rcMonitor.left;
+        let dy = info.rcWork.top - info.rcMonitor.top;
+        r.left += dx;
+        r.right += dx;
+        r.top += dy;
+        r.bottom += dy;
+        if let Some(insets) = self.insets(id) {
+            r = insets.visible(r);
+        }
+        if manual {
+            return Some(r);
+        }
+        let resize =
+            opt.resize && unsafe { GetWindowLongW(id.hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 };
+        Some(target(self.work, r, scale(opt.margin, self.dpi), resize))
+    }
+    pub fn fit(&mut self, id: Id, opt: &Options, glide: bool) -> Option<(RECT, RECT)> {
         let h = id.hwnd;
         unsafe {
             if !id.alive()
@@ -169,12 +276,12 @@ impl Layout {
                 || width(self.work) < 100
                 || height(self.work) < 100
             {
-                return;
+                return None;
             }
             let resize = opt.resize && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
             let zoomed = IsZoomed(h) != 0;
             if zoomed && !resize && !self.needs_local_reservation() {
-                return;
+                return None;
             }
             let raw = rect(h);
             let visible = if zoomed { raw } else { frame(h) };
@@ -184,39 +291,34 @@ impl Layout {
                 scale(opt.margin, self.dpi),
                 resize || zoomed,
             );
-            let r = RECT {
-                left: dest.left + raw.left - visible.left,
-                top: dest.top + raw.top - visible.top,
-                right: dest.right + raw.right - visible.right,
-                bottom: dest.bottom + raw.bottom - visible.bottom,
+            let r = Insets::measure(raw, visible).outer(dest);
+            let offset = if glide && !zoomed {
+                (dest.left - monitor_info().rcMonitor.left).clamp(0, scale(36, self.dpi))
+            } else {
+                0
             };
-            if same(raw, r) || !self.remember(id) {
-                return;
+            if (same(raw, r) && offset == 0) || !self.remember(id) {
+                return None;
             }
             if zoomed {
-                // WINDOWPLACEMENT 使用工作区相对坐标。一次请求同时还原并排版，避免跨线程先后顺序竞态。
-                if let Some(mut p) = placement(h) {
-                    let info = monitor_info();
-                    let dx = info.rcWork.left - info.rcMonitor.left;
-                    let dy = info.rcWork.top - info.rcMonitor.top;
-                    p.rcNormalPosition = RECT {
-                        left: r.left - dx,
-                        top: r.top - dy,
-                        right: r.right - dx,
-                        bottom: r.bottom - dy,
-                    };
-                    p.showCmd = SW_SHOWNOACTIVATE as u32;
-                    p.flags = WPF_ASYNCWINDOWPLACEMENT;
-                    SetWindowPlacement(h, &p);
+                if let Some(p) = placement(h) {
+                    show_at(h, p, r, SW_SHOWNOACTIVATE);
                 }
             } else {
+                let from = RECT {
+                    left: r.left - offset,
+                    right: r.right - offset,
+                    ..r
+                };
                 place(
                     h,
                     ptr::null_mut(),
-                    r,
+                    from,
                     SWP_NOZORDER | SWP_ASYNCWINDOWPOS | if resize { 0 } else { SWP_NOSIZE },
                 );
+                return (offset > 0).then_some((from, r));
             }
+            None
         }
     }
 }
@@ -246,6 +348,36 @@ fn target(work: RECT, old: RECT, gap: i32, resize: bool) -> RECT {
 mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::MONITORINFO;
+
+    #[test]
+    fn restore_matches_visible_preview_with_invisible_resize_borders() {
+        let raw = RECT {
+            left: 300,
+            top: 150,
+            right: 660,
+            bottom: 430,
+        };
+        let visible = RECT {
+            left: 307,
+            top: 150,
+            right: 653,
+            bottom: 423,
+        };
+        let insets = Insets::measure(raw, visible);
+        assert!(same(insets.visible(raw), visible));
+        let dest = RECT {
+            left: 192,
+            top: 12,
+            right: 1908,
+            bottom: 1020,
+        };
+        let outer = insets.outer(dest);
+        assert_eq!(
+            (outer.left, outer.top, outer.right, outer.bottom),
+            (185, 12, 1915, 1027)
+        );
+        assert!(same(insets.visible(outer), dest));
+    }
 
     fn screen(left: i32, bottom: i32) -> MONITORINFO {
         let rc = RECT {

@@ -1,9 +1,10 @@
-//! 预览与主区共用背景色，切换主题时只改变 PanTools 自己的窗口。
+//! 侧栏与卡片配色，主窗口四周保留原生桌面。
 use crate::app::theme::*;
 use std::ptr;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub(super) struct Palette {
+    pub light: bool,
     pub top: u32,
     pub bottom: u32,
     pub paper: u32,
@@ -18,6 +19,7 @@ impl Palette {
     pub fn new(light: bool) -> Self {
         if light {
             Self {
+                light,
                 top: BG_WINDOW,
                 bottom: rgb(227, 231, 238),
                 paper: BG_SURFACE,
@@ -30,6 +32,7 @@ impl Palette {
             }
         } else {
             Self {
+                light,
                 top: rgb(43, 44, 49),
                 bottom: rgb(25, 26, 30),
                 paper: rgb(55, 56, 62),
@@ -73,8 +76,24 @@ impl Palette {
             }
         }
     }
-    pub fn preview(&self, dc: HDC, bounds: RECT, tone: f32, emphasis: f32, dpi: u32) {
+    pub fn preview(&self, dc: HDC, bounds: RECT, tone: Option<f32>, emphasis: f32, dpi: u32) {
         let px = |n| scale(n, dpi);
+        let Some(tone) = tone else {
+            // 玻璃上的卡片仅留细描边，避免不透明的阴影色块切断背景。
+            let rim = if self.light {
+                rgb(250, 252, 255)
+            } else {
+                rgb(103, 116, 132)
+            };
+            fill_round_rect(
+                dc,
+                bounds,
+                px(10),
+                self.paper,
+                Some(mix(rim, self.hover, emphasis)),
+            );
+            return;
+        };
         let bg = mix(self.top, self.bottom, tone);
         // 阴影跟随预览的真实宽高比，竖屏预览不会多出两侧大块实色边框。
         for (spread, depth) in [(5, 0.04), (3, 0.08), (1, 0.15)] {
