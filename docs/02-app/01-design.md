@@ -46,6 +46,7 @@
 
 ### 窗口关闭与资源释放
 
+- [窗口管理](../11-window-manager/01-management.md)默认只提供快捷开关。开始接管后创建侧栏和背景层、监听窗口事件。停止接管时归还工作区和切换键、恢复布局。下次启动会检查仍存活窗口上的恢复标记。
 - [局域网传输](../10-lan-transfer/01-transfer.md)的发送窗和接收窗可分别固定，重复启动唤回对应窗口。未固定时，点击外部会关闭空闲发送窗或隐藏接收窗。托盘右键可恢复或停止接收。停用模块或退出时释放网络监听。
 - 主设置、配置、快捷启动、鼠标快捷操作、剪贴板、文件搜索、内存清理、待办列表和 AI 结果窗共用外部点击检测。点击外部或切换应用时异步关闭，不拦截目标应用的点击。编辑框、同线程原生菜单、下拉列表和所属提示框仍可正常操作。鼠标菜单从其他工具取选区时等待时间有限，详见[鼠标快捷操作](../04-mouse-actions/01-actions.md)。
 - 主设置窗和配置窗同时打开时，点回主设置窗只关闭配置，点两窗之外则一起关闭。关闭配置相当于取消，未保存的输入会被丢弃。快捷键录制会结束，恢复原触发器。窗口关闭时销毁控件、字体和画刷，下次打开重新创建。
@@ -140,6 +141,29 @@
         "save_dir": "",
         "auto_accept": false,
         "use_https": true
+      }
+    },
+    "window_manager": {
+      "enabled": true,
+      "quick_launch": true,
+      "hotkey": "Ctrl+Alt+W",
+      "settings": {
+        "start": false,
+        "auto_hide": false,
+        "resize": true,
+        "width": "180",
+        "margin": "12",
+        "count": "6",
+        "light": false,
+        "motion": true,
+        "animation_fps": "60",
+        "switch_ms": "440",
+        "exclude": "",
+        "include": "",
+        "elevated": false,
+        "previous_key": "",
+        "next_key": "",
+        "sidebar_key": ""
       }
     },
     "mouse_actions": {

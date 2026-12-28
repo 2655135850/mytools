@@ -67,6 +67,7 @@
 | `windows/src/memory_cleaner/` | [内存清理](docs/08-memory-cleaner/01-clean.md)、会话工作集整理与系统缓存写回 | [windows/src/memory_cleaner/mod.rs](windows/src/memory_cleaner/mod.rs) · `MemoryCleaner`, `shutdown` |
 | `windows/src/todo/` | 待办管理、划选与剪贴板导入、本地数据和到期提醒 | [windows/src/todo/mod.rs](windows/src/todo/mod.rs) · `Todo`, `configure`, `shutdown` |
 | `windows/src/lan_transfer/` | 局域网按 IP 批量发送、LocalSend 发现与按需接收 | [windows/src/lan_transfer/mod.rs](windows/src/lan_transfer/mod.rs) · `LanTransfer`, `capture_selection`, `shutdown` |
+| `windows/src/window_manager/` | [窗口管理](docs/11-window-manager/01-management.md)、主屏预览、前台切换与布局恢复 | [windows/src/window_manager/mod.rs](windows/src/window_manager/mod.rs) · `WindowManager`, `configure`, `shutdown` |
 | `docs/` | 项目文档目录（按 PanKit 两级索引维护） | 已维护 |
 | `target/` | 唯一构建目录，包含研发入口 `PanTools.exe`、Cargo 缓存 `build/`、测试临时文件和按需生成的 `package/` | Git 忽略，见[构建与验证](docs/01-development/01-build.md) |
 

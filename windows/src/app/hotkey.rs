@@ -18,6 +18,7 @@ pub const TRIGGER_ID_MAIN_WINDOW: i32 = 2;
 pub(super) const MOUSE_RETRY_TIMER: usize = 9003;
 const TRIGGER_ID_TODO_SELECTION: i32 = 3;
 const TRIGGER_ID_LAN_SEND: i32 = 5;
+const TRIGGER_ID_WINDOW_BASE: i32 = 6;
 const TRIGGER_ID_PROBE: i32 = 4;
 const TRIGGER_ID_TOOL_BASE: i32 = 100;
 
@@ -128,6 +129,7 @@ pub enum HotkeyAction {
     QuickLaunch,
     TodoSelection,
     LanSend,
+    WindowManager(crate::window_manager::Command),
     LaunchTool(String),
 }
 
@@ -409,6 +411,13 @@ fn bindings(config: &AppConfig, registry: &ModuleRegistry) -> Vec<Binding> {
     {
         add(TRIGGER_ID_LAN_SEND, "选中快速发送", HotkeyAction::LanSend, key, None);
     }
+    if let Some(tool) = config.tools.get("window_manager").filter(|t| t.enabled) {
+        for (idx, (name, label, command)) in crate::window_manager::KEYS.into_iter().enumerate() {
+            if let Some(key) = tool.settings.get(name).and_then(|v| v.as_str()) {
+                add(TRIGGER_ID_WINDOW_BASE + idx as i32, label, HotkeyAction::WindowManager(command), key, None);
+            }
+        }
+    }
     result
 }
 
@@ -534,10 +543,31 @@ impl HotkeyManager {
         self.unregister_all(hwnd);
         let mut mouse_bindings = Vec::new();
         for binding in bindings(config, registry) {
+            if matches!(binding.action,HotkeyAction::WindowManager(_)) && !crate::window_manager::active() {
+                continue;
+            }
             self.register_trigger(hwnd, binding, &mut mouse_bindings);
         }
         self.mouse_bindings = mouse_bindings;
         self.restore_mouse(hwnd);
+    }
+
+    /// 会话关闭后归还切换键，保留全局开关键和其他工具的注册状态。
+    pub fn window_keys(&mut self, hwnd: HWND, config: &AppConfig, registry: &ModuleRegistry) {
+        for i in 0..crate::window_manager::KEYS.len() {
+            let id = TRIGGER_ID_WINDOW_BASE + i as i32;
+            if self.registered_kbd.remove(&id).is_some() {
+                unsafe { UnregisterHotKey(hwnd, id); }
+            }
+        }
+        self.registration_errors.retain(|(a, _)| !matches!(a, HotkeyAction::WindowManager(_)));
+        if crate::window_manager::active() {
+            for binding in bindings(config, registry) {
+                if matches!(binding.action, HotkeyAction::WindowManager(_)) {
+                    self.register_trigger(hwnd, binding, &mut Vec::new());
+                }
+            }
+        }
     }
 
     fn cancel_retry(&mut self, hwnd: HWND) {
@@ -590,6 +620,7 @@ impl HotkeyManager {
                 HotkeyAction::LaunchTool(id) => Some(id.as_str()),
                 HotkeyAction::TodoSelection => Some("todo"),
                 HotkeyAction::LanSend => Some("lan_transfer"),
+                HotkeyAction::WindowManager(_) => Some("window_manager"),
                 HotkeyAction::QuickLaunch | HotkeyAction::ShowMainWindow => None,
             };
             owner == tool_id
@@ -627,6 +658,9 @@ impl HotkeyManager {
                     self.registered_kbd.insert(id, action);
                 }
             }
+            Ok(ParsedTrigger::Mouse(_)) if matches!(action,HotkeyAction::WindowManager(_)) => {
+                self.registration_errors.push((action, format!("{label}仅支持键盘组合键")));
+            }
             Ok(ParsedTrigger::Mouse(mt)) => {
                 if mouse_bindings.iter().any(|b| b.trigger == mt) {
                     let message = format!("{label} {} 与其他触发器重复", mt.format_display());
@@ -650,6 +684,26 @@ impl HotkeyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_switch_and_custom_triggers_share_conflict_checks() {
+        let mut registry = ModuleRegistry::new();
+        registry.register(crate::window_manager::WindowManager);
+        let mut cfg = AppConfig::default();
+        cfg.ensure_tool_defaults(&registry);
+        let tool = &cfg.tools["window_manager"];
+        assert!(tool.enabled && tool.quick_launch);
+        assert_eq!(tool.hotkey, "Ctrl+Alt+W");
+        assert_eq!(tool.settings["start"], false);
+        assert_eq!(registry.quick_launch_items(&cfg, "ckgl"), [0]);
+        let mut next = cfg.clone();
+        for (key, label, _) in crate::window_manager::KEYS {
+            next.tools.get_mut("window_manager").unwrap().settings.insert(key.into(), "Alt+Space".into());
+            let err = HotkeyManager::new().validate_with(&cfg, &next, &registry, |_| unreachable!()).unwrap_err();
+            assert!(err.contains(label));
+            next = cfg.clone();
+        }
+    }
 
     #[test]
     fn changing_a_core_binding_cannot_displace_a_tool() {

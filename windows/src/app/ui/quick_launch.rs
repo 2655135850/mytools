@@ -25,7 +25,7 @@ use super::tool_icons::ToolIcons;
 use crate::app::theme::{
     ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
     DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
-    draw_text, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
+    draw_text, draw_toggle, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
 };
 use crate::app::ui::{
     WM_SEARCH_KEY, apply_dwm_rounded_corners, get_window_text, install_search_edit_subclass,
@@ -42,7 +42,7 @@ const INPUT_H: i32 = 52;
 const ITEM_H: i32 = 56;
 const FOOTER_HINT_H: i32 = 28;
 const EMPTY_BODY_H: i32 = 76;
-const MAX_VISIBLE_ITEMS: i32 = 6;
+const MAX_VISIBLE_ITEMS: i32 = 7;
 
 /// 快捷启动浮窗中的单个内置工具条目。
 #[derive(Debug, Clone)]
@@ -100,6 +100,13 @@ impl QuickLaunchState {
         };
         let h = scale(INPUT_H, self.dpi) + body_h + scale(FOOTER_HINT_H, self.dpi);
         (w, h)
+    }
+
+    fn popup_size(&self) -> (i32, i32) {
+        let (w, h) = self.desired_pixel_size();
+        // 高缩放或小屏下保留底部操作提示，超出部分沿用现有滚动列表。
+        let available = super::cursor_work_area().map_or(h, |r| r.bottom - r.top);
+        (w, h.min(available.max(1)))
     }
 
     fn client_size(&self) -> (i32, i32) {
@@ -335,6 +342,16 @@ impl QuickLaunchState {
                     text_right = pill_rc.left - scale(10, self.dpi);
                 }
 
+                if item.id == "window_manager" {
+                    let left = text_left + measure_text_width(dc, item.name, self.fonts.body_bold) + scale(10, self.dpi);
+                    let top = rc.top + scale(10, self.dpi);
+                    draw_toggle(
+                        dc,
+                        RECT { left, top, right: left + scale(30, self.dpi), bottom: top + scale(16, self.dpi) },
+                        crate::window_manager::active(),
+                        self.dpi,
+                    );
+                }
                 draw_text(
                     dc,
                     item.name,
@@ -572,7 +589,7 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>) {
         state.hovered = None;
         state.scroll_y = 0;
         state.suppress_change = true;
-        let (w, h) = state.desired_pixel_size();
+        let (w, h) = state.popup_size();
         Some((state.hwnd, state.filter_edit, w, h))
     });
 
@@ -620,7 +637,7 @@ pub fn update_filtered_items(items: Vec<QuickLaunchItem>) {
         state.selected = 0;
         state.hovered = None;
         state.scroll_y = 0;
-        let (w, h) = state.desired_pixel_size();
+        let (w, h) = state.popup_size();
         Some((state.hwnd, w, h))
     });
 
@@ -720,6 +737,36 @@ fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
         assert_eq!(sample(&state, 0), icons[original]);
     }
     destroy();
+}
+
+#[test]
+fn window_manager_switch_posts_the_tool_action_and_closes_the_launcher() {
+    use crate::app::{ACTION_QUEUE, build_quick_launch_items, build_registry, config::AppConfig};
+
+    let registry = build_registry();
+    let mut cfg = AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let items = build_quick_launch_items(&registry, &cfg, "ckgl");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "窗口管理");
+    assert!(items[0].description.contains("已关闭"));
+    ensure_created().unwrap();
+    update_filtered_items(items);
+    let (hwnd, point) = QUICK_STATE.with_borrow(|slot| {
+        let state = slot.as_ref().unwrap();
+        let row = state.row_rect(state.list_viewport(), 0);
+        let x = row.left + scale(136, state.dpi);
+        let y = row.top + scale(18, state.dpi);
+        (state.hwnd, ((y << 16) | x) as LPARAM)
+    });
+    unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point); }
+    assert!(QUICK_STATE.with_borrow(Option::is_none));
+    assert!(matches!(
+        ACTION_QUEUE.with_borrow_mut(|queue| queue.pop_front()),
+        Some(AppAction::LaunchTool(id, None)) if id == "window_manager"
+    ));
+    cfg.tools.get_mut("window_manager").unwrap().enabled = false;
+    assert!(build_quick_launch_items(&registry, &cfg, "ckgl").is_empty());
 }
 
 #[test]

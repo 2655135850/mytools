@@ -1,8 +1,10 @@
+mod annotation;
 mod detect;
 mod geometry;
 mod input;
 mod ocr_image;
 mod output;
+mod palette;
 mod overlay;
 mod pin;
 pub(crate) mod recognition;

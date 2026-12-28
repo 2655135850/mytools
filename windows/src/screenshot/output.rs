@@ -82,7 +82,25 @@ impl Image {
         }
     }
 
-    pub fn draw_line(&mut self, from: (i32, i32), to: (i32, i32), bgr: [u8; 3]) {
+    pub fn fill_box(&mut self, rect: windows_sys::Win32::Foundation::RECT, [b, g, r]: [u8; 3]) {
+        if self.validate().is_err() {
+            return;
+        }
+        let left = rect.left.max(0);
+        let right = rect.right.min(self.width - 1);
+        if left > right {
+            return;
+        }
+        for y in rect.top.max(0)..=rect.bottom.min(self.height - 1) {
+            let row = y as usize * self.width as usize;
+            let range = (row + left as usize) * 4..(row + right as usize + 1) * 4;
+            self.pixels[range]
+                .as_chunks_mut::<4>()
+                .0
+                .fill([b, g, r, 255]);
+        }
+    }
+    pub fn draw_line(&mut self, from: (i32, i32), to: (i32, i32), bgr: [u8; 3], thickness: i32) {
         if self.validate().is_err() {
             return;
         }
@@ -99,9 +117,21 @@ impl Image {
         let step_x = (end_x - x).signum();
         let step_y = (end_y - y).signum();
         let mut error = dx + dy;
+        let half = thickness / 2;
+        let other = thickness - 1 - half;
         loop {
-            for row in y.saturating_sub(1).max(0)..=y.saturating_add(1).min(self.height - 1) {
-                for col in x.saturating_sub(1).max(0)..=x.saturating_add(1).min(self.width - 1) {
+            for row in y.saturating_sub(half).max(0)..=y.saturating_add(other).min(self.height - 1)
+            {
+                for col in
+                    x.saturating_sub(half).max(0)..=x.saturating_add(other).min(self.width - 1)
+                {
+                    if thickness > 3
+                        && (2 * (row - y) + half - other).pow(2)
+                            + (2 * (col - x) + half - other).pow(2)
+                            > thickness * thickness
+                    {
+                        continue;
+                    }
                     let index = (row as usize * self.width as usize + col as usize) * 4;
                     self.pixels[index..index + 3].copy_from_slice(&bgr);
                     self.pixels[index + 3] = 255;

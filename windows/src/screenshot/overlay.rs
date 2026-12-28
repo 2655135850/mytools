@@ -2,7 +2,7 @@ use super::geometry::{
     ResizeHandle, apply_move, apply_resize, handle_points, hit_test_handle, rect_from_points,
 };
 use super::toolbar::{self, Action, Ink, InkView, Toolbar};
-use super::{output, pin, recognition, scroll};
+use super::{annotation, output, pin, recognition, scroll};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr;
@@ -10,7 +10,8 @@ use std::time::Duration;
 use windows_sys::Win32::Graphics::Gdi::{BLACKNESS, BLENDFUNCTION, GdiAlphaBlend, PatBlt};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDC_HAND, SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    EN_CHANGE, GetDlgItem, IDC_HAND, SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_CTLCOLOREDIT, WS_CLIPCHILDREN,
 };
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -320,6 +321,7 @@ impl OverlayState {
             self.to_local_rect(self.mode.active_rect()),
             self.to_local_rect(self.monitor()),
             self.dpi,
+            &self.ink,
         ))
     }
 
@@ -446,6 +448,15 @@ impl OverlayState {
                     CaptureMode::Selected { .. } if self.notice.is_some() => {
                         self.notice.as_deref().unwrap_or_default()
                     }
+                    CaptureMode::Selected { .. } if self.ink.text_clipped() => {
+                        "文字超出选区 · 请减小字号或缩短内容"
+                    }
+                    CaptureMode::Selected { .. } if self.ink.editing() => {
+                        "输入文字 · Enter 完成 · Esc 取消"
+                    }
+                    CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Text) => {
+                        "单击添加文字 · 拖动移动 · 双击修改 · Ctrl+Z 撤销"
+                    }
                     CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Box) => {
                         "拖动矩形移动 · 拖动控制点缩放 · Ctrl+Z 撤销"
                     }
@@ -521,7 +532,7 @@ thread_local! {
     static ACTIVE_OVERLAY_HWND: RefCell<HWND> = const { RefCell::new(ptr::null_mut()) };
 }
 
-/// 启动截图选区动作（自动识框 + 点击长按手动拖拽；Esc 随时退出任意模式）。
+/// 启动截图选区。输入文字时 Esc 先取消当前编辑。
 pub fn start_capture(
     save_folder: Option<PathBuf>,
     scroll_interval: Duration,
@@ -587,7 +598,7 @@ pub fn start_capture(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_w.as_ptr(),
             ptr::null(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             vrect.left,
             vrect.top,
             rect_width(vrect),
@@ -679,6 +690,12 @@ unsafe extern "system" fn esc_keyboard_hook_proc(
             let hwnd = ACTIVE_OVERLAY_HWND.with(|h| *h.borrow());
             if !hwnd.is_null() {
                 unsafe {
+                    if !GetDlgItem(hwnd, annotation::INPUT).is_null()
+                        || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd)
+                            == 0
+                    {
+                        return CallNextHookEx(ptr::null_mut(), n_code, wparam, lparam);
+                    }
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 return 1;
@@ -695,7 +712,78 @@ fn redraw(hwnd: HWND) {
     }
 }
 
+// EDIT 的创建、聚焦和销毁都会同步发送窗口消息，须在释放状态借用后执行。
+fn show_input(hwnd: HWND) {
+    let info = OVERLAY_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        Some((
+            state.toolbar()?.palette?.input?,
+            state.fonts.body,
+            state.ink.text().to_owned(),
+        ))
+    });
+    if let Some((area, font, text)) = info {
+        if !annotation::show_input(hwnd, area, font, &text) {
+            OVERLAY_STATE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.ink.finish_text(false);
+                    s.notice = Some("无法创建文字输入框".into());
+                }
+            });
+        }
+        redraw(hwnd);
+    }
+}
+
+fn finish_input(hwnd: HWND, save: bool) -> bool {
+    let input = unsafe { GetDlgItem(hwnd, annotation::INPUT) };
+    if input.is_null() {
+        return false;
+    }
+    OVERLAY_STATE.with_borrow_mut(|slot| {
+        if let Some(s) = slot {
+            s.ink.finish_text(save);
+        }
+    });
+    unsafe {
+        DestroyWindow(input);
+        SetFocus(hwnd);
+    }
+    redraw(hwnd);
+    true
+}
+
 fn run_action(hwnd: HWND, action: Action) -> Result<(), String> {
+    if action.is_style() {
+        let Some((style, dpi)) =
+            OVERLAY_STATE.with_borrow(|slot| slot.as_ref().map(|s| (s.ink.style(), s.dpi)))
+        else {
+            return Ok(());
+        };
+        if let Some(next) = style.change(hwnd, action, dpi) {
+            OVERLAY_STATE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.ink.apply_style(next, s.ink_view());
+                }
+            });
+        }
+        unsafe {
+            let edit = GetDlgItem(hwnd, annotation::INPUT);
+            if !edit.is_null() {
+                SetFocus(edit);
+            }
+        }
+        redraw(hwnd);
+        return Ok(());
+    }
+    {
+        let editing = finish_input(hwnd, !matches!(action, Action::Cancel | Action::Undo));
+        if matches!(action, Action::Confirm | Action::Cancel) || (editing && action == Action::Undo)
+        {
+            return Ok(());
+        }
+    }
     let payload = OVERLAY_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -707,7 +795,7 @@ fn run_action(hwnd: HWND, action: Action) -> Result<(), String> {
         }
         state.notice = None;
         match action {
-            Action::Pen | Action::Box => {
+            Action::Pen | Action::Box | Action::Text => {
                 state
                     .ink
                     .set_tool((state.ink.tool != Some(action)).then_some(action));
@@ -830,6 +918,30 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CTLCOLOREDIT => annotation::input_colors(wparam as HDC),
+        WM_COMMAND
+            if (wparam & 0xffff) == annotation::INPUT as usize
+                && wparam >> 16 == EN_CHANGE as usize =>
+        {
+            let text = crate::app::ui::get_window_text(lparam as HWND);
+            OVERLAY_STATE.with_borrow_mut(|slot| {
+                if let Some(state) = slot {
+                    state.ink.update_text(&text, state.ink_view());
+                }
+            });
+            redraw(hwnd);
+            0
+        }
+        annotation::FINISH => {
+            if unsafe { GetDlgItem(hwnd, annotation::INPUT) } == lparam as HWND {
+                if wparam == 0x53 {
+                    activate(hwnd, Action::Save);
+                } else {
+                    finish_input(hwnd, wparam as u16 == VK_RETURN);
+                }
+            }
+            0
+        }
         super::detect::WM_DETECTION_READY => {
             let mut pt = POINT { x: 0, y: 0 };
             unsafe {
@@ -875,7 +987,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if wparam as u16 == VK_ESCAPE {
-                close_capture();
+                if !finish_input(hwnd, false) {
+                    close_capture();
+                }
                 return 0;
             }
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
@@ -891,7 +1005,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_SETCURSOR => {
+        WM_SETCURSOR if wparam as HWND == hwnd => {
             let cursor_id = OVERLAY_STATE.with(|slot| {
                 let guard = slot.borrow();
                 let Some(state) = guard.as_ref() else {
@@ -929,6 +1043,29 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let text_click = OVERLAY_STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut()?;
+                if state.ink.tool != Some(Action::Text) || state.toolbar()?.contains(POINT { x, y })
+                {
+                    return None;
+                }
+                if state.ink.editing() {
+                    return Some(false);
+                }
+                let pt = state.client_to_screen(x, y);
+                let view = state.ink_view();
+                (contains_point(view.rect, pt.x, pt.y)
+                    && state.ink.start_text(pt, view, msg == WM_LBUTTONDBLCLK))
+                .then_some(true)
+            });
+            if let Some(begin) = text_click {
+                if begin {
+                    show_input(hwnd);
+                } else {
+                    finish_input(hwnd, true);
+                }
+                return 0;
+            }
             if msg == WM_LBUTTONDBLCLK && OVERLAY_STATE.with(|slot| {
                 slot.borrow().as_ref().is_some_and(|state| {
                     let pt = state.client_to_screen(x, y);
@@ -1179,6 +1316,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_RBUTTONUP => {
+            if finish_input(hwnd, false) {
+                return 0;
+            }
             // 右键行为：在已选区状态取消当前选区并回到自动识框；在自动识框状态直接退出截图。
             let should_close = OVERLAY_STATE.with(|slot| {
                 let mut guard = slot.borrow_mut();
@@ -1232,6 +1372,143 @@ unsafe extern "system" fn overlay_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_text_input_previews_commits_and_cancels() {
+        use crate::app::{theme::fill_rect, ui::set_window_text};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let wc = WNDCLASSW {
+                lpszClassName: windows_sys::w!("PanTools.AnnotationTest"),
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: module_handle(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                wc.lpszClassName,
+                ptr::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                440,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                wc.hInstance,
+                ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let vrect = RECT {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 440,
+            };
+            let rect = RECT {
+                left: 80,
+                top: 60,
+                right: 720,
+                bottom: 285,
+            };
+            let surface = || create_dib_surface(ptr::null_mut(), 800, 440).unwrap();
+            let (orig_dc, orig_bmp, orig_old, bits) = surface();
+            let (dim_dc, dim_bmp, dim_old, _) = surface();
+            let (back_dc, back_bmp, back_old, _) = surface();
+            fill_rect(orig_dc, vrect, rgb(246, 248, 250));
+            fill_rect(dim_dc, vrect, rgb(65, 69, 76));
+            SetBkMode(back_dc, TRANSPARENT as i32);
+            let buffers = ScreenBuffers {
+                width: 800,
+                height: 440,
+                orig_dc,
+                orig_bmp,
+                orig_old,
+                orig_bits: bits.cast(),
+                dim_dc,
+                dim_bmp,
+                dim_old,
+                back_dc,
+                back_bmp,
+                back_old,
+            };
+            OVERLAY_STATE.with_borrow_mut(|s| {
+                *s = Some(OverlayState {
+                    dpi: 96,
+                    fonts: FontSet::new(96),
+                    vrect,
+                    buffers,
+                    detector: RectDetector::capture_snapshot(),
+                    mode: CaptureMode::Selected { rect },
+                    esc_hook: ptr::null_mut(),
+                    save_folder: None,
+                    scroll_interval: Duration::from_secs(1),
+                    ink: Ink::default(),
+                    pressed: None,
+                    scroll: None,
+                    long_image: None,
+                    notice: None,
+                })
+            });
+            let key = |h, key| {
+                SendMessageW(h, WM_KEYDOWN, key as usize, 0);
+                let mut msg = std::mem::zeroed();
+                assert_ne!(
+                    PeekMessageW(
+                        &mut msg,
+                        hwnd,
+                        annotation::FINISH,
+                        annotation::FINISH,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                DispatchMessageW(&msg);
+            };
+            run_action(hwnd, Action::Text).unwrap();
+            let pos = 180 | (126 << 16);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 0, pos);
+            let edit = GetDlgItem(hwnd, annotation::INPUT);
+            assert!(!edit.is_null());
+            set_window_text(edit, "重要提示 & PanTools");
+            run_action(hwnd, Action::Color(rgb(66, 118, 255))).unwrap();
+            run_action(hwnd, Action::Size(27)).unwrap();
+            OVERLAY_STATE.with_borrow(|slot| {
+                let state = slot.as_ref().unwrap();
+                assert_eq!(state.ink.text(), "重要提示 & PanTools");
+                state.paint(dim_dc);
+                let preview = output::from_dc(dim_dc, 180, 126, 400, 60).unwrap();
+                assert!(
+                    preview
+                        .pixels
+                        .as_chunks::<4>()
+                        .0
+                        .contains(&[255, 118, 66, 255])
+                );
+            });
+            key(edit, VK_RETURN);
+            assert!(GetDlgItem(hwnd, annotation::INPUT).is_null());
+            let exported =
+                || OVERLAY_STATE.with_borrow(|s| s.as_ref().unwrap().export(Action::Copy).unwrap());
+            let before = exported();
+            assert!(
+                before
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&[255, 118, 66, 255])
+            );
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, 0, pos);
+            let edit = GetDlgItem(hwnd, annotation::INPUT);
+            assert_eq!(crate::app::ui::get_window_text(edit), "重要提示 & PanTools");
+            set_window_text(edit, "取消修改");
+            key(edit, VK_ESCAPE);
+            assert!(before.pixels == exported().pixels);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn rect_move_and_resize_stay_clamped_and_normalized() {

@@ -22,3 +22,4 @@
 | `08` | [08-memory-cleaner](08-memory-cleaner/00-README.md) | 内存清理、权限范围、各项操作和结果说明 |
 | `09` | [09-todo](09-todo/00-README.md) | 待办管理、图文导入、AI 整理、重复任务和到期提醒 |
 | `10` | [10-lan-transfer](10-lan-transfer/00-README.md) | 局域网收发、LocalSend 协议、设置与排障 |
+| `11` | [11-window-manager](11-window-manager/00-README.md) | 窗口管理、主屏侧栏、窗口切换与布局恢复 |

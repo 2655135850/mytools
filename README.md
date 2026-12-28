@@ -1,6 +1,6 @@
 # PanTools
 
-PanTools 是一款 Windows 10 / 11（x64）桌面效率工具。八个内置工具随同一个 `PanTools.exe` 运行，通过托盘、快捷启动和鼠标菜单调用。界面使用 Rust 和 Win32 原生 API 绘制。
+PanTools 是一款 Windows 10 / 11（x64）桌面效率工具。九个内置工具随同一个 `PanTools.exe` 运行，通过托盘、快捷启动和鼠标菜单调用。界面使用 Rust 和 Win32 原生 API 绘制。
 
 ## 快速上手
 
@@ -19,13 +19,14 @@ PanTools 是一款 Windows 10 / 11（x64）桌面效率工具。八个内置工�
 | [内存清理](docs/08-memory-cleaner/01-clean.md) | 在快捷启动输入 `ncql` 并回车查看占用，再按回车开始清理。重新打开可查看结果。 |
 | [待办管理](docs/09-todo/01-tasks.md) | 在快捷启动输入 `todo`，按 `Ctrl+V` 导入图文，按 `Ctrl+Enter` 保存。图片只用于编辑和整理。 |
 | [局域网传输](docs/10-lan-transfer/01-transfer.md) | 快捷启动选「局域网接收」。发送时选中内容，按侧键 2 选「局域网发送」。收发窗口可分别固定，兼容 LocalSend v2。 |
+| [窗口管理](docs/11-window-manager/01-management.md) | 按 `Ctrl+Alt+W` 或在快捷启动选「窗口管理」开启主屏侧栏。点击预览切换，再次触发关闭并恢复布局。 |
 
 ## 目录结构
 
 | 路径 | 用途 |
 | --- | --- |
 | [windows/Cargo.toml](windows/Cargo.toml)、[windows/Cargo.lock](windows/Cargo.lock) | 唯一的 Rust 工程及依赖锁定文件，包名为 `pantools`，二进制目标为 `PanTools`。 |
-| [windows/src/main.rs](windows/src/main.rs)、[windows/src/app/mod.rs](windows/src/app/mod.rs) | 程序入口和托盘宿主。八个工具各自位于 `windows/src/` 下与 `app/` 同级的目录。 |
+| [windows/src/main.rs](windows/src/main.rs)、[windows/src/app/mod.rs](windows/src/app/mod.rs) | 程序入口和托盘宿主。九个工具各自位于 `windows/src/` 下与 `app/` 同级的目录。 |
 | [.cargo/config.toml](.cargo/config.toml) | 仓库根目录的 Cargo 输出设置，引用 [Windows 链接配置](windows/.cargo/config.toml)。 |
 | `target/` | 研发入口、构建缓存和按需生成的免安装程序。Git 忽略此目录。 |
 | [docs/](docs/README.md)、[AGENTS.md](AGENTS.md) | 文档总索引和项目开发规则。 |

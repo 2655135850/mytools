@@ -103,17 +103,22 @@ pub fn apply_dwm_rounded_corners(hwnd: HWND) {
     }
 }
 
-/// 将指定宽高窗口定位到当前鼠标所在显示器的工作区中（自动避开任务栏且不超出屏幕边界）。
-pub fn position_on_cursor_monitor(hwnd: HWND, width: i32, height: i32, y_ratio: f32) {
-    // SAFETY: 查询光标所在显示器工作区并安全定位窗口。
+fn cursor_work_area() -> Option<windows_sys::Win32::Foundation::RECT> {
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            let work = info.rcWork;
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+    }
+}
+
+/// 将指定宽高窗口定位到当前鼠标所在显示器的工作区中（自动避开任务栏且不超出屏幕边界）。
+pub fn position_on_cursor_monitor(hwnd: HWND, width: i32, height: i32, y_ratio: f32) {
+    // SAFETY: 查询光标所在显示器工作区并安全定位窗口。
+    unsafe {
+        if let Some(work) = cursor_work_area() {
             let work_w = work.right - work.left;
             let work_h = work.bottom - work.top;
             let x = work.left + ((work_w - width) / 2).max(0);

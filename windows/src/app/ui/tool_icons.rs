@@ -128,6 +128,14 @@ impl ToolIcons {
                     block(left + 1, 9, left + 5, 10, 0, rgb(121, 204, 207));
                 }
             }
+            "window_manager" => {
+                let blue = rgb(57, 94, 201);
+                block(0, 3, 28, 25, 4, blue);
+                block(9, 6, 25, 22, 2, white);
+                for y in [6, 12, 18] {
+                    block(3, y, 7, y + 4, 1, rgb(140, 237, 225));
+                }
+            }
             "lan_transfer" => {
                 let blue = rgb(39, 107, 194);
                 block(13, 8, 15, 16, 0, blue);

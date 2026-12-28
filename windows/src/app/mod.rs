@@ -190,6 +190,8 @@ pub fn run() {
         *slot.borrow_mut() = Some(runtime);
     });
     configure_todo();
+    crate::window_manager::configure(true);
+    sync_window_keys();
 
     // 工具窗口按需创建，后台工作由事件和按需启用的计时器唤醒。
     // SAFETY: 标准线程消息泵。
@@ -227,6 +229,7 @@ fn build_registry() -> ModuleRegistry {
     registry.register(crate::memory_cleaner::MemoryCleaner);
     registry.register(crate::todo::Todo);
     registry.register(crate::lan_transfer::LanTransfer);
+    registry.register(crate::window_manager::WindowManager);
     registry
 }
 
@@ -314,6 +317,17 @@ pub fn tool_enabled(id: &str) -> bool {
     RUNTIME.with(|rt| rt.try_borrow().is_ok_and(|rt| {
         rt.as_ref().and_then(|rt| rt.config.tools.get(id)).is_some_and(|cfg| cfg.enabled)
     }))
+}
+
+fn sync_window_keys() {
+    REGISTRY.with_borrow(|registry| RUNTIME.with_borrow_mut(|rt| {
+        if let (Some(registry), Some(rt)) = (registry, rt) {
+            rt.hotkeys.window_keys(rt.host_hwnd, &rt.config, registry);
+        }
+    }));
+    if quick_launch::is_visible() {
+        post_action(AppAction::QuickLaunchQueryChanged);
+    }
 }
 
 fn enable_per_monitor_dpi() {
@@ -603,7 +617,11 @@ fn build_quick_launch_items(
                 } else {
                     meta.name
                 },
-                description: meta.description,
+                description: if meta.id == "window_manager" {
+                    crate::window_manager::hint()
+                } else {
+                    meta.description
+                },
                 hotkey: cfg
                     .map(|c| format_trigger_for_display(&c.hotkey))
                     .unwrap_or_default(),
@@ -769,6 +787,9 @@ fn execute_action(action: AppAction) {
                 };
                 module.launch(&ctx)
             });
+            if tool_id == "window_manager" {
+                sync_window_keys();
+            }
             if let Err(err) = launch_res {
                 show_info_message(main_window::hwnd(), "PanTools · 启动模块失败", &err);
             }
@@ -812,6 +833,7 @@ fn execute_action(action: AppAction) {
             }
         }
         AppAction::RestoreBackground => {
+            crate::window_manager::refresh_shell();
             RUNTIME.with_borrow_mut(|slot| {
                 if let Some(rt) = slot {
                     rt.tray.ensure();
@@ -840,6 +862,12 @@ fn execute_action(action: AppAction) {
                     TrayCommand::Todo => post_action(AppAction::LaunchTool("todo".into(), None)),
                     TrayCommand::Receive => post_action(AppAction::LaunchTool("lan_transfer".into(), None)),
                     TrayCommand::StopReceiving => crate::lan_transfer::stop_receiving(),
+                    TrayCommand::ToggleWindows => post_action(AppAction::LaunchTool("window_manager".into(), None)),
+                    TrayCommand::RestoreWindows => {
+                        crate::window_manager::shutdown();
+                        sync_window_keys();
+                    }
+                    TrayCommand::WindowSettings => post_action(AppAction::OpenToolConfig("window_manager".into())),
                     TrayCommand::Exit => post_action(AppAction::Exit),
                 }
             }
@@ -928,6 +956,10 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
 
     refresh_main_window();
 
+    if result.is_ok() && matches!(&target, ConfigTarget::Tool(id) if id == "window_manager") {
+        crate::window_manager::configure(false);
+        sync_window_keys();
+    }
     if result.is_ok() && matches!(&target, ConfigTarget::Tool(id) if id == "lan_transfer") {
         crate::lan_transfer::settings_changed();
     }
@@ -974,6 +1006,7 @@ fn destroy_icon_safe(icon: HICON) {
 
 fn shutdown_runtime() {
     crate::lan_transfer::shutdown();
+    crate::window_manager::shutdown();
     crate::todo::shutdown();
     crate::file_search::shutdown();
     crate::clipboard_history::shutdown(HOST_HWND.get());
@@ -1008,6 +1041,7 @@ fn dispatch_trigger_id(id: i32, point: Option<(i32, i32)>) {
             HotkeyAction::ShowMainWindow => post_action(AppAction::ShowMainWindow),
             HotkeyAction::QuickLaunch => post_action(AppAction::ToggleQuickLaunch),
             HotkeyAction::LanSend => post_action(AppAction::LanSend),
+            HotkeyAction::WindowManager(command) => crate::window_manager::command(command),
             HotkeyAction::TodoSelection => post_action(AppAction::TodoSelection),
             HotkeyAction::LaunchTool(tool_id) => post_action(AppAction::LaunchTool(tool_id, point)),
         }

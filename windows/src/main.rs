@@ -9,6 +9,7 @@ mod memory_cleaner;
 mod mouse_actions;
 mod screenshot;
 mod todo;
+mod window_manager;
 
 fn main() {
     app::run();

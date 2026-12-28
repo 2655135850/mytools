@@ -8,14 +8,31 @@ use super::detect::{contains_point, rect_eq, rect_height, rect_width};
 use super::geometry::{
     ResizeHandle, apply_move, apply_resize, handle_points, hit_test_handle, rect_from_points,
 };
-use super::output::Image;
+use super::{
+    annotation::Label,
+    output::Image,
+    palette::{Palette, Style},
+};
 use crate::app::theme::{FontSet, draw_text, fill_rect, fill_round_rect, rgb, scale};
-use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_CROSS, IDC_SIZEALL};
+use std::rc::Rc;
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_CROSS, IDC_IBEAM, IDC_SIZEALL};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Pen,
     Box,
+    Text,
+    Color(u32),
+    Size(i32),
+    CustomColor,
+    Font,
+    Bold,
+    Italic,
+    Underline,
+    Width(i32),
+    Fill(bool),
+    Confirm,
+    Cancel,
     Undo,
     Scroll,
     Copy,
@@ -26,9 +43,26 @@ pub enum Action {
     Translate,
 }
 
-const ITEMS: [(Action, &str, i32); 10] = [
+impl Action {
+    pub fn is_style(self) -> bool {
+        matches!(
+            self,
+            Self::Color(_)
+                | Self::Size(_)
+                | Self::CustomColor
+                | Self::Font
+                | Self::Bold
+                | Self::Italic
+                | Self::Underline
+                | Self::Width(_)
+                | Self::Fill(_)
+        )
+    }
+}
+const ITEMS: [(Action, &str, i32); 11] = [
     (Action::Pen, "画笔", 44),
     (Action::Box, "矩形", 44),
+    (Action::Text, "文字", 44),
     (Action::Undo, "撤销", 44),
     (Action::Scroll, "长截图", 58),
     (Action::Copy, "复制", 44),
@@ -39,7 +73,7 @@ const ITEMS: [(Action, &str, i32); 10] = [
     (Action::Translate, "图片翻译", 74),
 ];
 
-const BAR_BG: u32 = rgb(30, 32, 35);
+pub(super) const BAR_BG: u32 = rgb(30, 32, 35);
 pub(super) const BAR_TEXT: u32 = rgb(252, 252, 252);
 
 // 选区工具栏和长截图面板共用外框、分隔线与按钮样式。
@@ -96,17 +130,22 @@ pub struct Toolbar {
     buttons: [RECT; ITEMS.len()],
     divider: RECT,
     online_divider: Option<RECT>,
+    pub palette: Option<Palette>,
 }
 
 impl Toolbar {
     // 工具栏使用选区所在显示器的坐标；窄屏按比例收紧按钮。
-    pub fn new(selection: RECT, monitor: RECT, dpi: u32) -> Self {
+    pub fn new(selection: RECT, monitor: RECT, dpi: u32, ink: &Ink) -> Self {
         let gap = scale(6, dpi);
         let height = scale(34, dpi);
         let mut widths = ITEMS.map(|(_, _, width)| scale(width, dpi));
         let online = crate::ai::enabled();
         if !online {
-            widths[8..].fill(0);
+            for (width, (action, _, _)) in widths.iter_mut().zip(ITEMS) {
+                if matches!(action, Action::AiOcr | Action::Translate) {
+                    *width = 0;
+                }
+            }
         }
         let padding = gap * if online { 4 } else { 3 };
         let available = (rect_width(monitor) - padding).max(1);
@@ -121,10 +160,18 @@ impl Toolbar {
         let width: i32 = widths.iter().sum::<i32>() + padding;
         let x = (selection.right - width)
             .clamp(monitor.left, (monitor.right - width).max(monitor.left));
-        let y = if selection.bottom + gap + height <= monitor.bottom {
+        // 文字工具提前给输入行留位，开始输入时按钮不会突然换边。
+        let extra = match ink.tool {
+            Some(Action::Text) => Palette::height(dpi, true) + gap,
+            Some(_) => Palette::height(dpi, false) + gap,
+            None => 0,
+        };
+        let y = if selection.bottom + gap + height + extra <= monitor.bottom {
             selection.bottom + gap
-        } else if selection.top - gap - height >= monitor.top {
+        } else if selection.top - gap - height - extra >= monitor.top {
             selection.top - gap - height
+        } else if selection.bottom + gap + height <= monitor.bottom {
+            selection.bottom + gap
         } else {
             (selection.bottom - gap - height)
                 .clamp(monitor.top, (monitor.bottom - height).max(monitor.top))
@@ -139,14 +186,15 @@ impl Toolbar {
         let mut divider = bounds;
         let mut online_divider = None;
         let buttons = std::array::from_fn(|i| {
-            if i == 4 || (i == 8 && online) {
+            let action = ITEMS[i].0;
+            if action == Action::Copy || (action == Action::AiOcr && online) {
                 let line = RECT {
                     left: left + gap / 2,
                     right: left + gap / 2 + 1,
                     top: y + gap,
                     bottom: y + height - gap,
                 };
-                if i == 4 {
+                if action == Action::Copy {
                     divider = line;
                 } else {
                     online_divider = Some(line);
@@ -162,15 +210,45 @@ impl Toolbar {
             left = button.right;
             button
         });
+        let palette = ink.tool.map(|tool| {
+            let height = Palette::height(dpi, ink.editing());
+            let width = Palette::width(dpi, rect_width(monitor));
+            let left = x.min(monitor.right - width);
+            let below = bounds.bottom + gap;
+            let above = bounds.top - gap - height;
+            let top = if (bounds.top >= selection.bottom && below + height <= monitor.bottom)
+                || above < monitor.top
+            {
+                below.min(monitor.bottom - height).max(monitor.top)
+            } else {
+                above
+            };
+            Palette::new(
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                },
+                dpi,
+                tool,
+                ink.editing(),
+                ink.style(),
+            )
+        });
         Self {
             bounds,
             buttons,
             divider,
             online_divider,
+            palette,
         }
     }
 
     pub fn hit(&self, point: POINT) -> Option<Action> {
+        if let Some(action) = self.palette.as_ref().and_then(|p| p.hit(point)) {
+            return Some(action);
+        }
         self.buttons
             .iter()
             .position(|r| r.right > r.left && contains_point(*r, point.x, point.y))
@@ -179,6 +257,10 @@ impl Toolbar {
 
     pub fn contains(&self, point: POINT) -> bool {
         contains_point(self.bounds, point.x, point.y)
+            || self
+                .palette
+                .as_ref()
+                .is_some_and(|p| contains_point(p.bounds, point.x, point.y))
     }
 
     pub fn paint(&self, dc: HDC, fonts: &FontSet, dpi: u32, ink: &Ink, long: bool) {
@@ -202,6 +284,9 @@ impl Toolbar {
                 disabled,
             );
         }
+        if let Some(palette) = &self.palette {
+            palette.paint(dc, fonts, dpi, ink.style());
+        }
     }
 }
 
@@ -211,6 +296,8 @@ type Pixel = (i32, i32);
 struct Stroke {
     shape: Action,
     points: Vec<Pixel>,
+    style: Style,
+    label: Option<Rc<Label>>,
 }
 
 impl Stroke {
@@ -291,6 +378,13 @@ enum Drag {
 enum Undo {
     Draw,
     Edit { index: usize, original: RECT },
+    Replace { index: usize, original: Stroke },
+}
+
+struct Draft {
+    anchor: Pixel,
+    index: Option<usize>,
+    preview: Option<Stroke>,
 }
 
 #[derive(Default)]
@@ -300,6 +394,8 @@ pub struct Ink {
     selected: Option<usize>,
     drag: Option<Drag>,
     history: Vec<Undo>,
+    styles: [Style; 3],
+    draft: Option<Draft>,
 }
 
 impl Ink {
@@ -307,6 +403,7 @@ impl Ink {
         Self {
             strokes: self.strokes.clone(),
             history: self.history.clone(),
+            styles: self.styles,
             ..Self::default()
         }
     }
@@ -315,6 +412,110 @@ impl Ink {
         self.selected = None;
         self.tool = tool;
     }
+    pub fn editing(&self) -> bool {
+        self.draft.is_some()
+    }
+    pub fn start_text(&mut self, cursor: POINT, view: InkView, double_click: bool) -> bool {
+        if self.tool != Some(Action::Text) || self.editing() {
+            return false;
+        }
+        let index = self.hit(cursor, view).map(|(i, _)| i);
+        if index.is_some() && !double_click {
+            return false;
+        }
+        let preview = index.map(|i| self.strokes[i].clone());
+        let mut anchor = view.pixel(cursor);
+        if let Some(stroke) = &preview {
+            anchor = stroke.points[0];
+            self.styles[2] = stroke.style;
+        }
+        self.selected = None;
+        self.draft = Some(Draft {
+            anchor,
+            index,
+            preview,
+        });
+        true
+    }
+    pub fn text(&self) -> &str {
+        self.draft
+            .as_ref()
+            .and_then(|d| d.preview.as_ref())
+            .and_then(|s| s.label.as_ref())
+            .map_or("", |l| l.text.as_str())
+    }
+    pub fn text_clipped(&self) -> bool {
+        self.draft
+            .as_ref()
+            .and_then(|d| d.preview.as_ref())
+            .and_then(|s| s.label.as_ref())
+            .is_some_and(|l| l.clipped)
+    }
+    pub fn update_text(&mut self, text: &str, view: InkView) {
+        let Some(draft) = &mut self.draft else { return };
+        let style = self.styles[2];
+        let px = ((style.pixels(view.dpi) as i64 * view.width as i64)
+            / rect_width(view.rect).max(1) as i64)
+            .clamp(1, 384) as i32;
+        draft.preview = Label::new(text, style, px, view.width, view.height).map(|label| {
+            let x = draft.anchor.0.min(view.width - label.width);
+            let y = draft.anchor.1.min(view.height - label.height);
+            Stroke {
+                shape: Action::Text,
+                style,
+                points: vec![(x, y), (x + label.width - 1, y + label.height - 1)],
+                label: Some(Rc::new(label)),
+            }
+        });
+    }
+    fn style_index(&self) -> usize {
+        match self.tool {
+            Some(Action::Box) => 1,
+            Some(Action::Text) => 2,
+            _ => 0,
+        }
+    }
+    pub fn style(&self) -> Style {
+        self.styles[self.style_index()]
+    }
+    pub fn apply_style(&mut self, style: Style, view: InkView) {
+        let tool = self.style_index();
+        self.styles[tool] = style;
+        if let Some(index) = self.selected
+            && self.tool == Some(Action::Box)
+            && self.strokes[index].style != style
+        {
+            let original = self.strokes[index].clone();
+            self.history.push(Undo::Replace { index, original });
+            self.strokes[index].style = style;
+        }
+        if self.editing() {
+            let text = self.text().to_owned();
+            self.update_text(&text, view);
+        }
+    }
+    pub fn finish_text(&mut self, save: bool) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let Some(stroke) = draft.preview.filter(|_| save) else {
+            return;
+        };
+        if let Some(index) = draft.index {
+            let old = &self.strokes[index];
+            if let (Some(a), Some(b)) = (&old.label, &stroke.label)
+                && a.text == b.text
+                && old.style == stroke.style
+            {
+                return;
+            }
+            let original = std::mem::replace(&mut self.strokes[index], stroke);
+            self.history.push(Undo::Replace { index, original });
+        } else {
+            self.strokes.push(stroke);
+            self.history.push(Undo::Draw);
+        }
+    }
     pub fn drawing(&self) -> bool {
         self.drag.is_some()
     }
@@ -322,6 +523,9 @@ impl Ink {
         !self.strokes.is_empty()
     }
     pub fn undo(&mut self) {
+        if self.editing() {
+            return;
+        }
         if self.drawing() {
             self.cancel_drag();
             return;
@@ -333,9 +537,17 @@ impl Ink {
             }
             Some(Undo::Edit { index, original }) => {
                 self.strokes[index].set_bounds(original);
-                if self.tool == Some(Action::Box) {
+                if self.tool == Some(Action::Box) && self.strokes[index].shape == Action::Box {
                     self.selected = Some(index);
+                    self.styles[1] = self.strokes[index].style;
                 }
+            }
+            Some(Undo::Replace { index, original }) => {
+                if self.tool == Some(Action::Box) && original.shape == Action::Box {
+                    self.selected = Some(index);
+                    self.styles[1] = original.style;
+                }
+                self.strokes[index] = original;
             }
             None => {}
         }
@@ -344,7 +556,9 @@ impl Ink {
         if self.tool == Some(Action::Pen) {
             return None;
         }
-        if let Some(index) = self.selected {
+        if let Some(index) = self.selected
+            && self.strokes[index].shape == Action::Box
+        {
             let r = view.project_rect(self.strokes[index].bounds());
             if let Some(handle) = hit_test_handle(r, cursor, scale(5, view.dpi)) {
                 return Some((index, Some(handle)));
@@ -356,7 +570,9 @@ impl Ink {
             .enumerate()
             .rev()
             .find_map(|(index, stroke)| {
-                if stroke.shape != Action::Box {
+                if !matches!(stroke.shape, Action::Text | Action::Box)
+                    || self.tool.is_some_and(|tool| tool != stroke.shape)
+                {
                     return None;
                 }
                 let r = view.project_rect(stroke.bounds());
@@ -372,6 +588,7 @@ impl Ink {
         match self.hit(cursor, view) {
             Some((_, Some(handle))) => handle.cursor(),
             Some((_, None)) => IDC_SIZEALL,
+            None if self.tool == Some(Action::Text) => IDC_IBEAM,
             None => IDC_CROSS,
         }
     }
@@ -380,6 +597,9 @@ impl Ink {
         let point = view.pixel(cursor);
         if let Some((index, handle)) = self.hit(cursor, view) {
             self.selected = Some(index);
+            if self.tool == Some(Action::Box) {
+                self.styles[1] = self.strokes[index].style;
+            }
             self.drag = Some(Drag::Edit {
                 index,
                 handle,
@@ -392,10 +612,12 @@ impl Ink {
             return true;
         }
         self.selected = None;
-        if let Some(shape) = self.tool {
+        if let Some(shape @ (Action::Box | Action::Pen)) = self.tool {
             self.strokes.push(Stroke {
                 shape,
                 points: vec![point],
+                style: self.style(),
+                label: None,
             });
             self.drag = Some(Drag::Draw);
             return true;
@@ -485,24 +707,90 @@ impl Ink {
         }
     }
     pub fn paint(&self, dc: HDC, view: InkView) {
-        if !self.marked() {
-            return;
+        use windows_sys::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
+        let clip = unsafe {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                IntersectClipRect(
+                    dc,
+                    view.rect.left,
+                    view.rect.top,
+                    view.rect.right,
+                    view.rect.bottom,
+                );
+            }
+            saved
+        };
+        let hidden = self.draft.as_ref().and_then(|d| d.index);
+        let preview = self.draft.as_ref().and_then(|d| d.preview.as_ref());
+        if let Some(draft) = &self.draft
+            && preview.is_none()
+        {
+            let p = view.project(draft.anchor);
+            let height = self.styles[2].pixels(view.dpi).min(rect_height(view.rect));
+            let top = p.y.min(view.rect.bottom - height);
+            let w = scale(2, view.dpi);
+            let left = p.x.min(view.rect.right - w);
+            fill_rect(
+                dc,
+                RECT {
+                    left,
+                    top,
+                    right: left + w,
+                    bottom: top + height,
+                },
+                self.styles[2].color,
+            );
         }
         unsafe {
-            let pen = CreatePen(PS_SOLID, 3, rgb(230, 65, 48));
-            let old = SelectObject(dc, pen);
-            for stroke in &self.strokes {
+            for (i, stroke) in self.strokes.iter().enumerate() {
+                let stroke = if hidden == Some(i) {
+                    let Some(s) = preview else { continue };
+                    s
+                } else {
+                    stroke
+                };
+                if let Some(label) = &stroke.label {
+                    label.paint(dc, view.project_rect(stroke.bounds()));
+                    continue;
+                }
+                if stroke.shape == Action::Box && stroke.style.filled {
+                    let mut r = view.project_rect(stroke.bounds());
+                    r.right += 1;
+                    r.bottom += 1;
+                    fill_rect(dc, r, stroke.style.color);
+                    continue;
+                }
+                let thickness = ((stroke.style.width as f64 * rect_width(view.rect) as f64
+                    / view.width.max(1) as f64)
+                    .round() as i32)
+                    .max(1);
+                let pen = CreatePen(PS_SOLID, thickness, stroke.style.color);
+                let old = SelectObject(dc, pen);
                 stroke.segments(|a, b| {
                     let POINT { x, y } = view.project(a);
                     let POINT { x: u, y: v } = view.project(b);
                     MoveToEx(dc, x, y, std::ptr::null_mut());
                     LineTo(dc, if x == u && y == v { u + 1 } else { u }, v);
                 });
+                SelectObject(dc, old);
+                DeleteObject(pen);
             }
-            SelectObject(dc, old);
-            DeleteObject(pen);
         }
-        if let Some(index) = self.selected {
+        if hidden.is_none()
+            && let Some(stroke) = preview
+            && let Some(label) = &stroke.label
+        {
+            label.paint(dc, view.project_rect(stroke.bounds()));
+        }
+        if clip != 0 {
+            unsafe {
+                RestoreDC(dc, clip);
+            }
+        }
+        if let Some(index) = self.selected
+            && self.strokes[index].shape == Action::Box
+        {
             let r = view.project_rect(self.strokes[index].bounds());
             let d = scale(3, view.dpi);
             for (_, p) in handle_points(r) {
@@ -512,13 +800,32 @@ impl Ink {
                     right: p.x + d + 1,
                     bottom: p.y + d + 1,
                 };
-                fill_round_rect(dc, handle, 1, rgb(255, 255, 255), Some(rgb(230, 65, 48)));
+                fill_round_rect(
+                    dc,
+                    handle,
+                    1,
+                    rgb(255, 255, 255),
+                    Some(self.strokes[index].style.color),
+                );
             }
         }
     }
     pub fn apply(&self, image: &mut Image) {
         for stroke in &self.strokes {
-            stroke.segments(|a, b| image.draw_line(a, b, [48, 65, 230]));
+            if let Some(label) = &stroke.label {
+                let (x, y) = stroke.points[0];
+                label.apply(image, x, y);
+            } else {
+                let [r, g, b, _] = stroke.style.color.to_le_bytes();
+                if stroke.shape == Action::Box && stroke.style.filled {
+                    let rect = stroke.bounds();
+                    image.fill_box(rect, [b, g, r]);
+                } else {
+                    stroke.segments(|from, to| {
+                        image.draw_line(from, to, [b, g, r], stroke.style.width)
+                    });
+                }
+            }
         }
     }
 }
@@ -555,6 +862,17 @@ pub fn fit_image(bounds: RECT, width: i32, height: i32) -> RECT {
 mod tests {
     use super::*;
 
+    use super::super::palette::COLORS;
+    impl Ink {
+        fn set_style(&mut self, action: Action, view: InkView) {
+            self.apply_style(
+                self.style()
+                    .change(std::ptr::null_mut(), action, view.dpi)
+                    .unwrap(),
+                view,
+            );
+        }
+    }
     fn view() -> InkView {
         InkView {
             rect: RECT {
@@ -578,6 +896,151 @@ mod tests {
         ));
         ink.extend(POINT { x: to.0, y: to.1 }, v);
         ink.finish();
+    }
+
+    #[test]
+    fn variable_width_fill_and_style_undo_match_the_output() {
+        let v = view();
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Pen));
+        let custom = rgb(12, 35, 168);
+        ink.set_style(Action::Color(custom), v);
+        ink.set_style(Action::Width(8), v);
+        drag(&mut ink, v, (0, 10), (100, 10));
+        ink.set_tool(Some(Action::Box));
+        assert_eq!(ink.style().color, COLORS[0]);
+        drag(&mut ink, v, (50, 35), (140, 80));
+        ink.set_style(Action::Fill(true), v);
+        let mut image = Image {
+            width: 201,
+            height: 101,
+            pixels: vec![255; 201 * 101 * 4],
+        };
+        ink.apply(&mut image);
+        let pixels = image.pixels.as_chunks::<4>().0;
+        let line = (0..30)
+            .filter(|y| pixels[y * 201 + 24] == [168, 35, 12, 255])
+            .count();
+        assert_eq!(line, 8);
+        assert_eq!(pixels[49 * 201 + 80], [48, 65, 230, 255]);
+        ink.undo();
+        assert!(!ink.style().filled);
+        image.pixels.fill(255);
+        ink.apply(&mut image);
+        assert_eq!(image.pixels.as_chunks::<4>().0[49 * 201 + 80], [255; 4]);
+        ink.set_tool(Some(Action::Pen));
+        assert_eq!((ink.style().width, ink.style().color), (8, custom));
+    }
+    #[test]
+    fn colors_remain_per_stroke_and_text_can_move_change_and_undo() {
+        let v = view();
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Pen));
+        drag(&mut ink, v, (5, 5), (55, 5));
+        ink.set_tool(Some(Action::Box));
+        ink.set_style(Action::Color(COLORS[3]), v);
+        drag(&mut ink, v, (8, 20), (45, 50));
+        ink.set_tool(Some(Action::Text));
+        ink.set_style(Action::Color(COLORS[5]), v);
+        assert!(ink.start_text(POINT { x: 60, y: 30 }, v, false));
+        ink.update_text("示例", v);
+        ink.finish_text(true);
+        let render = |ink: &Ink| {
+            let mut image = Image {
+                width: 201,
+                height: 101,
+                pixels: vec![255; 201 * 101 * 4],
+            };
+            ink.apply(&mut image);
+            image.pixels
+        };
+        let original = render(&ink);
+        let pixels = original.as_chunks::<4>().0;
+        assert_eq!(pixels[5 * 201 + 10], [48, 65, 230, 255]);
+        assert_eq!(pixels[20 * 201 + 10], [123, 201, 59, 255]);
+        assert!(pixels.contains(&[255, 118, 66, 255]));
+        assert!(render(&ink.for_pin()) == original);
+        drag(&mut ink, v, (65, 35), (95, 55));
+        assert_eq!(ink.strokes[2].points[0], (90, 50));
+        let moved = render(&ink);
+        assert!(moved != original);
+        assert!(ink.start_text(POINT { x: 96, y: 53 }, v, true));
+        ink.update_text("改", v);
+        ink.set_style(Action::Color(rgb(0, 0, 0)), v);
+        ink.set_style(Action::Size(12), v);
+        ink.finish_text(true);
+        assert!(render(&ink).as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
+        ink.undo();
+        assert!(render(&ink) == moved);
+        ink.undo();
+        assert!(render(&ink) == original);
+        ink.undo();
+        assert_eq!(ink.strokes.len(), 2);
+    }
+
+    #[test]
+    fn long_text_wraps_and_warns_if_it_cannot_fit() {
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Text));
+        let v = view();
+        assert!(ink.start_text(POINT { x: 180, y: 90 }, v, false));
+        ink.update_text("这里是一行需要换行的中文标注", v);
+        assert!(!ink.text_clipped());
+        ink.finish_text(true);
+        let rect = ink.strokes[0].bounds();
+        assert!(rect_height(rect) > 40 && rect.bottom < v.height && rect.right < v.width);
+        assert!(ink.start_text(POINT { x: 180, y: 90 }, v, true));
+        ink.update_text(&"文字".repeat(60), v);
+        assert!(ink.text_clipped());
+        ink.finish_text(false);
+        assert_eq!(ink.history.len(), 1);
+    }
+    #[test]
+    fn text_styles_fit_monitor_and_scaled_image_edges() {
+        for dpi in [96, 120, 144, 192] {
+            let monitor = RECT {
+                left: -800,
+                top: 0,
+                right: 0,
+                bottom: 600,
+            };
+            let rect = fit_image(monitor, 800, 3000);
+            let v = InkView {
+                rect,
+                width: 800,
+                height: 3000,
+                dpi,
+            };
+            let mut ink = Ink::default();
+            ink.set_tool(Some(Action::Text));
+            let pt = POINT {
+                x: rect.right - 1,
+                y: rect.bottom - 1,
+            };
+            assert!(ink.start_text(pt, v, false));
+            ink.update_text("   ", v);
+            ink.finish_text(true);
+            assert!(!ink.marked());
+            assert!(ink.start_text(pt, v, false));
+            let bar = Toolbar::new(rect, monitor, dpi, &ink);
+            let palette = bar.palette.as_ref().unwrap();
+            let input = palette.input.unwrap();
+            assert!(input.left >= monitor.left && input.right <= monitor.right);
+            for (action, button) in &palette.options {
+                assert!(button.left >= monitor.left && button.right <= monitor.right);
+                assert!(button.top >= monitor.top && button.bottom <= monitor.bottom);
+                let center = POINT {
+                    x: (button.left + button.right) / 2,
+                    y: (button.top + button.bottom) / 2,
+                };
+                assert!(bar.contains(center) && bar.hit(center) == Some(*action));
+            }
+            ink.update_text("边界", v);
+            ink.finish_text(true);
+            let r = ink.strokes[0].bounds();
+            assert_eq!((r.right, r.bottom), (799, 2999));
+            assert!(r.left >= 0 && r.top >= 0);
+        }
     }
 
     #[test]
@@ -675,7 +1138,7 @@ mod tests {
             ),
             (499, 2999)
         );
-        let bar = Toolbar::new(v, bounds, 96);
+        let bar = Toolbar::new(v, bounds, 96, &Ink::default());
         assert!(bar.bounds.left >= bounds.left && bar.bounds.right <= bounds.right);
     }
 }

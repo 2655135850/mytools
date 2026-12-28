@@ -10,7 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_Z,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
@@ -18,6 +18,7 @@ use windows_sys::core::w;
 use super::detect::{rect_height, rect_width};
 use super::output::{self, Image};
 use super::toolbar::{Action, BAR_TEXT, Ink, InkView, fit_image};
+use super::{annotation, palette::Palette};
 use crate::app::theme::{
     ACCENT, DoubleBuffer, FontSet, draw_text, fill_rect, fill_round_rect, rgb, scale,
 };
@@ -33,6 +34,7 @@ const SAVE: usize = 4;
 const CLOSE: usize = 5;
 const BOX: usize = 6;
 const DONE: usize = 7;
+const TEXT: usize = 8;
 const CONTROL_MASK: usize = 0x0008;
 const ZOOM_TIMER: usize = 1;
 const ZOOM_KEY: u32 = rgb(255, 0, 255);
@@ -46,6 +48,9 @@ struct Pin {
     fit_zoom: f64,
     wheel: i32,
     zoom_hint: HWND,
+    palette: HWND,
+    palette_fonts: Option<FontSet>,
+    palette_pressed: Option<Action>,
 }
 
 impl Pin {
@@ -291,6 +296,9 @@ pub fn show(
             fit_zoom,
             wheel: 0,
             zoom_hint: ptr::null_mut(),
+            palette: ptr::null_mut(),
+            palette_fonts: None,
+            palette_pressed: None,
             drag: None,
             image,
             save_dir,
@@ -311,6 +319,7 @@ unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool) {
         for (id, label, action) in [
             (EDIT, "编辑 · 自由涂鸦", Action::Pen),
             (BOX, "编辑 · 矩形", Action::Box),
+            (TEXT, "编辑 · 文字", Action::Text),
         ] {
             let style = if tool == Some(action) {
                 MF_STRING | MF_CHECKED
@@ -357,6 +366,219 @@ unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool) {
     }
 }
 
+// 贴图可能比工具栏小，样式面板使用所属弹窗，不占用图像像素。
+unsafe fn refresh_palette(owner: HWND, pin: *mut Pin) {
+    unsafe {
+        let Some(tool) = (*pin).ink.tool else {
+            let h = mem::take(&mut (*pin).palette);
+            if !h.is_null() {
+                DestroyWindow(h);
+            }
+            (*pin).palette_fonts = None;
+            return;
+        };
+        let dpi = window_dpi(owner);
+        let mut rect = mem::zeroed();
+        GetWindowRect(owner, &mut rect);
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(
+            MonitorFromPoint(
+                POINT {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            ),
+            &mut info,
+        ) == 0
+        {
+            return;
+        }
+        let work = info.rcWork;
+        let editing = (*pin).ink.editing();
+        let width = Palette::width(dpi, rect_width(work));
+        let height = Palette::height(dpi, editing);
+        let gap = scale(6, dpi);
+        let x = rect.left.clamp(work.left, work.right - width);
+        let y = if rect.bottom + gap + height <= work.bottom {
+            rect.bottom + gap
+        } else if rect.top - gap - height >= work.top {
+            rect.top - gap - height
+        } else {
+            (work.bottom - height - gap).max(work.top)
+        };
+        if (*pin).palette.is_null() {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(palette_proc),
+                hInstance: module_handle(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_HAND),
+                lpszClassName: w!("PanTools.PinPalette"),
+                ..mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                wc.lpszClassName,
+                ptr::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                x,
+                y,
+                width,
+                height,
+                owner,
+                ptr::null_mut(),
+                wc.hInstance,
+                ptr::null(),
+            );
+            if h.is_null() {
+                (*pin).ink.finish_text(false);
+                (*pin).ink.set_tool(None);
+                return;
+            }
+            (*pin).palette = h;
+            (*pin).palette_fonts = Some(FontSet::new(dpi));
+            crate::app::ui::apply_dwm_rounded_corners(h);
+        }
+        let h = (*pin).palette;
+        let flags = if IsWindowVisible(owner) != 0 {
+            SWP_SHOWWINDOW
+        } else {
+            0
+        };
+        SetWindowPos(h, HWND_TOPMOST, x, y, width, height, flags | SWP_NOACTIVATE);
+        let input = GetDlgItem(h, annotation::INPUT);
+        if editing && input.is_null() {
+            let bar = Palette::new(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+                dpi,
+                tool,
+                true,
+                (*pin).ink.style(),
+            );
+            let initial = (*pin).ink.text().to_owned();
+            let font = (*pin).palette_fonts.as_ref().unwrap().body;
+            if !annotation::show_input(h, bar.input.unwrap(), font, &initial) {
+                (*pin).ink.finish_text(false);
+                refresh_palette(owner, pin);
+                return;
+            }
+        } else if !editing && !input.is_null() {
+            DestroyWindow(input);
+            SetFocus(owner);
+        }
+        InvalidateRect(h, ptr::null(), 0);
+    }
+}
+
+unsafe extern "system" fn palette_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let owner = GetWindow(h, GW_OWNER);
+        let pin = GetWindowLongPtrW(owner, GWLP_USERDATA) as *mut Pin;
+        if pin.is_null() || (*pin).palette != h {
+            return DefWindowProcW(h, msg, w, l);
+        }
+        let dpi = window_dpi(owner);
+        let bar = || {
+            let mut bounds = mem::zeroed();
+            GetClientRect(h, &mut bounds);
+            Palette::new(
+                bounds,
+                dpi,
+                (*pin).ink.tool.unwrap_or(Action::Pen),
+                (*pin).ink.editing(),
+                (*pin).ink.style(),
+            )
+        };
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                let mut ps = mem::zeroed();
+                let dc = BeginPaint(h, &mut ps);
+                let palette = bar();
+                let b =
+                    DoubleBuffer::new(dc, rect_width(palette.bounds), rect_height(palette.bounds));
+                let canvas = b.as_ref().map_or(dc, |v| v.hdc);
+                SetBkMode(canvas, TRANSPARENT as i32);
+                palette.paint(
+                    canvas,
+                    (*pin).palette_fonts.as_ref().unwrap(),
+                    dpi,
+                    (*pin).ink.style(),
+                );
+                if let Some(b) = b {
+                    b.present(dc);
+                }
+                EndPaint(h, &ps);
+            }
+            WM_CTLCOLOREDIT => return annotation::input_colors(w as _),
+            WM_COMMAND
+                if w & 0xffff == annotation::INPUT as usize && w >> 16 == EN_CHANGE as usize =>
+            {
+                let text = get_window_text(l as HWND);
+                let view = (*pin).ink_view(owner);
+                (*pin).ink.update_text(&text, view);
+                InvalidateRect(owner, ptr::null(), 0);
+            }
+            annotation::FINISH if GetDlgItem(h, annotation::INPUT) == l as HWND => {
+                (*pin).ink.finish_text(w != VK_ESCAPE as usize);
+                refresh_palette(owner, pin);
+                InvalidateRect(owner, ptr::null(), 0);
+                if w == 0x53 {
+                    SendMessageW(owner, WM_COMMAND, SAVE, 0);
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let pt = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                let hit = bar().hit(pt);
+                if msg == WM_LBUTTONDOWN {
+                    (*pin).palette_pressed = hit;
+                    SetCapture(h);
+                    return 0;
+                }
+                let pressed = (*pin).palette_pressed.take();
+                ReleaseCapture();
+                let Some(action) = hit.filter(|_| hit == pressed) else {
+                    return 0;
+                };
+                if action.is_style() {
+                    let style = (*pin).ink.style();
+                    let next = style.change(h, action, dpi);
+                    if IsWindow(h) == 0 || GetWindowLongPtrW(owner, GWLP_USERDATA) != pin as isize {
+                        return 0;
+                    }
+                    if let Some(next) = next {
+                        let view = (*pin).ink_view(owner);
+                        (*pin).ink.apply_style(next, view);
+                    }
+                    let input = GetDlgItem(h, annotation::INPUT);
+                    if !input.is_null() {
+                        SetFocus(input);
+                    }
+                } else {
+                    (*pin).ink.finish_text(action == Action::Confirm);
+                    refresh_palette(owner, pin);
+                }
+                InvalidateRect(h, ptr::null(), 0);
+                InvalidateRect(owner, ptr::null(), 0);
+            }
+            WM_CAPTURECHANGED => (*pin).palette_pressed = None,
+            WM_KEYDOWN => return SendMessageW(owner, msg, w, l),
+            WM_CLOSE => return SendMessageW(owner, WM_COMMAND, DONE, 0),
+            _ => return DefWindowProcW(h, msg, w, l),
+        }
+        0
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pin;
@@ -387,7 +609,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return 1;
             }
             WM_MOUSEWHEEL if w & CONTROL_MASK != 0 => {
-                if (*state).drag.is_some() || (*state).ink.drawing() {
+                if (*state).drag.is_some() || (*state).ink.drawing() || (*state).ink.editing() {
                     return 0;
                 }
                 let cursor = POINT {
@@ -409,6 +631,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     ) != 0
                 {
                     InvalidateRect(hwnd, ptr::null(), 0);
+                    if (*state).ink.tool.is_some() {
+                        refresh_palette(hwnd, state);
+                    }
                     let label = (*state).zoom_label((*state).ink_view(hwnd).rect);
                     (*state).zoom_hint = show_zoom_hint(hwnd, (*state).zoom_hint, cursor, &label);
                 }
@@ -465,7 +690,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     y: (l >> 16) as i16 as i32,
                 };
                 if begin {
-                    if (*state).ink.begin(cursor, view) {
+                    if (*state).ink.editing() {
+                        (*state).ink.finish_text(true);
+                        refresh_palette(hwnd, state);
+                    } else if (*state)
+                        .ink
+                        .start_text(cursor, view, msg == WM_LBUTTONDBLCLK)
+                    {
+                        refresh_palette(hwnd, state);
+                    } else if (*state).ink.begin(cursor, view) {
                         SetCapture(hwnd);
                     }
                 } else {
@@ -473,6 +706,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 if msg == WM_LBUTTONUP {
                     (*state).ink.finish();
+                    refresh_palette(hwnd, state);
                     ReleaseCapture();
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -485,20 +719,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
             }
             WM_CONTEXTMENU => {
-                popup(hwnd, (*state).ink.tool, (*state).ink.marked());
+                if (*state).ink.editing() {
+                    (*state).ink.finish_text(false);
+                    refresh_palette(hwnd, state);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                } else {
+                    popup(hwnd, (*state).ink.tool, (*state).ink.marked());
+                }
             }
             WM_COMMAND => match w & 0xffff {
-                EDIT | BOX | DONE => {
+                EDIT | BOX | TEXT | DONE => {
+                    (*state).ink.finish_text(true);
                     let tool = match w & 0xffff {
                         EDIT => Some(Action::Pen),
                         BOX => Some(Action::Box),
+                        TEXT => Some(Action::Text),
                         _ => None,
                     };
                     (*state).ink.set_tool(tool);
+                    refresh_palette(hwnd, state);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 UNDO => {
                     (*state).ink.undo();
+                    refresh_palette(hwnd, state);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 COPY | SAVE => {
@@ -522,13 +766,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_KEYDOWN if w == VK_Z as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
                 if !(*state).ink.drawing() {
                     (*state).ink.undo();
+                    refresh_palette(hwnd, state);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
             }
             WM_KEYDOWN if w == VK_ESCAPE as usize => {
+                if (*state).ink.editing() {
+                    (*state).ink.finish_text(false);
+                    refresh_palette(hwnd, state);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    return 0;
+                }
                 if (*state).ink.tool.is_some() {
                     let drawing = (*state).ink.drawing();
                     (*state).ink.set_tool(None);
+                    refresh_palette(hwnd, state);
                     if drawing {
                         ReleaseCapture();
                     }
@@ -566,6 +818,93 @@ mod tests {
             fit_zoom: 1.0,
             wheel: 0,
             zoom_hint: ptr::null_mut(),
+            palette: ptr::null_mut(),
+            palette_fonts: None,
+            palette_pressed: None,
+        }
+    }
+
+    #[test]
+    fn hidden_pin_edits_text_and_shapes_with_shared_palette() {
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: w!("PanTools.PinStyleTest"),
+                hInstance: module_handle(),
+                ..mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let owner = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                wc.lpszClassName,
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                120,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                wc.hInstance,
+                ptr::null(),
+            );
+            assert!(!owner.is_null());
+            let pin = Box::into_raw(Box::new(test_pin(240, 120)));
+            SetWindowLongPtrW(owner, GWLP_USERDATA, pin as isize);
+            SendMessageW(owner, WM_COMMAND, TEXT, 0);
+            let bar = (*pin).palette;
+            assert!(!bar.is_null() && IsWindowVisible(bar) == 0);
+            SendMessageW(owner, WM_LBUTTONDOWN, 0, (12 << 16) | 16);
+            let edit = GetDlgItem(bar, annotation::INPUT);
+            assert!(!edit.is_null());
+            set_window_text(edit, "贴图文字");
+            let click = |action| {
+                let mut rect = mem::zeroed();
+                GetClientRect(bar, &mut rect);
+                let palette = Palette::new(
+                    rect,
+                    window_dpi(owner),
+                    (*pin).ink.tool.unwrap(),
+                    (*pin).ink.editing(),
+                    (*pin).ink.style(),
+                );
+                let r = palette
+                    .options
+                    .iter()
+                    .find(|(a, _)| *a == action)
+                    .unwrap()
+                    .1;
+                let pos = (((r.top + r.bottom) / 2) << 16) | ((r.left + r.right) / 2);
+                SendMessageW(bar, WM_LBUTTONDOWN, 0, pos as isize);
+                SendMessageW(bar, WM_LBUTTONUP, 0, pos as isize);
+            };
+            click(Action::Bold);
+            click(Action::Underline);
+            click(Action::Color(rgb(66, 118, 255)));
+            click(Action::Confirm);
+            assert!(GetDlgItem(bar, annotation::INPUT).is_null());
+            assert!(
+                (*pin)
+                    .rendered()
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&[255, 118, 66, 255])
+            );
+            SendMessageW(owner, WM_COMMAND, BOX, 0);
+            click(Action::Fill(true));
+            SendMessageW(owner, WM_LBUTTONDOWN, 0, (65 << 16) | 30);
+            SendMessageW(owner, WM_LBUTTONUP, 0, (94 << 16) | 120);
+            assert_eq!(
+                (*pin).rendered().pixels.as_chunks::<4>().0[80 * 240 + 75],
+                [48, 65, 230, 255]
+            );
+            SendMessageW(owner, WM_COMMAND, EDIT, 0);
+            click(Action::Width(12));
+            assert_eq!((*pin).ink.style().width, 12);
+            SendMessageW(owner, WM_COMMAND, DONE, 0);
+            assert_eq!(IsWindow(bar), 0);
+            DestroyWindow(owner);
         }
     }
 
