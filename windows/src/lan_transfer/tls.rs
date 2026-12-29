@@ -18,6 +18,8 @@ use tokio_rustls::{
 use x509_parser::parse_x509_certificate;
 
 // 客户端和服务端共用 ring 的 TLS 套件与握手签名验证算法。
+// rustls 0.23.48 因 ring 不支持后量子密钥交换而弃用该入口。改用 aws-lc-rs 需新增 C 依赖与 NASM 构建链，
+// 局域网会话已按证书指纹核对对端身份，暂保留 ring。
 #[allow(deprecated)]
 fn default_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()

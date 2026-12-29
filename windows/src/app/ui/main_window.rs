@@ -545,6 +545,19 @@ impl MainWindowState {
         );
         draw_text(
             dc,
+            crate::app::VERSION_LABEL,
+            RECT {
+                left: btn_rc.left + scale(10, self.dpi),
+                top: btn_rc.top + scale(3, self.dpi),
+                right: btn_rc.right - scale(34, self.dpi),
+                bottom: btn_rc.top + scale(24, self.dpi),
+            },
+            self.fonts.caption,
+            TEXT_MUTED,
+            windows_sys::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
             "开机启动 · 全局快捷键 · 重复启动 · 配置和数据目录",
             RECT {
                 left: btn_rc.left + scale(10, self.dpi),

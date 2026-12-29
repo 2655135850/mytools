@@ -52,6 +52,8 @@ use crate::app::ui::{module_handle, show_info_message, to_wide};
 const HOST_CLASS_NAME: &str = "PanToolsTrayHostWindow";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\PanTools_SingleInstance_Mutex";
 const WAKEUP_MSG_NAME: &str = "PanTools_Wakeup_ShowSettings";
+/// 程序版本取自 Cargo.toml，与 EXE 版本资源同源。
+pub const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 const WM_APP_DRAIN_ACTIONS: u32 = WM_APP + 10;
 
@@ -695,11 +697,12 @@ fn execute_action(action: AppAction) {
                 })
             });
             if let Some((specs, values)) = payload {
+                let subtitle = format!("{VERSION_LABEL} · 开机自启动、全局快捷键与文件目录");
                 config_window::open(
                     ConfigTarget::AppCore,
                     "App 本体设置 · PanTools",
                     "App 本体设置",
-                    "开机自启动、全局快捷键与文件目录",
+                    &subtitle,
                     specs,
                     values,
                 );
@@ -763,9 +766,9 @@ fn execute_action(action: AppAction) {
             let snap = RUNTIME.with(|slot| {
                 slot.borrow()
                     .as_ref()
-                    .map(|rt| (rt.config.tool_config(&tool_id), rt.config_dir.clone()))
+                    .map(|rt| rt.config.tool_config(&tool_id))
             });
-            let Some((tool_cfg, config_dir)) = snap else {
+            let Some(tool_cfg) = snap else {
                 return;
             };
             if !tool_cfg.enabled {
@@ -780,10 +783,8 @@ fn execute_action(action: AppAction) {
                     return Err(format!("未找到内部模块：{tool_id}"));
                 };
                 let ctx = LaunchContext {
-                    owner_hwnd: 0,
                     trigger_point,
                     tool_config: &tool_cfg,
-                    config_dir: &config_dir,
                 };
                 module.launch(&ctx)
             });

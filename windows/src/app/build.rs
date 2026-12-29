@@ -1,4 +1,4 @@
-//! 在 Cargo 的 OUT_DIR 内生成程序图标，并通过 Windows GNU 资源编译器链接到 EXE。
+//! 在 Cargo 的 OUT_DIR 内生成程序图标和版本信息，并通过 Windows GNU 资源编译器链接到 EXE。
 use std::{env, fs, path::PathBuf, process::Command};
 
 const SIZES: &[usize] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
@@ -61,12 +61,52 @@ fn icon() -> Vec<u8> {
     data
 }
 
+// 资源脚本只用 ASCII，避免 windres 按系统代码页解析中文。版本号与程序内展示的同取 Cargo.toml。
+fn resource_script() -> String {
+    let part = |name| env::var(name).unwrap().parse::<u16>().unwrap();
+    let (major, minor, patch) = (
+        part("CARGO_PKG_VERSION_MAJOR"),
+        part("CARGO_PKG_VERSION_MINOR"),
+        part("CARGO_PKG_VERSION_PATCH"),
+    );
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    format!(
+        r#"1 ICON "PanTools.ico"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "PanTools"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "PanTools"
+      VALUE "LegalCopyright", "GPL-3.0"
+      VALUE "OriginalFilename", "PanTools.exe"
+      VALUE "ProductName", "PanTools"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    )
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=src/app/build.rs");
+    println!("cargo::rerun-if-changed=Cargo.toml");
     println!("cargo::rerun-if-env-changed=WINDRES");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("PanTools.ico"), icon()).unwrap();
-    fs::write(out.join("PanTools.rc"), "1 ICON \"PanTools.ico\"\n").unwrap();
+    fs::write(out.join("PanTools.rc"), resource_script()).unwrap();
     let status = Command::new(env::var_os("WINDRES").unwrap_or_else(|| "windres".into()))
         .current_dir(&out)
         .env("TMPDIR", &out)
@@ -82,7 +122,7 @@ fn main() {
         ])
         .status()
         .expect("需要 GNU windres，请检查 PATH 或设置 WINDRES 指向资源编译器");
-    assert!(status.success(), "编译 PanTools 程序图标失败");
+    assert!(status.success(), "编译 PanTools 程序资源失败");
     println!(
         "cargo::rustc-link-arg={}",
         out.join("PanTools-icon.o").display()

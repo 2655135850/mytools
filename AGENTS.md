@@ -92,7 +92,7 @@ Windows 各工具均实现 `windows/src/app/module.rs` 中的 `ToolModule`，由
 
 项目的 `.cargo/config.toml` 将 Cargo 产物放入 `target\build\`。构建和清理前核对 `cargo metadata --manifest-path windows/Cargo.toml --no-deps --format-version 1` 返回的 `target_directory` 和 `build_directory`，确保两者均指向该目录。测试临时文件也放在 `target\` 内，测试结束后清理本次创建的文件。
 
-构建需要 MinGW GCC、`ar` 和 GNU `windres`（可通过 `WINDRES` 指定）。[图标构建脚本](windows/src/app/build.rs)在 Cargo 输出目录内生成图标资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标。
+构建需要 MinGW GCC、`ar` 和 GNU `windres`（可通过 `WINDRES` 指定）。[资源构建脚本](windows/src/app/build.rs)在 Cargo 输出目录内生成图标与 `VERSIONINFO` 版本资源。调试入口和免安装 EXE 都必须内嵌同一套多尺寸程序图标与版本信息。
 
 1. 运行 `cargo check --manifest-path windows/Cargo.toml` 检查类型。
 2. 运行 `cargo test --manifest-path windows/Cargo.toml`。涉及 OCR 时，按[构建与验证](docs/01-development/01-build.md)核对语言包并运行系统识别测试。
@@ -102,7 +102,7 @@ Windows 各工具均实现 `windows/src/app/module.rs` 中的 `ToolModule`，由
 
 1. **单一入口**。研发只从 `target\PanTools.exe` 启动，不从 Cargo 中间目录启动程序，不另建快捷方式或备份版本。
 2. **更新与清理**。替换前核对进程路径并正常退出占用该文件的托盘实例。构建成功才更新入口，失败时保留可用版本。清理 Cargo 缓存只针对 `target\build\`，禁止整体删除 `target\`。
-3. **打包只生成免安装 EXE**。日常研发默认不打包。工程没有安装版、正式版或自动发布流程。用户要求打包时，仅以当前代码构建可独立运行的单文件。打包禁止创建系统启动项、计划任务、安装记录或项目外程序副本。
+3. **打包只生成免安装 EXE**。日常研发默认不打包，工程没有安装版；推送 `v*` 标签由 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在检查通过后构建并上传免安装 `PanTools.exe` 与校验文件到 GitHub Release。本地按用户要求打包时，仅以当前代码构建可独立运行的单文件。打包禁止创建系统启动项、计划任务、安装记录或项目外程序副本。
 4. **明确要求打包时**，按[单文件打包](docs/01-development/01-build.md#单文件打包)执行 `cargo build --manifest-path windows/Cargo.toml --release --locked`。`release` 只是优化构建参数。成功后仅复制 `target\build\release\PanTools.exe` 到 `target\package\PanTools.exe`，核对哈希、嵌入图标和目录内容。重复打包保留已有用户文件，个人配置、待办、凭据和构建缓存都不随 EXE 打包。打包不替换 `target\PanTools.exe`，不自动运行程序或写入用户配置。
 
 ## 技能索引

@@ -5,7 +5,7 @@
 - 操作系统：Windows 10 / 11（x64）
 - Rust 工具链：已核实 `rustc 1.100.1`（`stable-x86_64-pc-windows-gnu`）
 - 局域网传输使用的 rustls 以 `ring` 为加密提供方。构建需要 MinGW GCC 与 `ar`，本机由 w64devkit 提供。Cargo 为子进程设置项目内的 `TMPDIR`，GNU 编译中间文件保留在 `target/build/`，无需修改系统环境。
-- 图标资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
+- 图标和版本资源编译使用 GNU `windres`。在 PowerShell 执行 `windres --version` 可确认工具可用。本机使用 w64devkit 提供的版本，也可通过 `WINDRES` 指定其可执行文件路径。该工具仅在构建时使用。
 - 链接配置：[根配置](../../.cargo/config.toml)为仓库根命令引用 [Windows 工程配置](../../windows/.cargo/config.toml)，后者为 `x86_64-pc-windows-gnu` 配置 `-C link-self-contained=yes`，强制使用 Rust 自带 MinGW 运行库，避免与系统 `PATH` 中外部 GCC（如 `w64devkit` 缺少 `libgcc_eh`）冲突。
 
 调试配置保留行号信息（`profile.dev.debug = "line-tables-only"`），减少日常重编的符号数据。研发时从 `target\PanTools.exe` 启动托盘。
@@ -45,11 +45,18 @@ if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $pac
 Get-ChildItem -LiteralPath .\target\package -Force
 ```
 
-验证本次只向打包目录写入 `target\package\PanTools.exe`，没有替换研发入口 `target\PanTools.exe` 或覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块。修改[图标构建脚本](../../windows/src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
+验证本次只向打包目录写入 `target\package\PanTools.exe`，没有替换研发入口 `target\PanTools.exe` 或覆盖个人数据。用 Windows 图标提取接口或资源管理器大小图标视图检查深色圆角底板、三个白块和右上角绿块，并核对文件属性中的 `FileVersion`/`ProductVersion` 与 `windows/Cargo.toml` 一致。修改[资源构建脚本](../../windows/src/app/build.rs)时，额外核对 EXE 的 `RT_GROUP_ICON` 含 16、20、24、32、40、48、64、96、128、256 像素的 32 位图标，透明边角正常。无需启动程序即可完成检查。
 
 只交付 `target\package\PanTools.exe`。构建缓存、个人配置、加密密钥和待办原文均不随程序分发。打包不启动程序、不安装、不注册启动项。
 
 两个免安装入口共用单实例互斥体和[启动授权流程](../02-app/01-design.md#登录启动与权限)。切换入口前先从托盘退出原实例。若重复启动未能唤醒设置窗，可从已有托盘打开设置。
+
+### 持续集成与标签发布
+
+仓库通过 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) 在 `windows-latest`（MSYS2 MinGW64 + `stable-x86_64-pc-windows-gnu`）上执行自动检查和标签发布：
+
+- **推送 `master` 或 PR**：执行 `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（均带 `--locked`）。
+- **推送 `v*` 标签**：验证通过后校验标签与 `windows/Cargo.toml` 的 `version` 一致（例如 `v0.1.0` 对应 `0.1.0`），构建优化版 `PanTools.exe` 并生成 `PanTools.exe.sha256`，上传至同名 GitHub Release。
 
 ## 3. 项目内构建与清理
 

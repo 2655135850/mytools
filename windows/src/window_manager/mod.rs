@@ -337,10 +337,8 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         let cfg = ToolConfig::default();
         let ctx = LaunchContext {
-            owner_hwnd: 0,
             trigger_point: None,
             tool_config: &cfg,
-            config_dir: std::path::Path::new("."),
         };
         let a = panel::Panel::new(false).unwrap();
         let b = panel::Panel::new(false).unwrap();

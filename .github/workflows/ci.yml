@@ -1,0 +1,113 @@
+# 推送 master 或提交 PR 时检查、静态分析并测试。推送 v* 标签时在验证通过后构建免安装 EXE 并上传到同名 Release。
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MANIFEST: windows/Cargo.toml
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ring 需要 MinGW GCC 与 ar，图标和版本资源需要 GNU windres。
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+      - name: Add MinGW to PATH
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+
+      - name: Install Rust (windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows -> ../target/build
+
+      - name: Check
+        run: cargo check --manifest-path ${{ env.MANIFEST }} --locked --all-targets
+      - name: Clippy
+        run: cargo clippy --manifest-path ${{ env.MANIFEST }} --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path ${{ env.MANIFEST }} --locked
+
+  release:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+      - name: Add MinGW to PATH
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+
+      - name: Install Rust (windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      # 标签必须与 Cargo.toml 的版本一致，保证 EXE 版本资源和设置窗显示的版本与 Release 对应。
+      - name: Check tag matches Cargo version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --manifest-path $env:MANIFEST --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $meta.packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "标签 $env:GITHUB_REF_NAME 与 Cargo.toml 版本 v$version 不一致"
+          }
+
+      - name: Build release
+        run: cargo build --manifest-path ${{ env.MANIFEST }} --release --locked
+
+      - name: Upload to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $exe = Join-Path $dist 'PanTools.exe'
+          Copy-Item -LiteralPath target/build/release/PanTools.exe -Destination $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  PanTools.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe "$exe.sha256" --clobber
+          } else {
+            gh release create $tag $exe "$exe.sha256" --title "PanTools $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw '上传 Release 失败' }

@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::app::config::{AppConfig, ToolConfig};
 
 /// 统一配置项的值类型，同时用于 App 本体设置与各内部工具模块配置。
@@ -31,7 +29,6 @@ pub enum SettingKind {
     /// 读取失败的系统设置仅展示状态，不参与编辑、重置和保存。
     Unavailable,
     Toggle,
-    #[allow(dead_code)]
     Text { placeholder: &'static str },
     Secret,
     EditableSelect {
@@ -40,7 +37,6 @@ pub enum SettingKind {
     },
     /// 触发按键/热键录制器；`allow_mouse = true` 时同时支持鼠标侧键/中键/长按右键与键盘组合键。
     Hotkey { allow_mouse: bool },
-    #[allow(dead_code)]
     Select { options: &'static [SelectOption] },
     ReadOnlyPath,
 }
@@ -75,13 +71,10 @@ pub struct ToolMeta {
 }
 
 /// 内部模块被触发启动时获得的只读上下文。
-#[allow(dead_code)]
 pub struct LaunchContext<'a> {
-    pub owner_hwnd: isize,
     /// 鼠标触发时的屏幕坐标。键盘与菜单启动时为空。
     pub trigger_point: Option<(i32, i32)>,
     pub tool_config: &'a ToolConfig,
-    pub config_dir: &'a Path,
 }
 
 /// 内部工具模块契约：单进程源码直调，不做外部插件加载。
