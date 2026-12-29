@@ -59,10 +59,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
-# 仅为窗口切换测试创建隔离桌面。
-windows-sys = { version = "0.59", features = ["Win32_System_StationsAndDesktops"] }
-
 [profile.dev]
 # 保留回溯行号，减少 Windows GNU 调试链接需要处理的符号数据。
 debug = "line-tables-only"

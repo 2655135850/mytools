@@ -24,9 +24,6 @@ const CMD_EXIT: u32 = 1003;
 const CMD_TODO: u32 = 1004;
 const CMD_RECEIVE: u32 = 1005;
 const CMD_STOP_RECEIVING: u32 = 1006;
-const CMD_WINDOWS: u32 = 1007;
-const CMD_LAYOUT: u32 = 1008;
-const CMD_WINDOW_SETTINGS: u32 = 1009;
 
 thread_local! {
     static LAN_NOTICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -91,9 +88,6 @@ pub enum TrayCommand {
     Todo,
     Receive,
     StopReceiving,
-    ToggleWindows,
-    RestoreWindows,
-    WindowSettings,
     Exit,
 }
 
@@ -224,15 +218,6 @@ impl TrayIcon {
                     to_wide("待办管理").as_ptr(),
                 );
             }
-            if crate::app::tool_enabled("window_manager") {
-                let active = crate::window_manager::active();
-                let label = if active { "暂停窗口管理" } else { "开启窗口管理" };
-                AppendMenuW(menu, MF_STRING, CMD_WINDOWS as usize, to_wide(label).as_ptr());
-                if active {
-                    AppendMenuW(menu, MF_STRING, CMD_LAYOUT as usize, to_wide("恢复所有窗口布局并关闭").as_ptr());
-                }
-                AppendMenuW(menu, MF_STRING, CMD_WINDOW_SETTINGS as usize, to_wide("窗口管理设置").as_ptr());
-            }
             if crate::lan_transfer::receiving() {
                 AppendMenuW(menu, MF_STRING, CMD_RECEIVE as usize, to_wide("打开局域网接收").as_ptr());
                 AppendMenuW(menu, MF_STRING, CMD_STOP_RECEIVING as usize, to_wide("停止接收").as_ptr());
@@ -261,9 +246,6 @@ impl TrayIcon {
                 CMD_TODO => Some(TrayCommand::Todo),
                 CMD_RECEIVE => Some(TrayCommand::Receive),
                 CMD_STOP_RECEIVING => Some(TrayCommand::StopReceiving),
-                CMD_WINDOWS => Some(TrayCommand::ToggleWindows),
-                CMD_LAYOUT => Some(TrayCommand::RestoreWindows),
-                CMD_WINDOW_SETTINGS => Some(TrayCommand::WindowSettings),
                 CMD_EXIT => Some(TrayCommand::Exit),
                 _ => None,
             }

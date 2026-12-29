@@ -25,7 +25,7 @@ use super::tool_icons::ToolIcons;
 use crate::app::theme::{
     ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
     DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
-    draw_text, draw_toggle, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
+    draw_text, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
 };
 use crate::app::ui::{
     WM_SEARCH_KEY, apply_dwm_rounded_corners, get_window_text, install_search_edit_subclass,
@@ -342,16 +342,6 @@ impl QuickLaunchState {
                     text_right = pill_rc.left - scale(10, self.dpi);
                 }
 
-                if item.id == "window_manager" {
-                    let left = text_left + measure_text_width(dc, item.name, self.fonts.body_bold) + scale(10, self.dpi);
-                    let top = rc.top + scale(10, self.dpi);
-                    draw_toggle(
-                        dc,
-                        RECT { left, top, right: left + scale(30, self.dpi), bottom: top + scale(16, self.dpi) },
-                        crate::window_manager::active(),
-                        self.dpi,
-                    );
-                }
                 draw_text(
                     dc,
                     item.name,
@@ -737,36 +727,6 @@ fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
         assert_eq!(sample(&state, 0), icons[original]);
     }
     destroy();
-}
-
-#[test]
-fn window_manager_switch_posts_the_tool_action_and_closes_the_launcher() {
-    use crate::app::{ACTION_QUEUE, build_quick_launch_items, build_registry, config::AppConfig};
-
-    let registry = build_registry();
-    let mut cfg = AppConfig::default();
-    cfg.ensure_tool_defaults(&registry);
-    let items = build_quick_launch_items(&registry, &cfg, "ckgl");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "窗口管理");
-    assert!(items[0].description.contains("已关闭"));
-    ensure_created().unwrap();
-    update_filtered_items(items);
-    let (hwnd, point) = QUICK_STATE.with_borrow(|slot| {
-        let state = slot.as_ref().unwrap();
-        let row = state.row_rect(state.list_viewport(), 0);
-        let x = row.left + scale(136, state.dpi);
-        let y = row.top + scale(18, state.dpi);
-        (state.hwnd, ((y << 16) | x) as LPARAM)
-    });
-    unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, 0, point); }
-    assert!(QUICK_STATE.with_borrow(Option::is_none));
-    assert!(matches!(
-        ACTION_QUEUE.with_borrow_mut(|queue| queue.pop_front()),
-        Some(AppAction::LaunchTool(id, None)) if id == "window_manager"
-    ));
-    cfg.tools.get_mut("window_manager").unwrap().enabled = false;
-    assert!(build_quick_launch_items(&registry, &cfg, "ckgl").is_empty());
 }
 
 #[test]
