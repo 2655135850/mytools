@@ -1,6 +1,6 @@
 [package]
 name = "pantools"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 build = "src/app/build.rs"
 description = "Windows 个人一体化极简效率工具"
