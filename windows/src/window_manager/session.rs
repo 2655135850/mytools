@@ -119,6 +119,8 @@ pub(super) struct Session {
     main_frame: Option<RECT>,
     initialized: bool,
     parking: Vec<Id>,
+    suppressed: Vec<(panel::RestoreGuard, Instant)>,
+    allowed_cache: Vec<(Id, bool)>,
     opening: Option<Opening>,
     cycle: Option<Cycle>,
     pub pinned: bool,
@@ -166,6 +168,8 @@ impl Session {
             main_frame: None,
             initialized: false,
             parking: Vec::new(),
+            suppressed: Vec::new(),
+            allowed_cache: Vec::new(),
             opening: None,
             cycle: None,
             paused: false,
@@ -183,10 +187,30 @@ impl Session {
         self.layout.release(self.panel.hwnd);
         self.refresh(true);
     }
+    fn prune_guards(&mut self) {
+        let now = Instant::now();
+        self.suppressed
+            .retain(|(g, until)| g.id().alive() && now < *until);
+    }
+    fn release_guard_for(&mut self, id: Id) {
+        self.suppressed.retain(|(g, _)| g.id() != id);
+    }
+    fn is_allowed(&mut self, id: Id) -> bool {
+        if let Some(&(_, ok)) = self.allowed_cache.iter().find(|(w, _)| *w == id) {
+            return ok;
+        }
+        let ok = allowed(id, &self.options);
+        if self.allowed_cache.len() > 96 {
+            self.allowed_cache.retain(|(w, _)| w.alive());
+        }
+        self.allowed_cache.push((id, ok));
+        ok
+    }
     pub fn refresh(&mut self, arrange: bool) {
         self.refresh_for(unsafe { GetForegroundWindow() }, arrange);
     }
     pub fn refresh_for(&mut self, foreground: HWND, mut arrange: bool) {
+        self.prune_guards();
         let screen = monitor_info().rcMonitor;
         if fullscreen(foreground, screen) {
             if !self.paused {
@@ -196,6 +220,7 @@ impl Session {
                 self.positioned = None;
                 self.requested = None;
                 self.opening = None;
+                self.suppressed.clear();
             }
             return;
         }
@@ -214,7 +239,7 @@ impl Session {
         let mut found = Vec::new();
         for h in windows() {
             if let Some(id) = candidate(h)
-                && (self.order.contains(&id) || allowed(id, &self.options))
+                && (self.order.contains(&id) || self.is_allowed(id))
             {
                 found.push(id);
             }
@@ -253,8 +278,6 @@ impl Session {
         {
             return;
         }
-        let external =
-            self.initialized && front.is_some() && front != self.main && front != self.requested;
         if self.requested.is_some() && self.requested == front {
             self.requested = None;
         }
@@ -288,10 +311,7 @@ impl Session {
             if (!self.manual.contains(&id) || blocked_maximize)
                 && unsafe { IsWindowEnabled(id.hwnd) != 0 }
             {
-                let glide = external && self.panel.motion() && foreground == id.hwnd;
-                if let Some((from, to)) = self.layout.fit(id, &self.options, glide) {
-                    self.panel.arrive(id, from, to);
-                }
+                self.layout.fit(id, &self.options);
             }
             self.positioned = Some(id);
         }
@@ -351,7 +371,13 @@ impl Session {
             {
                 continue;
             }
+            // 抑制旧窗口最小化回任务栏的系统过渡动画，避免与缩回左侧卡片的自绘动效同时播放。
+            let guard = panel::RestoreGuard::suppress(id);
             if self.layout.minimize(id) {
+                if let Some(g) = guard {
+                    self.suppressed
+                        .push((g, Instant::now() + Duration::from_millis(240)));
+                }
                 self.parking.push(id);
             }
         }
@@ -368,7 +394,7 @@ impl Session {
             || !self.order.contains(&id)
             || !id.alive()
             || candidate(id.hwnd) != Some(id)
-            || !allowed(id, &self.options)
+            || !self.is_allowed(id)
         {
             return;
         }
@@ -383,14 +409,14 @@ impl Session {
         self.panel.cancel_switch();
         self.opening = None;
         self.requested = None;
+        self.release_guard_for(id);
         self.panel.focus_result(None);
-        let exchanging = self.main_frame.is_some();
         if unsafe { IsIconic(id.hwnd) != 0 && IsWindowEnabled(id.hwnd) != 0 }
             && self.layout.remember(id)
             && let Some(to) = self
                 .layout
                 .destination(id, &self.options, self.manual.contains(&id))
-            && self.panel.open_from_slot(id, to, exchanging)
+            && self.panel.open_from_slot(id, to)
         {
             self.opening = Some(Opening {
                 id,
@@ -415,10 +441,11 @@ impl Session {
     }
     fn focus(&mut self, id: Id, destination: Option<RECT>) {
         let h = id.hwnd;
-        if !id.alive() || candidate(h) != Some(id) || !allowed(id, &self.options) {
+        if !id.alive() || candidate(h) != Some(id) || !self.is_allowed(id) {
             panel::schedule(self.panel.hwnd);
             return;
         }
+        self.release_guard_for(id);
         unsafe {
             if IsIconic(h) != 0 && self.layout.remember(id) {
                 if let Some(dest) = destination
@@ -426,6 +453,7 @@ impl Session {
                     && self.layout.restore_at(id, dest)
                 {
                     self.positioned = Some(id);
+                    self.main_frame = Some(dest);
                 } else {
                     ShowWindowAsync(h, SW_RESTORE);
                 }
@@ -444,6 +472,7 @@ impl Session {
         panel::schedule(self.panel.hwnd);
     }
     pub fn check_focus(&mut self) {
+        self.prune_guards();
         if self.opening.is_some() {
             self.panel.cancel_switch();
             self.finish_opening();
@@ -506,6 +535,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.hooks.take();
+        self.suppressed.clear();
         self.panel.suspend();
         self.layout.release(self.panel.hwnd);
         self.layout.restore_session();

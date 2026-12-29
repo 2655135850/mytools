@@ -15,12 +15,12 @@ fn handoff_waits_for_stable_bounds_and_fades_only_once() {
     assert_eq!(h.opacity(at(0), None, a), 255);
     assert_eq!(h.opacity(at(16), Some(b), a), 255);
     assert_eq!(h.opacity(at(32), Some(a), a), 255);
-    assert_eq!(h.opacity(at(48), Some(a), a), 255);
-    assert_eq!(h.opacity(at(64), Some(a), a), 255);
-    let mid = h.opacity(at(104), Some(a), a);
+    assert_eq!(h.opacity(at(56), Some(a), a), 255);
+    assert_eq!(h.opacity(at(72), Some(a), a), 255);
+    let mid = h.opacity(at(112), Some(a), a);
     assert!((1..255).contains(&mid));
-    assert!(h.opacity(at(124), None, a) < mid);
-    assert_eq!(h.opacity(at(144), Some(b), a), 0);
+    assert!(h.opacity(at(132), None, a) < mid);
+    assert_eq!(h.opacity(at(152), Some(b), a), 0);
 
     let mut constrained = Handoff::new(start);
     assert_eq!(constrained.opacity(at(45), Some(b), a), 255);

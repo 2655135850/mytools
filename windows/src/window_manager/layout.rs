@@ -267,7 +267,7 @@ impl Layout {
             opt.resize && unsafe { GetWindowLongW(id.hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 };
         Some(target(self.work, r, scale(opt.margin, self.dpi), resize))
     }
-    pub fn fit(&mut self, id: Id, opt: &Options, glide: bool) -> Option<(RECT, RECT)> {
+    pub fn fit(&mut self, id: Id, opt: &Options) {
         let h = id.hwnd;
         unsafe {
             if !id.alive()
@@ -276,12 +276,12 @@ impl Layout {
                 || width(self.work) < 100
                 || height(self.work) < 100
             {
-                return None;
+                return;
             }
             let resize = opt.resize && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
             let zoomed = IsZoomed(h) != 0;
             if zoomed && !resize && !self.needs_local_reservation() {
-                return None;
+                return;
             }
             let raw = rect(h);
             let visible = if zoomed { raw } else { frame(h) };
@@ -292,33 +292,21 @@ impl Layout {
                 resize || zoomed,
             );
             let r = Insets::measure(raw, visible).outer(dest);
-            let offset = if glide && !zoomed {
-                (dest.left - monitor_info().rcMonitor.left).clamp(0, scale(36, self.dpi))
-            } else {
-                0
-            };
-            if (same(raw, r) && offset == 0) || !self.remember(id) {
-                return None;
+            if same(raw, r) || !self.remember(id) {
+                return;
             }
             if zoomed {
                 if let Some(p) = placement(h) {
                     show_at(h, p, r, SW_SHOWNOACTIVATE);
                 }
             } else {
-                let from = RECT {
-                    left: r.left - offset,
-                    right: r.right - offset,
-                    ..r
-                };
                 place(
                     h,
                     ptr::null_mut(),
-                    from,
+                    r,
                     SWP_NOZORDER | SWP_ASYNCWINDOWPOS | if resize { 0 } else { SWP_NOSIZE },
                 );
-                return (offset > 0).then_some((from, r));
             }
-            None
         }
     }
 }

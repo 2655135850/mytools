@@ -44,7 +44,7 @@ const FRAME_RATES: &[SelectOption] = &[
     },
 ];
 const DEFAULT_FPS: &str = FRAME_RATES[1].value;
-const DEFAULT_SWITCH_MS: i32 = 440;
+const DEFAULT_SWITCH_MS: i32 = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -120,7 +120,7 @@ impl ToolModule for WindowManager {
             toggle(
                 "light",
                 "浅色主题",
-                "切换侧栏毛玻璃的浅色与深色，透明效果跟随系统",
+                "切换悬浮卡片、角标与胶囊标题的浅色与深色",
                 false,
             ),
             toggle(

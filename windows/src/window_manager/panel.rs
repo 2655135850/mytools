@@ -218,8 +218,9 @@ impl Flight {
         }
     }
     fn draw(&self, t: f32, entering: bool) -> bool {
+        // 展开时直接从侧栏卡片当前位置高不透明度起飞，避免点击瞬间卡片先消失变透明再淡入的闪烁。
         let alpha = if entering {
-            (255.0 * ease(t / 0.48)) as u8
+            (215.0 + 40.0 * ease(t / 0.25)) as u8
         } else {
             (242.0 * (1.0 - ease((t - 0.4) / 0.6))) as u8
         };
@@ -290,15 +291,24 @@ impl Transition {
             .min(1.)
     }
 }
-// IsIconic 和窗口边界会先于系统的任务栏还原动画到位。只在自绘展开交接时
-// 抑制目标窗口的 DWM 过渡，取消、打断和正常结束都由同一条释放路径处理。
-struct RestoreGuard(Id);
+// IsIconic 和窗口边界会先于系统的任务栏缩放动画到位。最小化退场和自绘展开交接期间均抑制 DWM 原生过渡，
+// 取消、打断和正常结束都由同一条释放路径交回系统控制。
+pub(super) struct RestoreGuard(Id);
 impl RestoreGuard {
     fn acquire(id: Id) -> Option<Self> {
         if !id.alive() || unsafe { IsIconic(id.hwnd) == 0 } {
             return None;
         }
-        Self::set(id.hwnd, TRUE).then(|| Self(id))
+        Self::suppress(id)
+    }
+    pub(super) fn suppress(id: Id) -> Option<Self> {
+        if !id.alive() {
+            return None;
+        }
+        Self::set(id.hwnd, TRUE).then_some(Self(id))
+    }
+    pub(super) fn id(&self) -> Id {
+        self.0
     }
     fn set(hwnd: HWND, disabled: BOOL) -> bool {
         unsafe {
@@ -354,9 +364,8 @@ impl Handoff {
                 if let Some((last, since)) = self.stable
                     && same(r, last)
                 {
-                    // 已经逐像素对齐的窗口只需确认连续几帧稳定。应用自行限宽或
-                    // 改变排版时保留较长的观察期，避免露出未完成的还原画面。
-                    let aligned = same(r, target) && now >= since + Duration::from_millis(24);
+                    // 已经逐像素对齐的窗口等待约 2–3 帧让 GPU 交换链完成首帧绘制，避免遮罩过早淡出闪白屏。
+                    let aligned = same(r, target) && now >= since + Duration::from_millis(40);
                     let settled = now >= self.start + Duration::from_millis(140)
                         && now >= since + Duration::from_millis(60);
                     // 若系统拒绝设置属性，从实窗出现后起算，盖住原生还原动效。
@@ -375,13 +384,15 @@ impl Handoff {
                 self.stable = None;
             }
         }
-        if self.fading.is_some() {
-            self.restore.take();
-        }
-        self.fading.map_or(255, |start| {
+        let alpha = self.fading.map_or(255, |start| {
             let t = now.saturating_duration_since(start).as_secs_f32() / 0.08;
             (255. * (1. - ease(t))) as u8
-        })
+        });
+        // 保持过渡抑制锁直到遮罩彻底淡出，防止异步还原中途再次触发系统过渡动画。
+        if alpha == 0 {
+            self.restore.take();
+        }
+        alpha
     }
 }
 struct Expansion {
@@ -418,38 +429,6 @@ impl Expansion {
 struct Slide {
     from: i32,
     start: Instant,
-}
-// 外部打开的窗口已获得焦点，只平移真实窗口，避免重新最小化或逐帧缩放内容。
-struct Arrival {
-    id: Id,
-    from: RECT,
-    to: RECT,
-    start: Instant,
-    last_x: i32,
-}
-impl Arrival {
-    fn advance(&mut self, progress: f32) -> bool {
-        if !self.id.alive()
-            || unsafe {
-                IsIconic(self.id.hwnd) != 0
-                    || IsWindowVisible(self.id.hwnd) == 0
-                    || IsZoomed(self.id.hwnd) != 0
-            }
-        {
-            return false;
-        }
-        let r = travel(self.from, self.to, progress);
-        if self.last_x != r.left {
-            place(
-                self.id.hwnd,
-                ptr::null_mut(),
-                r,
-                SWP_NOZORDER | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-            );
-            self.last_x = r.left;
-        }
-        r.left != self.to.left
-    }
 }
 impl Slide {
     fn width_at(&self, target: i32, now: Instant) -> i32 {
@@ -489,7 +468,6 @@ pub(super) struct Panel {
     last_frame: Instant,
     returning: Option<Transition>,
     opening: Option<Expansion>,
-    arrival: Option<Arrival>,
     fonts: FontSet,
     dpi: u32,
     area: RECT,
@@ -553,7 +531,6 @@ impl Panel {
                 last_frame: Instant::now(),
                 returning: None,
                 opening: None,
-                arrival: None,
                 fonts: FontSet::new(96),
                 dpi: 96,
                 area: zeroed(),
@@ -577,7 +554,6 @@ impl Panel {
     }
     pub fn suspend(&mut self) {
         self.frames.take();
-        self.arrival = None;
         self.opening = None;
         self.returning = None;
         self.slide = None;
@@ -717,9 +693,9 @@ impl Panel {
         let h = self.step() * visible;
         let top = (height(self.area) - h) / 2;
         RECT {
-            left: self.s(7),
+            left: self.s(8),
             top,
-            right: width(self.area) - self.s(7),
+            right: width(self.area) - self.s(8),
             bottom: top + h,
         }
     }
@@ -732,7 +708,7 @@ impl Panel {
         let top = v.top + self.step() * i as i32 - self.offset;
         RECT {
             top,
-            bottom: top + self.step() - self.s(5),
+            bottom: top + self.step() - self.s(8),
             ..v
         }
     }
@@ -857,27 +833,10 @@ impl Panel {
         Some(to)
     }
     pub fn cancel_switch(&mut self) {
-        self.arrival = None;
         self.opening = None;
         self.returning = None;
     }
-    pub fn motion(&self) -> bool {
-        self.motion
-    }
-    pub fn arrive(&mut self, id: Id, from: RECT, to: RECT) {
-        self.arrival = Some(Arrival {
-            id,
-            from,
-            to,
-            start: Instant::now(),
-            last_x: from.left,
-        });
-        self.animate();
-    }
     pub fn stop_arrival(&mut self, id: Id) {
-        if self.arrival.as_ref().is_some_and(|a| a.id == id) {
-            self.arrival = None;
-        }
         if self
             .opening
             .as_ref()
@@ -900,7 +859,7 @@ impl Panel {
             handoff.positioned = true;
         }
     }
-    pub fn open_from_slot(&mut self, id: Id, to: RECT, exchanging: bool) -> bool {
+    pub fn open_from_slot(&mut self, id: Id, to: RECT) -> bool {
         if !self.motion {
             return false;
         }
@@ -910,17 +869,15 @@ impl Panel {
         let Some(flight) = Flight::new(id, from, to) else {
             return false;
         };
-        // 收回先行，展开在后半程接力。两段共享用户设置的总时长。
-        let delay = if exchanging {
-            self.switch_time.mul_f32(0.32)
-        } else {
-            Duration::ZERO
-        };
+        // 在卡片从侧栏移除前先落好首帧浮层，消除零延迟起飞时的首帧空窗闪烁。
+        if !flight.draw(0., true) {
+            return false;
+        }
         self.opening = Some(Expansion {
             motion: Transition {
                 id,
-                start: Instant::now() + delay,
-                duration: self.switch_time - delay,
+                start: Instant::now(),
+                duration: self.switch_time,
                 flight: Some(flight),
             },
             handoff: None,
@@ -936,14 +893,22 @@ impl Panel {
             return;
         };
         let mut flight = Flight::new(id, from, to);
-        // 任务栏或外部启动已把新窗口放到前台，旧窗口的动画不能再次挡住它。
-        if let (Some(f), Some(main)) = (&flight, front)
-            && main.alive()
-            && unsafe { IsIconic(main.hwnd) == 0 }
-        {
+        // 展开新窗口或外部已切换主窗口时，把退场浮层排在新窗口/新浮层下方，避免遮挡目标窗口。
+        if let Some(f) = &flight {
             let flags = SWP_NOSIZE | SWP_NOMOVE;
-            place(f.hwnd, HWND_NOTOPMOST, f.bounds, flags);
-            place(f.hwnd, main.hwnd, f.bounds, flags | SWP_SHOWWINDOW);
+            if let Some(incoming) = self
+                .opening
+                .as_ref()
+                .and_then(|o| o.motion.flight.as_ref())
+            {
+                place(f.hwnd, incoming.hwnd, f.bounds, flags | SWP_SHOWWINDOW);
+            } else if let Some(main) = front
+                && main.alive()
+                && unsafe { IsIconic(main.hwnd) == 0 }
+            {
+                place(f.hwnd, HWND_NOTOPMOST, f.bounds, flags);
+                place(f.hwnd, main.hwnd, f.bounds, flags | SWP_SHOWWINDOW);
+            }
         }
         if flight.as_ref().is_some_and(|f| !f.draw(0., false)) {
             flight = None
@@ -952,7 +917,7 @@ impl Panel {
             id,
             start: Instant::now(),
             duration: if self.opening() {
-                self.switch_time.mul_f32(0.59)
+                self.switch_time.mul_f32(0.75)
             } else {
                 self.switch_time
             },
@@ -984,17 +949,18 @@ impl Panel {
             }
             let returning = self.returning.as_ref().filter(|r| r.id == card.id);
             let t = returning.map_or(1., |r| ease(r.progress(Instant::now())));
-            let inset = s(10) - (card.emphasis * s(4) as f32).round() as i32;
+            let lift = (card.emphasis * s(3) as f32).round() as i32;
             let shift = if returning.is_some_and(|r| r.flight.is_none()) {
                 ((1. - t) * s(12) as f32).round() as i32
             } else {
                 0
             };
+            // 左侧为应用图标角标预留叠放空间，避免进入 DWM 缩略图区域被系统合成层遮挡。
             let area = RECT {
-                left: row.left + inset + shift,
-                top: row.top + inset,
-                right: row.right - inset,
-                bottom: row.bottom - s(36),
+                left: row.left + s(21) - lift / 2 + shift,
+                top: row.top + s(6) - lift,
+                right: row.right - s(6) + lift,
+                bottom: row.bottom - s(30),
             };
             let size = card.thumb.as_ref().and_then(Thumb::size);
             let full = RECT {
@@ -1048,9 +1014,6 @@ impl Panel {
     }
     fn finish_animation(&mut self) {
         self.frames.take();
-        if let Some(mut arrival) = self.arrival.take() {
-            arrival.advance(1.);
-        }
         self.opening = None;
         self.returning = None;
         self.slide = None;
@@ -1084,12 +1047,6 @@ impl Panel {
         // 展开预览和外部窗口平移由单独的窗口完成，不必逐帧重绘未变化的侧栏。
         let mut sidebar_changed =
             self.returning.is_some() || self.scroll.is_some() || self.slide.is_some();
-        if let Some(a) = &mut self.arrival {
-            let elapsed = now.saturating_duration_since(a.start).as_secs_f32();
-            if !a.advance(elapsed / (self.switch_time.as_secs_f32() * 0.7)) {
-                self.arrival = None;
-            }
-        }
         let target = self.target_width();
         if let Some(slide) = &self.slide {
             let extent = slide.width_at(target, now);
@@ -1139,7 +1096,6 @@ impl Panel {
             self.sync();
         }
         hovering
-            || self.arrival.is_some()
             || self.returning.is_some()
             || self.opening.is_some()
             || self.scroll.is_some()

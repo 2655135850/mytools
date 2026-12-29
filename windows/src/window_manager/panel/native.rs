@@ -70,17 +70,16 @@ fn frosted_sidebar() {
             pump(240);
             DwmFlush();
             let dc = GetDC(ptr::null_mut());
-            let [top, above, below, bottom] =
-                [60, 179, 180, 290].map(|v| (GetPixel(dc, x + 20, y + v) & 255) as i32);
+            let top = GetPixel(dc, x + 2, y + 6);
+            let bottom = GetPixel(dc, x + 2, y + 354);
             let close = panel.close_box(panel.row(0));
             let red = GetPixel(dc, x + close.left + 7, y + close.top + 14);
             let preview = panel.cards[0].preview;
             let blue = GetPixel(dc, x + 120, y + preview.top + 20);
             ReleaseDC(ptr::null_mut(), dc);
-            // 两块底色仍可分辨，分界线已模糊，前景色不随背景淡化。
-            assert!(bottom - top > 115 && top < above && below < bottom);
-            assert!((above - below).abs() < 8);
-            assert!(top < 60 && bottom > 140, "背景透色不足 {top}–{bottom}");
+            // 台前调度无整栏底板：卡片外空白完全透出桌面原色，前景控件与缩略图保持实色。
+            assert_eq!(top, rgb(16, 30, 76));
+            assert_eq!(bottom, rgb(203, 229, 246));
             assert_eq!(red, rgb(228, 83, 78));
             assert_eq!(blue, rgb(16, 30, 76));
         }
@@ -374,13 +373,11 @@ fn single_stage() {
         ShowWindow(first, SW_SHOWNOACTIVATE);
         with_session(|s| {
             s.refresh_for(first, false);
-            assert!(s.panel.arrival.is_some());
             assert_eq!(s.panel.returning.as_ref().unwrap().id.hwnd, second);
         });
         pump(700);
         assert_eq!(visible(), [first], "外部切换后只能保留一个主窗口");
         with_session(|s| {
-            assert!(s.panel.arrival.is_none());
             s.activate(Id::get(second), false);
         });
         pump(800);

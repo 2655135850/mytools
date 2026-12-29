@@ -157,7 +157,7 @@
         "light": false,
         "motion": true,
         "animation_fps": "60",
-        "switch_ms": "440",
+        "switch_ms": "240",
         "exclude": "",
         "include": "",
         "elevated": false,
