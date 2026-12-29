@@ -58,7 +58,7 @@ Get-ChildItem -LiteralPath .\target\package -Force
 - **推送 `master` 或 PR**：执行 `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（均带 `--locked`）。
 - **推送 `v*` 标签**：验证通过后校验标签与 `windows/Cargo.toml` 的 `version` 一致（例如 `v0.1.0` 对应 `0.1.0`），构建优化版 `PanTools.exe` 并生成 `PanTools.exe.sha256`，上传至同名 GitHub Release。
 
-创建新 Release 时，工作流使用 `gh release create --notes-from-tag` 读取附注标签中的发布说明。标签正文可用 Markdown 介绍更新、操作方法和升级注意事项。配图链接应指向该标签下的仓库文件，避免后续更新改变历史版本的示例。重新执行已有 Release 的上传步骤时只替换附件，保留发布说明。
+创建新 Release 时，工作流单独取回远端标签，核对它指向本次构建的提交后，将标签正文写入 UTF-8 文件并通过 `gh release create --notes-file` 发布。请使用附注标签，在正文中用 Markdown 介绍更新、操作方法和升级注意事项。轻量标签只能取到提交说明。配图链接应指向该标签下的仓库文件，避免后续更新改变历史版本的示例。重新执行已有 Release 的上传步骤时只替换附件，保留发布说明。
 
 ## 3. 项目内构建与清理
 

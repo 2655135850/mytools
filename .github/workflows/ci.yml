@@ -116,6 +116,15 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $exe "$exe.sha256" --clobber
           } else {
-            gh release create $tag $exe "$exe.sha256" --title "PanTools $tag" --notes-from-tag
+            # 浅检出可能只保留提交，单独取回远端标签对象以保留完整图文说明。
+            $ref = "refs/release/$tag"
+            git fetch --no-tags --depth=1 origin "refs/tags/${tag}:$ref"
+            if ($LASTEXITCODE -ne 0 -or (git rev-parse "$ref^{commit}") -ne (git rev-parse HEAD)) {
+              throw '发布标签与构建提交不一致'
+            }
+            $notes = Join-Path $dist 'notes.md'
+            git for-each-ref --format='%(contents)' $ref | Set-Content -LiteralPath $notes -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { throw '读取发布说明失败' }
+            gh release create $tag $exe "$exe.sha256" --title "PanTools $tag" --notes-file $notes
           }
           if ($LASTEXITCODE -ne 0) { throw '上传 Release 失败' }
