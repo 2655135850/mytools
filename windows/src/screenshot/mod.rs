@@ -1,4 +1,5 @@
 mod annotation;
+mod arrow;
 mod detect;
 mod geometry;
 mod input;
@@ -58,8 +59,8 @@ impl ToolModule for ScreenshotTool {
         ToolMeta {
             id: "screenshot",
             name: "截图工具",
-            description: "截图、贴图、涂鸦、长截图与文字提取",
-            keywords: &["screenshot", "jietu", "jt", "capture", "截图"],
+            description: "截图、贴图、箭头标注、长截图与文字提取",
+            keywords: &["screenshot", "jietu", "jt", "capture", "截图", "涂鸦", "画笔", "矩形"],
             supports_quick_launch: true,
             default_quick_launch: true,
             default_hotkey: "",

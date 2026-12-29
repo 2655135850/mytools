@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 use windows_sys::Win32::Graphics::Gdi::{BLACKNESS, BLENDFUNCTION, GdiAlphaBlend, PatBlt};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_DELETE, VK_RETURN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, GetDlgItem, IDC_HAND, SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_COMMAND,
     WM_CTLCOLOREDIT, WS_CLIPCHILDREN,
@@ -455,13 +457,19 @@ impl OverlayState {
                         "输入文字 · Enter 完成 · Esc 取消"
                     }
                     CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Text) => {
-                        "单击添加文字 · 拖动移动 · 双击修改 · Ctrl+Z 撤销"
+                        "单击添加或选中 · 双击修改 · Del 删除 · Ctrl+Z 撤销"
                     }
                     CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Box) => {
-                        "拖动矩形移动 · 拖动控制点缩放 · Ctrl+Z 撤销"
+                        "拖动移动 · 拖动控制点缩放 · Del 删除 · Ctrl+Z 撤销"
+                    }
+                    CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Arrow) => {
+                        "拖动绘制 · 拖动两端调整方向 · Del 删除 · Ctrl+Z 撤销"
+                    }
+                    CaptureMode::Selected { .. } if self.ink.tool == Some(Action::Delete) => {
+                        "单击标注删除 · 移开再松手取消 · Ctrl+Z 恢复"
                     }
                     CaptureMode::Selected { .. } if self.ink.tool.is_some() => {
-                        "拖动绘制 · Ctrl+Z 撤销"
+                        "拖动绘制 · Del 删除当前笔迹 · Ctrl+Z 撤销"
                     }
                     CaptureMode::Selected { .. } if self.fixed_selection() => {
                         "双击贴图 · Enter 复制 · Ctrl+S 保存 · 右键重选"
@@ -795,7 +803,8 @@ fn run_action(hwnd: HWND, action: Action) -> Result<(), String> {
         }
         state.notice = None;
         match action {
-            Action::Pen | Action::Box | Action::Text => {
+            Action::Delete if !state.ink.marked() && state.ink.tool != Some(Action::Delete) => None,
+            Action::Pen | Action::Box | Action::Arrow | Action::Text | Action::Delete => {
                 state
                     .ink
                     .set_tool((state.ink.tool != Some(action)).then_some(action));
@@ -992,6 +1001,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 return 0;
             }
+            if wparam as u16 == VK_DELETE {
+                let deleted = OVERLAY_STATE.with_borrow_mut(|slot| {
+                    slot.as_mut()
+                        .is_some_and(|state| state.ink.delete_selected())
+                });
+                if deleted {
+                    redraw(hwnd);
+                }
+                return 0;
+            }
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
             let action = match (wparam as u16, ctrl) {
                 (VK_RETURN, _) | (0x43, true) => Some(Action::Copy),
@@ -1043,6 +1062,17 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            // 双击的第一击已删除顶层标注，第二击不能误删下层内容。
+            if msg == WM_LBUTTONDBLCLK
+                && OVERLAY_STATE.with_borrow(|slot| {
+                    slot.as_ref().is_some_and(|s| {
+                        s.ink.tool == Some(Action::Delete)
+                            && !s.toolbar().is_some_and(|bar| bar.contains(POINT { x, y }))
+                    })
+                })
+            {
+                return 0;
+            }
             let text_click = OVERLAY_STATE.with_borrow_mut(|slot| {
                 let state = slot.as_mut()?;
                 if state.ink.tool != Some(Action::Text) || state.toolbar()?.contains(POINT { x, y })
@@ -1260,6 +1290,24 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return false;
                 };
                 let pt = state.clamp_screen_point(state.client_to_screen(x, y));
+                // 删空标注后仍可撤销，但旧像素坐标不能带到调整过的选区。
+                let selection_changed = match state.mode {
+                    CaptureMode::Dragging { .. } => true,
+                    CaptureMode::Moving {
+                        orig_rect,
+                        current_rect,
+                        ..
+                    }
+                    | CaptureMode::Resizing {
+                        orig_rect,
+                        current_rect,
+                        ..
+                    } => !rect_eq(orig_rect, current_rect),
+                    _ => false,
+                };
+                if selection_changed && state.ink.can_undo() {
+                    state.ink = Ink::default();
+                }
                 match state.mode {
                     CaptureMode::PressPending { auto_rect, .. } => {
                         if rect_width(auto_rect) >= 4 && rect_height(auto_rect) >= 4 {
@@ -1373,9 +1421,8 @@ unsafe extern "system" fn overlay_wnd_proc(
 mod tests {
     use super::*;
 
-    #[test]
-    fn hidden_text_input_previews_commits_and_cancels() {
-        use crate::app::{theme::fill_rect, ui::set_window_text};
+    fn hidden_overlay() -> (HWND, HDC) {
+        use crate::app::theme::fill_rect;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         unsafe {
             let wc = WNDCLASSW {
@@ -1451,6 +1498,62 @@ mod tests {
                     notice: None,
                 })
             });
+            (hwnd, dim_dc)
+        }
+    }
+
+    #[test]
+    fn hidden_overlay_deletes_an_arrow_and_discards_old_history_on_reselection() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let (hwnd, dc) = hidden_overlay();
+            let drag = |from, to| {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 0, from);
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, to);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, to);
+            };
+            let export = || {
+                OVERLAY_STATE
+                    .with_borrow(|slot| slot.as_ref().unwrap().export(Action::Copy).unwrap())
+            };
+            let empty = export();
+            run_action(hwnd, Action::Arrow).unwrap();
+            drag(180 | (126 << 16), 390 | (126 << 16));
+            let annotated = export();
+            assert!(annotated.pixels != empty.pixels);
+            OVERLAY_STATE.with_borrow(|slot| {
+                let state = slot.as_ref().unwrap();
+                state.paint(dc);
+                let preview = output::from_dc(dc, 375, 131, 1, 1).unwrap();
+                assert_eq!(preview.pixels, [48, 65, 230, 255]);
+                assert_eq!(state.export(Action::Pin).unwrap().pixels, empty.pixels);
+            });
+            SendMessageW(hwnd, WM_KEYDOWN, VK_DELETE as usize, 0);
+            assert!(export().pixels == empty.pixels);
+            run_action(hwnd, Action::Undo).unwrap();
+            assert!(export().pixels == annotated.pixels);
+            run_action(hwnd, Action::Delete).unwrap();
+            let point = 250 | (126 << 16);
+            drag(point, point);
+            assert!(export().pixels == empty.pixels);
+            run_action(hwnd, Action::Delete).unwrap();
+            drag(20 | (20 << 16), 140 | (90 << 16));
+            run_action(hwnd, Action::Undo).unwrap();
+            OVERLAY_STATE.with_borrow(|slot| {
+                let state = slot.as_ref().unwrap();
+                assert_eq!(state.image_size(), (120, 70));
+                assert!(!state.ink.marked() && !state.ink.can_undo());
+            });
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn hidden_text_input_previews_commits_and_cancels() {
+        use crate::app::ui::set_window_text;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let (hwnd, dim_dc) = hidden_overlay();
             let key = |h, key| {
                 SendMessageW(h, WM_KEYDOWN, key as usize, 0);
                 let mut msg = std::mem::zeroed();

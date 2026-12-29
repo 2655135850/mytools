@@ -31,6 +31,10 @@
 
 ## 查询示例
 
+在文件夹内输入 `报告 ext:docx;xlsx`，可把结果限定为名称含「报告」的 Word 或 Excel 文件。图中选中「兼容性测试报告.xlsx」，此时按 `Ctrl+Enter` 会打开其所在目录并选中该文件。
+
+![按文件名和扩展名筛选的示例结果](assets/file-search.png)
+
 [查询解析器](../../windows/src/file_search/query.rs)支持下表语法。默认按名称搜索，不区分大小写。多个条件用空格分隔，所有条件同时满足才显示。语法参考 [Everything 的搜索说明](https://www.voidtools.com/support/everything/searching/)。
 
 | 查询 | 匹配内容 |

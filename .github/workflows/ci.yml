@@ -116,6 +116,6 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $exe "$exe.sha256" --clobber
           } else {
-            gh release create $tag $exe "$exe.sha256" --title "PanTools $tag" --generate-notes
+            gh release create $tag $exe "$exe.sha256" --title "PanTools $tag" --notes-from-tag
           }
           if ($LASTEXITCODE -ne 0) { throw '上传 Release 失败' }

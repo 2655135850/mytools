@@ -10,7 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_Z,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
@@ -35,6 +35,8 @@ const CLOSE: usize = 5;
 const BOX: usize = 6;
 const DONE: usize = 7;
 const TEXT: usize = 8;
+const ARROW: usize = 9;
+const DELETE_MARK: usize = 10;
 const CONTROL_MASK: usize = 0x0008;
 const ZOOM_TIMER: usize = 1;
 const ZOOM_KEY: u32 = rgb(255, 0, 255);
@@ -310,7 +312,7 @@ pub fn show(
     Ok(())
 }
 
-unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool) {
+unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool, marked: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -319,13 +321,17 @@ unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool) {
         for (id, label, action) in [
             (EDIT, "编辑 · 自由涂鸦", Action::Pen),
             (BOX, "编辑 · 矩形", Action::Box),
+            (ARROW, "编辑 · 箭头", Action::Arrow),
             (TEXT, "编辑 · 文字", Action::Text),
+            (DELETE_MARK, "删除标注", Action::Delete),
         ] {
-            let style = if tool == Some(action) {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
+            let mut style = MF_STRING;
+            if tool == Some(action) {
+                style |= MF_CHECKED;
+            }
+            if action == Action::Delete && !marked {
+                style |= MF_GRAYED;
+            }
             AppendMenuW(menu, style, id, to_wide(label).as_ptr());
         }
         if tool.is_some() {
@@ -369,7 +375,7 @@ unsafe fn popup(hwnd: HWND, tool: Option<Action>, can_undo: bool) {
 // 贴图可能比工具栏小，样式面板使用所属弹窗，不占用图像像素。
 unsafe fn refresh_palette(owner: HWND, pin: *mut Pin) {
     unsafe {
-        let Some(tool) = (*pin).ink.tool else {
+        let Some(tool) = (*pin).ink.tool.filter(|&tool| tool != Action::Delete) else {
             let h = mem::take(&mut (*pin).palette);
             if !h.is_null() {
                 DestroyWindow(h);
@@ -648,6 +654,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_LBUTTONDBLCLK if (*state).ink.tool.is_none() => {
                 DestroyWindow(hwnd);
             }
+            // 双击时第一击已完成删除，避免再删掉原位置下层的标注。
+            WM_LBUTTONDBLCLK if (*state).ink.tool == Some(Action::Delete) => {}
             WM_LBUTTONDOWN if (*state).ink.tool.is_none() => {
                 (*state).drag = Some(POINT {
                     x: l as i16 as i32,
@@ -724,20 +732,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     refresh_palette(hwnd, state);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 } else {
-                    popup(hwnd, (*state).ink.tool, (*state).ink.marked());
+                    popup(
+                        hwnd,
+                        (*state).ink.tool,
+                        (*state).ink.can_undo(),
+                        (*state).ink.marked(),
+                    );
                 }
             }
             WM_COMMAND => match w & 0xffff {
-                EDIT | BOX | TEXT | DONE => {
+                EDIT | BOX | ARROW | TEXT | DELETE_MARK | DONE => {
                     (*state).ink.finish_text(true);
                     let tool = match w & 0xffff {
                         EDIT => Some(Action::Pen),
                         BOX => Some(Action::Box),
+                        ARROW => Some(Action::Arrow),
                         TEXT => Some(Action::Text),
+                        DELETE_MARK => Some(Action::Delete),
                         _ => None,
                     };
                     (*state).ink.set_tool(tool);
                     refresh_palette(hwnd, state);
+                    if IsWindowVisible(hwnd) != 0 {
+                        SetFocus(hwnd);
+                    }
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 UNDO => {
@@ -763,6 +781,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 _ => {}
             },
+            WM_KEYDOWN if w == VK_DELETE as usize => {
+                if (*state).ink.tool.is_some() && (*state).ink.delete_selected() {
+                    refresh_palette(hwnd, state);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
             WM_KEYDOWN if w == VK_Z as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
                 if !(*state).ink.drawing() {
                     (*state).ink.undo();
@@ -824,8 +848,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hidden_pin_edits_text_and_shapes_with_shared_palette() {
+    fn hidden_pin() -> (HWND, *mut Pin) {
         unsafe {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
@@ -851,6 +874,14 @@ mod tests {
             assert!(!owner.is_null());
             let pin = Box::into_raw(Box::new(test_pin(240, 120)));
             SetWindowLongPtrW(owner, GWLP_USERDATA, pin as isize);
+            (owner, pin)
+        }
+    }
+
+    #[test]
+    fn hidden_pin_edits_text_and_shapes_with_shared_palette() {
+        unsafe {
+            let (owner, pin) = hidden_pin();
             SendMessageW(owner, WM_COMMAND, TEXT, 0);
             let bar = (*pin).palette;
             assert!(!bar.is_null() && IsWindowVisible(bar) == 0);
@@ -902,8 +933,56 @@ mod tests {
             SendMessageW(owner, WM_COMMAND, EDIT, 0);
             click(Action::Width(12));
             assert_eq!((*pin).ink.style().width, 12);
+            SendMessageW(owner, WM_COMMAND, ARROW, 0);
+            click(Action::Width(5));
+            assert_eq!((*pin).ink.style().width, 5);
             SendMessageW(owner, WM_COMMAND, DONE, 0);
             assert_eq!(IsWindow(bar), 0);
+            DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn pin_deletes_selected_arrow_and_picks_one_mark_at_a_time_after_zoom() {
+        unsafe {
+            let (owner, pin) = hidden_pin();
+            SendMessageW(owner, WM_COMMAND, EDIT, 0);
+            SendMessageW(owner, WM_LBUTTONDOWN, 0, (10 << 16) | 100);
+            SendMessageW(owner, WM_LBUTTONUP, 0, (110 << 16) | 100);
+            let pen = (*pin).rendered().into_owned();
+            SendMessageW(owner, WM_COMMAND, ARROW, 0);
+            SendMessageW(owner, WM_LBUTTONDOWN, 0, (60 << 16) | 20);
+            SendMessageW(owner, WM_LBUTTONUP, 0, (60 << 16) | 220);
+            let both = (*pin).rendered().into_owned();
+            assert!(both.pixels != pen.pixels);
+            SendMessageW((*pin).palette, WM_KEYDOWN, VK_DELETE as usize, 0);
+            assert!((*pin).rendered().pixels == pen.pixels);
+            SendMessageW(owner, WM_COMMAND, UNDO, 0);
+            assert!((*pin).rendered().pixels == both.pixels);
+
+            SendMessageW(owner, WM_COMMAND, DELETE_MARK, 0);
+            assert!((*pin).palette.is_null());
+            SetWindowPos(
+                owner,
+                ptr::null_mut(),
+                0,
+                0,
+                120,
+                60,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let crossing = (30 << 16) | 50;
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+                SendMessageW(owner, msg, 0, crossing);
+            }
+            assert!((*pin).rendered().pixels == pen.pixels);
+            SendMessageW(owner, WM_LBUTTONDOWN, 0, (10 << 16) | 50);
+            SendMessageW(owner, WM_LBUTTONUP, 0, (10 << 16) | 50);
+            assert!(!(*pin).ink.marked() && (*pin).ink.can_undo());
+            SendMessageW(owner, WM_COMMAND, UNDO, 0);
+            assert!((*pin).rendered().pixels == pen.pixels);
+            SendMessageW(owner, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            assert!((*pin).ink.tool.is_none());
             DestroyWindow(owner);
         }
     }

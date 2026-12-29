@@ -43,6 +43,8 @@ OpenAI 使用 [Responses API](https://developers.openai.com/api/docs/guides/migr
 
 ## 对照与复制
 
+![选择文字翻译后，在左右两栏核对原文与译文，图中为示例文本](assets/ai-result.png)
+
 [结果窗口](../../windows/src/ai/result.rs)默认左侧显示原文或原图，右侧显示译文或识别结果。点「收起对照」可让结果占满窗口，再点「展开对照」恢复。可调整窗口大小。鼠标在[原图](../../windows/src/ai/preview.rs)上时可滚轮缩放、按住左键平移、双击还原。
 
 | 操作 | 快捷键 | 效果 |

@@ -4,24 +4,27 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MoveToEx, PS_SOLID, SelectObject,
 };
 
-use super::detect::{contains_point, rect_eq, rect_height, rect_width};
+use super::detect::{contains_point, rect_height, rect_width};
 use super::geometry::{
     ResizeHandle, apply_move, apply_resize, handle_points, hit_test_handle, rect_from_points,
 };
 use super::{
     annotation::Label,
+    arrow::Arrow,
     output::Image,
     palette::{Palette, Style},
 };
 use crate::app::theme::{FontSet, draw_text, fill_rect, fill_round_rect, rgb, scale};
 use std::rc::Rc;
-use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_CROSS, IDC_IBEAM, IDC_SIZEALL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Pen,
     Box,
+    Arrow,
     Text,
+    Delete,
     Color(u32),
     Size(i32),
     CustomColor,
@@ -59,10 +62,12 @@ impl Action {
         )
     }
 }
-const ITEMS: [(Action, &str, i32); 11] = [
+const ITEMS: [(Action, &str, i32); 13] = [
     (Action::Pen, "画笔", 44),
     (Action::Box, "矩形", 44),
+    (Action::Arrow, "箭头", 44),
     (Action::Text, "文字", 44),
+    (Action::Delete, "删除", 44),
     (Action::Undo, "撤销", 44),
     (Action::Scroll, "长截图", 58),
     (Action::Copy, "复制", 44),
@@ -161,7 +166,8 @@ impl Toolbar {
         let x = (selection.right - width)
             .clamp(monitor.left, (monitor.right - width).max(monitor.left));
         // 文字工具提前给输入行留位，开始输入时按钮不会突然换边。
-        let extra = match ink.tool {
+        let styled = ink.tool.filter(|tool| *tool != Action::Delete);
+        let extra = match styled {
             Some(Action::Text) => Palette::height(dpi, true) + gap,
             Some(_) => Palette::height(dpi, false) + gap,
             None => 0,
@@ -210,7 +216,7 @@ impl Toolbar {
             left = button.right;
             button
         });
-        let palette = ink.tool.map(|tool| {
+        let palette = styled.map(|tool| {
             let height = Palette::height(dpi, ink.editing());
             let width = Palette::width(dpi, rect_width(monitor));
             let left = x.min(monitor.right - width);
@@ -272,8 +278,12 @@ impl Toolbar {
             if button.right == button.left {
                 continue;
             }
-            let disabled = (*action == Action::Undo && ink.strokes.is_empty())
-                || (*action == Action::Scroll && (long || !ink.strokes.is_empty()));
+            let disabled = (*action == Action::Undo && !ink.can_undo() && !ink.editing())
+                || (*action == Action::Delete
+                    && !ink.marked()
+                    && !ink.editing()
+                    && ink.tool != Some(Action::Delete))
+                || (*action == Action::Scroll && (long || ink.marked()));
             paint_button(
                 dc,
                 fonts,
@@ -301,6 +311,16 @@ struct Stroke {
 }
 
 impl Stroke {
+    fn arrow(&self) -> Option<Arrow> {
+        Arrow::new(self.points[0], *self.points.last()?, self.style.width)
+    }
+
+    fn thickness(&self, view: InkView) -> i32 {
+        ((self.style.width as f64 * rect_width(view.rect) as f64 / view.width.max(1) as f64).round()
+            as i32)
+            .max(1)
+    }
+
     fn bounds(&self) -> RECT {
         let (x, y) = self.points[0];
         let (u, v) = *self.points.last().unwrap();
@@ -332,6 +352,47 @@ impl Stroke {
             }
         }
     }
+
+    fn hit(&self, cursor: POINT, view: InkView, deleting: bool) -> bool {
+        let pad = scale(3, view.dpi);
+        match self.shape {
+            Action::Arrow => self.arrow().is_some_and(|arrow| arrow.hit(cursor, view)),
+            Action::Pen => {
+                // 按每段笔迹的实际位置命中，折线围住的空白不属于笔迹。
+                let radius = (self.thickness(view) + 1) / 2 + pad;
+                let mut a = view.project(self.points[0]);
+                self.points.iter().any(|&point| {
+                    let b = view.project(point);
+                    let hit = near_segment(cursor, a, b, radius);
+                    a = b;
+                    hit
+                })
+            }
+            Action::Box | Action::Text => {
+                let r = view.project_rect(self.bounds());
+                let edge = deleting && self.shape == Action::Box && !self.style.filled;
+                let pad = if edge {
+                    pad + (self.thickness(view) + 1) / 2
+                } else {
+                    pad
+                };
+                let dx = (r.left - cursor.x).max(cursor.x - r.right);
+                let dy = (r.top - cursor.y).max(cursor.y - r.bottom);
+                // 移动时允许拖动框内区域，删除时可穿过空心框点到下面的标注。
+                dx <= pad && dy <= pad && (!edge || dx >= -pad || dy >= -pad)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn near_segment(p: POINT, a: POINT, b: POINT, radius: i32) -> bool {
+    let dx = f64::from(b.x - a.x);
+    let dy = f64::from(b.y - a.y);
+    let x = f64::from(p.x - a.x);
+    let y = f64::from(p.y - a.y);
+    let t = ((x * dx + y * dy) / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+    (x - t * dx).powi(2) + (y - t * dy).powi(2) <= f64::from(radius).powi(2)
 }
 
 /// 笔迹始终以原图像素存储，控制点的绘制和命中则使用当前视图坐标。
@@ -344,7 +405,7 @@ pub struct InkView {
 }
 
 impl InkView {
-    fn project(self, p: Pixel) -> POINT {
+    pub(super) fn project(self, p: Pixel) -> POINT {
         POINT {
             x: self.rect.left + map_axis(p.0, self.width, rect_width(self.rect)),
             y: self.rect.top + map_axis(p.1, self.height, rect_height(self.rect)),
@@ -364,21 +425,30 @@ impl InkView {
 }
 
 #[derive(Clone, Copy)]
+enum Handle {
+    Box(ResizeHandle),
+    Endpoint(usize),
+}
+
 enum Drag {
     Draw,
     Edit {
         index: usize,
-        original: RECT,
+        original: Stroke,
         down: POINT,
-        handle: Option<ResizeHandle>,
+        handle: Option<Handle>,
+    },
+    Delete {
+        index: usize,
+        inside: bool,
     },
 }
 
 #[derive(Clone)]
 enum Undo {
     Draw,
-    Edit { index: usize, original: RECT },
     Replace { index: usize, original: Stroke },
+    Remove { index: usize, stroke: Stroke },
 }
 
 struct Draft {
@@ -394,7 +464,7 @@ pub struct Ink {
     selected: Option<usize>,
     drag: Option<Drag>,
     history: Vec<Undo>,
-    styles: [Style; 3],
+    styles: [Style; 4],
     draft: Option<Draft>,
 }
 
@@ -472,6 +542,7 @@ impl Ink {
         match self.tool {
             Some(Action::Box) => 1,
             Some(Action::Text) => 2,
+            Some(Action::Arrow) => 3,
             _ => 0,
         }
     }
@@ -482,7 +553,7 @@ impl Ink {
         let tool = self.style_index();
         self.styles[tool] = style;
         if let Some(index) = self.selected
-            && self.tool == Some(Action::Box)
+            && matches!(self.tool, Some(Action::Box | Action::Arrow))
             && self.strokes[index].style != style
         {
             let original = self.strokes[index].clone();
@@ -515,6 +586,7 @@ impl Ink {
             self.strokes.push(stroke);
             self.history.push(Undo::Draw);
         }
+        self.selected = Some(draft.index.unwrap_or(self.strokes.len() - 1));
     }
     pub fn drawing(&self) -> bool {
         self.drag.is_some()
@@ -522,6 +594,22 @@ impl Ink {
     pub fn marked(&self) -> bool {
         !self.strokes.is_empty()
     }
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+    pub fn delete_selected(&mut self) -> bool {
+        if self.editing() || self.drawing() {
+            return false;
+        }
+        let Some(index) = self.selected.take() else {
+            return false;
+        };
+        let stroke = self.strokes.remove(index);
+        // 按原层级插回，保证更早的编辑记录仍指向原标注。
+        self.history.push(Undo::Remove { index, stroke });
+        true
+    }
+
     pub fn undo(&mut self) {
         if self.editing() {
             return;
@@ -535,58 +623,69 @@ impl Ink {
             Some(Undo::Draw) => {
                 self.strokes.pop();
             }
-            Some(Undo::Edit { index, original }) => {
-                self.strokes[index].set_bounds(original);
-                if self.tool == Some(Action::Box) && self.strokes[index].shape == Action::Box {
-                    self.selected = Some(index);
-                    self.styles[1] = self.strokes[index].style;
-                }
-            }
             Some(Undo::Replace { index, original }) => {
-                if self.tool == Some(Action::Box) && original.shape == Action::Box {
+                if self.tool == Some(original.shape)
+                    && matches!(original.shape, Action::Box | Action::Arrow)
+                {
                     self.selected = Some(index);
-                    self.styles[1] = original.style;
+                    self.styles[self.style_index()] = original.style;
                 }
                 self.strokes[index] = original;
             }
+            Some(Undo::Remove { index, stroke }) => self.strokes.insert(index, stroke),
             None => {}
         }
     }
-    fn hit(&self, cursor: POINT, view: InkView) -> Option<(usize, Option<ResizeHandle>)> {
-        if self.tool == Some(Action::Pen) {
+    fn hit(&self, cursor: POINT, view: InkView) -> Option<(usize, Option<Handle>)> {
+        if self.tool == Some(Action::Pen) || !contains_point(view.rect, cursor.x, cursor.y) {
             return None;
         }
-        if let Some(index) = self.selected
-            && self.strokes[index].shape == Action::Box
-        {
-            let r = view.project_rect(self.strokes[index].bounds());
-            if let Some(handle) = hit_test_handle(r, cursor, scale(5, view.dpi)) {
-                return Some((index, Some(handle)));
+        let deleting = self.tool == Some(Action::Delete);
+        if !deleting && let Some(index) = self.selected {
+            let stroke = &self.strokes[index];
+            let radius = scale(5, view.dpi);
+            if stroke.shape == Action::Box {
+                let r = view.project_rect(stroke.bounds());
+                if let Some(handle) = hit_test_handle(r, cursor, radius) {
+                    return Some((index, Some(Handle::Box(handle))));
+                }
+            } else if stroke.shape == Action::Arrow {
+                let endpoint = stroke
+                    .points
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &point)| {
+                        let p = view.project(point);
+                        let dx = (p.x - cursor.x).abs();
+                        let dy = (p.y - cursor.y).abs();
+                        (dx <= radius && dy <= radius).then(|| (dx * dx + dy * dy, i))
+                    })
+                    .min();
+                if let Some((_, i)) = endpoint {
+                    return Some((index, Some(Handle::Endpoint(i))));
+                }
             }
         }
-        let pad = scale(3, view.dpi);
         self.strokes
             .iter()
             .enumerate()
             .rev()
             .find_map(|(index, stroke)| {
-                if !matches!(stroke.shape, Action::Text | Action::Box)
-                    || self.tool.is_some_and(|tool| tool != stroke.shape)
+                if !deleting
+                    && (stroke.shape == Action::Pen
+                        || self.tool.is_some_and(|tool| tool != stroke.shape))
                 {
                     return None;
                 }
-                let r = view.project_rect(stroke.bounds());
-                (cursor.x >= r.left - pad
-                    && cursor.x <= r.right + pad
-                    && cursor.y >= r.top - pad
-                    && cursor.y <= r.bottom + pad)
-                    .then_some((index, None))
+                stroke.hit(cursor, view, deleting).then_some((index, None))
             })
     }
 
     pub fn cursor(&self, cursor: POINT, view: InkView) -> *const u16 {
         match self.hit(cursor, view) {
-            Some((_, Some(handle))) => handle.cursor(),
+            Some(_) if self.tool == Some(Action::Delete) => IDC_HAND,
+            Some((_, Some(Handle::Box(handle)))) => handle.cursor(),
+            Some((_, Some(Handle::Endpoint(_)))) => IDC_CROSS,
             Some((_, None)) => IDC_SIZEALL,
             None if self.tool == Some(Action::Text) => IDC_IBEAM,
             None => IDC_CROSS,
@@ -594,16 +693,26 @@ impl Ink {
     }
 
     pub fn begin(&mut self, cursor: POINT, view: InkView) -> bool {
+        if self.drawing() || self.editing() {
+            return false;
+        }
         let point = view.pixel(cursor);
         if let Some((index, handle)) = self.hit(cursor, view) {
             self.selected = Some(index);
-            if self.tool == Some(Action::Box) {
-                self.styles[1] = self.strokes[index].style;
+            if self.tool == Some(Action::Delete) {
+                self.drag = Some(Drag::Delete {
+                    index,
+                    inside: true,
+                });
+                return true;
+            }
+            if matches!(self.tool, Some(Action::Box | Action::Arrow)) {
+                self.styles[self.style_index()] = self.strokes[index].style;
             }
             self.drag = Some(Drag::Edit {
                 index,
                 handle,
-                original: self.strokes[index].bounds(),
+                original: self.strokes[index].clone(),
                 down: POINT {
                     x: point.0,
                     y: point.1,
@@ -612,7 +721,7 @@ impl Ink {
             return true;
         }
         self.selected = None;
-        if let Some(shape @ (Action::Box | Action::Pen)) = self.tool {
+        if let Some(shape @ (Action::Box | Action::Pen | Action::Arrow)) = self.tool {
             self.strokes.push(Stroke {
                 shape,
                 points: vec![point],
@@ -626,15 +735,19 @@ impl Ink {
     }
     pub fn extend(&mut self, cursor: POINT, view: InkView) {
         let point = view.pixel(cursor);
-        match self.drag {
+        match &mut self.drag {
             Some(Drag::Draw) => {
                 let stroke = self.strokes.last_mut().unwrap();
-                if stroke.shape == Action::Box {
+                if matches!(stroke.shape, Action::Box | Action::Arrow) {
                     stroke.points.truncate(1);
                 }
                 if stroke.points.last() != Some(&point) {
                     stroke.points.push(point);
                 }
+            }
+            Some(Drag::Delete { index, inside }) => {
+                *inside = contains_point(view.rect, cursor.x, cursor.y)
+                    && self.strokes[*index].hit(cursor, view, true);
             }
             Some(Drag::Edit {
                 index,
@@ -652,18 +765,34 @@ impl Ink {
                     x: point.0,
                     y: point.1,
                 };
-                let rect = if let Some(handle) = handle {
-                    // 按控制点的实际位移调整边界，单击控制点不会让矩形跳动。
-                    let anchor = handle.position(original);
-                    let to = POINT {
-                        x: anchor.x + current.x - down.x,
-                        y: anchor.y + current.y - down.y,
-                    };
-                    apply_resize(original, handle, to, bounds)
-                } else {
-                    apply_move(original, down, current, bounds)
-                };
-                self.strokes[index].set_bounds(rect);
+                let stroke = &mut self.strokes[*index];
+                let rect = original.bounds();
+                let dx = current.x - down.x;
+                let dy = current.y - down.y;
+                match *handle {
+                    Some(Handle::Box(handle)) => {
+                        let anchor = handle.position(rect);
+                        let to = POINT {
+                            x: anchor.x + dx,
+                            y: anchor.y + dy,
+                        };
+                        stroke.set_bounds(apply_resize(rect, handle, to, bounds));
+                    }
+                    Some(Handle::Endpoint(i)) => {
+                        let (x, y) = original.points[i];
+                        stroke.points[i] = (
+                            (x + dx).clamp(0, bounds.right),
+                            (y + dy).clamp(0, bounds.bottom),
+                        );
+                    }
+                    None => {
+                        // 平移保留起止点顺序，不能用归一化矩形覆盖箭头方向。
+                        let moved = apply_move(rect, *down, current, bounds);
+                        for (p, &(x, y)) in stroke.points.iter_mut().zip(&original.points) {
+                            *p = (x + moved.left - rect.left, y + moved.top - rect.top);
+                        }
+                    }
+                }
             }
             None => {}
         }
@@ -671,25 +800,39 @@ impl Ink {
     pub fn finish(&mut self) {
         match self.drag.take() {
             Some(Drag::Draw) => {
-                let stroke = self.strokes.last().unwrap();
+                let stroke = self.strokes.last_mut().unwrap();
                 if stroke.shape == Action::Box {
                     let r = stroke.bounds();
                     if rect_width(r) == 0 || rect_height(r) == 0 {
                         self.strokes.pop();
                         return;
                     }
-                    self.selected = Some(self.strokes.len() - 1);
+                    stroke.set_bounds(r);
+                } else if stroke.shape == Action::Arrow && stroke.arrow().is_none() {
+                    self.strokes.pop();
+                    return;
                 }
+                self.selected = Some(self.strokes.len() - 1);
                 self.history.push(Undo::Draw);
+            }
+            Some(Drag::Delete { inside, .. }) => {
+                if inside {
+                    self.delete_selected();
+                } else {
+                    self.selected = None;
+                }
             }
             Some(Drag::Edit {
                 index, original, ..
             }) => {
-                let r = self.strokes[index].bounds();
-                if rect_width(r) == 0 || rect_height(r) == 0 {
-                    self.strokes[index].set_bounds(original);
-                } else if !rect_eq(original, r) {
-                    self.history.push(Undo::Edit { index, original });
+                let stroke = &self.strokes[index];
+                let r = stroke.bounds();
+                if (stroke.shape == Action::Box && (rect_width(r) == 0 || rect_height(r) == 0))
+                    || (stroke.shape == Action::Arrow && stroke.arrow().is_none())
+                {
+                    self.strokes[index] = original;
+                } else if original.points != stroke.points {
+                    self.history.push(Undo::Replace { index, original });
                 }
             }
             None => {}
@@ -702,7 +845,8 @@ impl Ink {
             }
             Some(Drag::Edit {
                 index, original, ..
-            }) => self.strokes[index].set_bounds(original),
+            }) => self.strokes[index] = original,
+            Some(Drag::Delete { .. }) => self.selected = None,
             None => {}
         }
     }
@@ -744,6 +888,10 @@ impl Ink {
         }
         unsafe {
             for (i, stroke) in self.strokes.iter().enumerate() {
+                // 按住时预览删除效果，移出目标再松开即可放弃。
+                if matches!(self.drag, Some(Drag::Delete { index, inside: true }) if index == i) {
+                    continue;
+                }
                 let stroke = if hidden == Some(i) {
                     let Some(s) = preview else { continue };
                     s
@@ -754,6 +902,12 @@ impl Ink {
                     label.paint(dc, view.project_rect(stroke.bounds()));
                     continue;
                 }
+                if stroke.shape == Action::Arrow {
+                    if let Some(arrow) = stroke.arrow() {
+                        arrow.paint(dc, view, stroke.style.color);
+                    }
+                    continue;
+                }
                 if stroke.shape == Action::Box && stroke.style.filled {
                     let mut r = view.project_rect(stroke.bounds());
                     r.right += 1;
@@ -761,11 +915,7 @@ impl Ink {
                     fill_rect(dc, r, stroke.style.color);
                     continue;
                 }
-                let thickness = ((stroke.style.width as f64 * rect_width(view.rect) as f64
-                    / view.width.max(1) as f64)
-                    .round() as i32)
-                    .max(1);
-                let pen = CreatePen(PS_SOLID, thickness, stroke.style.color);
+                let pen = CreatePen(PS_SOLID, stroke.thickness(view), stroke.style.color);
                 let old = SelectObject(dc, pen);
                 stroke.segments(|a, b| {
                     let POINT { x, y } = view.project(a);
@@ -789,24 +939,27 @@ impl Ink {
             }
         }
         if let Some(index) = self.selected
-            && self.strokes[index].shape == Action::Box
+            && self.tool != Some(Action::Delete)
         {
-            let r = view.project_rect(self.strokes[index].bounds());
+            let stroke = &self.strokes[index];
             let d = scale(3, view.dpi);
-            for (_, p) in handle_points(r) {
+            let paint_handle = |p: POINT| {
                 let handle = RECT {
                     left: p.x - d,
                     top: p.y - d,
                     right: p.x + d + 1,
                     bottom: p.y + d + 1,
                 };
-                fill_round_rect(
-                    dc,
-                    handle,
-                    1,
-                    rgb(255, 255, 255),
-                    Some(self.strokes[index].style.color),
-                );
+                fill_round_rect(dc, handle, 1, rgb(255, 255, 255), Some(stroke.style.color));
+            };
+            if stroke.shape == Action::Box {
+                for (_, p) in handle_points(view.project_rect(stroke.bounds())) {
+                    paint_handle(p);
+                }
+            } else if stroke.shape == Action::Arrow {
+                for &point in &stroke.points {
+                    paint_handle(view.project(point));
+                }
             }
         }
     }
@@ -815,6 +968,10 @@ impl Ink {
             if let Some(label) = &stroke.label {
                 let (x, y) = stroke.points[0];
                 label.apply(image, x, y);
+            } else if stroke.shape == Action::Arrow {
+                if let Some(arrow) = stroke.arrow() {
+                    arrow.apply(image, stroke.style.color);
+                }
             } else {
                 let [r, g, b, _] = stroke.style.color.to_le_bytes();
                 if stroke.shape == Action::Box && stroke.style.filled {
@@ -862,6 +1019,7 @@ pub fn fit_image(bounds: RECT, width: i32, height: i32) -> RECT {
 mod tests {
     use super::*;
 
+    use super::super::detect::rect_eq;
     use super::super::palette::COLORS;
     impl Ink {
         fn set_style(&mut self, action: Action, view: InkView) {
@@ -896,6 +1054,145 @@ mod tests {
         ));
         ink.extend(POINT { x: to.0, y: to.1 }, v);
         ink.finish();
+    }
+
+    #[test]
+    fn arrow_and_delete_buttons_work_on_a_narrow_monitor() {
+        let monitor = RECT {
+            left: -800,
+            top: 0,
+            right: 0,
+            bottom: 600,
+        };
+        let rect = fit_image(monitor, 800, 3000);
+        for dpi in [96, 144, 192] {
+            let mut ink = Ink::default();
+            ink.set_tool(Some(Action::Arrow));
+            drag(&mut ink, view(), (20, 60), (110, 10));
+            for tool in [Action::Arrow, Action::Delete] {
+                ink.set_tool(Some(tool));
+                let bar = Toolbar::new(rect, monitor, dpi, &ink);
+                assert!(bar.bounds.left >= monitor.left && bar.bounds.right <= monitor.right);
+                let i = ITEMS.iter().position(|item| item.0 == tool).unwrap();
+                let r = bar.buttons[i];
+                let center = POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                };
+                assert!(bar.hit(center) == Some(tool));
+                if tool == Action::Arrow {
+                    let options = &bar.palette.as_ref().unwrap().options;
+                    assert!(options.iter().any(|item| item.0 == Action::Width(5)));
+                    assert!(!options.iter().any(|item| matches!(item.0, Action::Fill(_))));
+                } else {
+                    assert!(bar.palette.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrow_edits_keep_direction_and_allow_horizontal_and_vertical_lines() {
+        let v = view();
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Arrow));
+        drag(&mut ink, v, (40, 20), (40, 20));
+        assert!(!ink.marked() && !ink.can_undo());
+        drag(&mut ink, v, (150, 30), (30, 30));
+        drag(&mut ink, v, (80, 30), (90, 45));
+        assert_eq!(ink.strokes[0].points, [(160, 45), (40, 45)]);
+        drag(&mut ink, v, (160, 45), (40, 90));
+        assert_eq!(ink.strokes[0].points, [(40, 90), (40, 45)]);
+        drag(&mut ink, v, (40, 45), (40, 90));
+        assert_eq!(ink.strokes[0].points, [(40, 90), (40, 45)]);
+        ink.set_style(Action::Width(8), v);
+        ink.set_style(Action::Color(COLORS[4]), v);
+        assert_eq!(ink.strokes[0].style.color, COLORS[4]);
+        ink.set_tool(Some(Action::Pen));
+        assert_eq!(ink.style().width, 3);
+        ink.set_tool(Some(Action::Arrow));
+        ink.undo();
+        assert_eq!((ink.style().width, ink.style().color), (8, COLORS[0]));
+        ink.undo();
+        ink.undo();
+        assert_eq!(ink.strokes[0].points, [(160, 45), (40, 45)]);
+        ink.undo();
+        assert_eq!(ink.strokes[0].points, [(150, 30), (30, 30)]);
+        ink.undo();
+        assert!(!ink.marked() && !ink.can_undo());
+    }
+
+    #[test]
+    fn delete_targets_a_stroke_through_a_hollow_box_and_restores_its_layer() {
+        let v = view();
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Pen));
+        drag(&mut ink, v, (20, 20), (100, 80));
+        ink.set_tool(Some(Action::Arrow));
+        drag(&mut ink, v, (30, 50), (150, 50));
+        ink.set_style(Action::Color(COLORS[3]), v);
+        ink.set_tool(Some(Action::Box));
+        drag(&mut ink, v, (5, 5), (180, 95));
+        ink.set_tool(Some(Action::Delete));
+        assert!(!ink.begin(POINT { x: 80, y: 30 }, v));
+        drag(&mut ink, v, (60, 50), (70, 70));
+        assert_eq!(ink.strokes.len(), 3);
+        drag(&mut ink, v, (60, 50), (60, 50));
+        assert_eq!(ink.strokes.len(), 2);
+        assert!(ink.strokes[0].shape == Action::Pen && ink.strokes[1].shape == Action::Box);
+        let mut pin = ink.for_pin();
+        pin.undo();
+        assert_eq!(pin.strokes[1].style.color, COLORS[3]);
+        pin.undo();
+        pin.undo();
+        assert_eq!(pin.strokes[1].style.color, COLORS[0]);
+        assert_eq!(ink.strokes.len(), 2);
+        drag(&mut ink, v, (60, 50), (60, 50));
+        drag(&mut ink, v, (5, 30), (5, 30));
+        assert!(!ink.marked() && ink.can_undo());
+        for count in 1..=3 {
+            ink.undo();
+            assert_eq!(ink.strokes.len(), count);
+        }
+        assert!(ink.strokes[1].shape == Action::Arrow);
+        assert!(ink.strokes[2].shape == Action::Box);
+    }
+
+    #[test]
+    fn delete_respects_text_input_and_scales_single_points_and_filled_boxes() {
+        let v = view();
+        let mut ink = Ink::default();
+        ink.set_tool(Some(Action::Pen));
+        drag(&mut ink, v, (20, 20), (20, 20));
+        ink.set_tool(Some(Action::Box));
+        ink.set_style(Action::Fill(true), v);
+        drag(&mut ink, v, (60, 20), (120, 80));
+        ink.set_tool(Some(Action::Text));
+        assert!(ink.start_text(POINT { x: 130, y: 20 }, v, false));
+        ink.update_text("注释", v);
+        assert!(!ink.delete_selected());
+        ink.finish_text(true);
+        assert!(ink.delete_selected());
+        ink.undo();
+        ink.set_tool(Some(Action::Delete));
+        let scaled = InkView {
+            rect: RECT {
+                left: -200,
+                top: 20,
+                right: -99,
+                bottom: 71,
+            },
+            ..v
+        };
+        drag(&mut ink, scaled, (-190, 30), (-190, 30));
+        assert_eq!(ink.strokes.len(), 2);
+        drag(&mut ink, scaled, (-155, 45), (-155, 45));
+        assert_eq!(ink.strokes.len(), 1);
+        assert!(ink.begin(POINT { x: -132, y: 33 }, scaled));
+        ink.cancel_drag();
+        assert!(!ink.delete_selected());
+        drag(&mut ink, scaled, (-132, 33), (-132, 33));
+        assert!(!ink.marked());
     }
 
     #[test]

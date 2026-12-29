@@ -58,6 +58,8 @@ Get-ChildItem -LiteralPath .\target\package -Force
 - **推送 `master` 或 PR**：执行 `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（均带 `--locked`）。
 - **推送 `v*` 标签**：验证通过后校验标签与 `windows/Cargo.toml` 的 `version` 一致（例如 `v0.1.0` 对应 `0.1.0`），构建优化版 `PanTools.exe` 并生成 `PanTools.exe.sha256`，上传至同名 GitHub Release。
 
+创建新 Release 时，工作流使用 `gh release create --notes-from-tag` 读取附注标签中的发布说明。标签正文可用 Markdown 介绍更新、操作方法和升级注意事项。配图链接应指向该标签下的仓库文件，避免后续更新改变历史版本的示例。重新执行已有 Release 的上传步骤时只替换附件，保留发布说明。
+
 ## 3. 项目内构建与清理
 
 项目根目录只使用 `target\` 存放构建产物。[`.cargo/config.toml`](../../.cargo/config.toml) 指定 `target\build\` 为 Cargo 缓存目录，日常使用默认目标。若路径异常，检查当前终端的 `CARGO_TARGET_DIR`、`CARGO_BUILD_BUILD_DIR` 和命令行参数，避免构建或清理到项目外。显式指定 `--target x86_64-pc-windows-gnu` 时，宿主构建脚本可能调用缺少 `libgcc_eh` 的外部链接器。
