@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::ptr;
+use std::{ptr, time::Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -9,28 +9,28 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN,
+    VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_HWNDPARENT, GetClientRect, GetCursorPos, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
-    MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    ES_AUTOHSCROLL, GWLP_HWNDPARENT, GetClientRect, GetCursorPos, IDC_ARROW, IsIconic,
+    IsWindowVisible, LoadCursorW, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
-use super::tool_icons::ToolIcons;
+use super::workbench_style::{self as style, FADE_TIMER, Fade, SELECTION_TIMER, SelectionFeedback};
 use crate::app::theme::{
-    ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_LIGHT, BORDER_STRONG,
-    DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_line,
-    draw_text, fill_rect, fill_round_rect, measure_text_width, pt_in_rect, scale,
+    DoubleBuffer, FontSet, draw_line, draw_text, fill_rect, fill_round_rect, measure_text_width,
+    pt_in_rect, scale,
 };
 use crate::app::ui::{
     WM_SEARCH_KEY, apply_dwm_rounded_corners, get_window_text, install_search_edit_subclass,
-    module_handle, position_on_cursor_monitor, set_edit_placeholder, set_window_text, to_wide,
-    window_dpi,
+    module_handle, position_on_cursor_monitor, set_window_text, to_wide, window_dpi,
 };
 use crate::app::{AppAction, post_action};
 
@@ -58,8 +58,11 @@ struct QuickLaunchState {
     owner: HWND,
     filter_edit: HWND,
     dpi: u32,
+    work_area: Option<RECT>,
     fonts: FontSet,
-    icons: ToolIcons,
+    fade: Fade,
+    selection: SelectionFeedback,
+    pressed: Option<usize>,
     edit_bg_brush: HBRUSH,
     items: Vec<QuickLaunchItem>,
     query: String,
@@ -73,14 +76,17 @@ struct QuickLaunchState {
 impl QuickLaunchState {
     fn new(hwnd: HWND, filter_edit: HWND, dpi: u32) -> Self {
         // SAFETY: 创建与浮窗主底色一致的画刷供顶部过滤输入框使用。
-        let edit_bg_brush = unsafe { CreateSolidBrush(BG_SURFACE) };
+        let edit_bg_brush = unsafe { CreateSolidBrush(style::SEARCH) };
         Self {
             hwnd,
             owner: ptr::null_mut(),
             filter_edit,
             dpi,
+            work_area: None,
             fonts: FontSet::new(dpi),
-            icons: ToolIcons::default(),
+            fade: Fade::default(),
+            selection: SelectionFeedback::default(),
+            pressed: None,
             edit_bg_brush,
             items: Vec::new(),
             query: String::new(),
@@ -106,9 +112,9 @@ impl QuickLaunchState {
 
     fn popup_size(&self) -> (i32, i32) {
         let (w, h) = self.desired_pixel_size();
-        // 高缩放或小屏下保留底部操作提示，超出部分沿用现有滚动列表。
-        let available = super::cursor_work_area().map_or(h, |r| r.bottom - r.top);
-        (w, h.min(available.max(1)))
+        self.work_area.map_or((w, h), |r| {
+            (w.min(r.right - r.left), h.min(r.bottom - r.top))
+        })
     }
 
     fn client_size(&self) -> (i32, i32) {
@@ -186,9 +192,26 @@ impl QuickLaunchState {
         }
         self.hovered = next;
         if let Some(idx) = next {
-            self.selected = idx;
+            self.select(idx);
         }
         true
+    }
+
+    fn select(&mut self, idx: usize) {
+        if idx != self.selected {
+            self.selection.change(Some(self.selected), Some(idx));
+            self.selection.update(self.hwnd);
+            self.selected = idx;
+        }
+    }
+
+    fn icon_rect(&self, row: RECT) -> RECT {
+        let size = scale(30, self.dpi);
+        style::tile_rect(
+            row.left + scale(12, self.dpi),
+            (row.top + row.bottom - size) / 2,
+            size,
+        )
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -213,14 +236,14 @@ impl QuickLaunchState {
         let (w, _) = self.client_size();
         let edit_h = scale(22, self.dpi);
         let top = (scale(INPUT_H, self.dpi) - edit_h) / 2;
-        let pad_x = scale(16, self.dpi);
+        let pad_x = scale(76, self.dpi);
         // SAFETY: 放置快捷启动顶部过滤框。
         unsafe {
             MoveWindow(
                 self.filter_edit,
                 pad_x,
                 top,
-                (w - pad_x * 2).max(60),
+                (w - pad_x - scale(29, self.dpi)).max(60),
                 edit_h,
                 1,
             );
@@ -242,7 +265,7 @@ impl QuickLaunchState {
                 right: w,
                 bottom: h,
             },
-            BG_SURFACE,
+            style::PAPER,
         );
 
         let vp = self.list_viewport();
@@ -262,7 +285,7 @@ impl QuickLaunchState {
                     bottom: vp.top + scale(38, self.dpi),
                 },
                 self.fonts.body,
-                TEXT_SECONDARY,
+                style::MUTED,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER,
             );
             if self.query.trim().is_empty() {
@@ -276,7 +299,7 @@ impl QuickLaunchState {
                         bottom: vp.top + scale(62, self.dpi),
                     },
                     self.fonts.caption,
-                    TEXT_MUTED,
+                    style::QUIET,
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER,
                 );
             }
@@ -286,36 +309,12 @@ impl QuickLaunchState {
                 if rc.bottom < vp.top || rc.top > vp.bottom {
                     continue;
                 }
-                let is_selected = idx == self.selected;
-                let is_hovered = self.hovered == Some(idx);
-                if is_selected || is_hovered {
-                    fill_round_rect(
-                        dc,
-                        rc,
-                        scale(7, self.dpi),
-                        if is_selected { BG_SELECTED } else { BG_HOVER },
-                        None,
-                    );
-                }
-
-                // 左侧极简选中竖条
-                if is_selected {
-                    let bar_w = scale(3, self.dpi).max(2);
-                    fill_round_rect(
-                        dc,
-                        RECT {
-                            left: rc.left + scale(4, self.dpi),
-                            top: rc.top + scale(12, self.dpi),
-                            right: rc.left + scale(4, self.dpi) + bar_w,
-                            bottom: rc.bottom - scale(12, self.dpi),
-                        },
-                        bar_w / 2,
-                        ACCENT,
-                        None,
-                    );
-                }
-
-                let icon = self.icons.draw(dc, item.id, rc, self.dpi);
+                let chosen = self
+                    .selection
+                    .weight(idx, Some(self.selected), Instant::now());
+                style::row_feedback(dc, rc, self.dpi, chosen, self.pressed == Some(idx));
+                let icon = self.icon_rect(rc);
+                style::tool_tile(dc, item.id, icon, true);
                 let text_left = icon.right + scale(12, self.dpi);
 
                 // 右侧快捷键为工具名称和说明留出空间。
@@ -332,13 +331,13 @@ impl QuickLaunchState {
                         right: text_right,
                         bottom: pill_top + pill_h,
                     };
-                    fill_round_rect(dc, pill_rc, scale(5, self.dpi), BG_BADGE, None);
+                    fill_round_rect(dc, pill_rc, scale(5, self.dpi), style::SEARCH, None);
                     draw_text(
                         dc,
                         &item.hotkey,
                         pill_rc,
                         self.fonts.badge,
-                        TEXT_SECONDARY,
+                        style::MUTED,
                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
                     text_right = pill_rc.left - scale(10, self.dpi);
@@ -354,7 +353,7 @@ impl QuickLaunchState {
                         bottom: rc.top + scale(29, self.dpi),
                     },
                     self.fonts.body_bold,
-                    TEXT_PRIMARY,
+                    style::INK,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
                 draw_text(
@@ -367,7 +366,7 @@ impl QuickLaunchState {
                         bottom: rc.bottom - scale(6, self.dpi),
                     },
                     self.fonts.caption,
-                    TEXT_SECONDARY,
+                    style::MUTED,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
             }
@@ -389,7 +388,7 @@ impl QuickLaunchState {
                         bottom: thumb_y + thumb_h,
                     },
                     bar_w / 2,
-                    SCROLLBAR_THUMB,
+                    style::BORDER,
                     None,
                 );
             }
@@ -405,9 +404,20 @@ impl QuickLaunchState {
                 right: w,
                 bottom: input_h,
             },
-            BG_SURFACE,
+            style::PAPER,
         );
-        draw_line(dc, 1, input_h - 1, w - 1, input_h - 1, BORDER_LIGHT);
+        style::search_well(
+            dc,
+            RECT {
+                left: scale(12, self.dpi),
+                top: scale(7, self.dpi),
+                right: w - scale(12, self.dpi),
+                bottom: input_h - scale(7, self.dpi),
+            },
+            self.dpi,
+            self.fonts.caption,
+        );
+        draw_line(dc, 1, input_h - 1, w - 1, input_h - 1, style::LINE);
 
         // 底部操作提示条
         let footer_top = h - scale(FOOTER_HINT_H, self.dpi);
@@ -419,22 +429,9 @@ impl QuickLaunchState {
                 right: w,
                 bottom: h,
             },
-            BG_WINDOW,
+            style::CANVAS,
         );
-        draw_line(dc, 1, footer_top, w - 1, footer_top, BORDER_LIGHT);
-        draw_text(
-            dc,
-            "内部模块快捷启动",
-            RECT {
-                left: scale(14, self.dpi),
-                top: footer_top,
-                right: w / 2,
-                bottom: h,
-            },
-            self.fonts.badge,
-            TEXT_MUTED,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
+        draw_line(dc, 1, footer_top, w - 1, footer_top, style::LINE);
         draw_text(
             dc,
             "↑↓ 选择 · Enter 启动 · Esc 关闭",
@@ -445,15 +442,15 @@ impl QuickLaunchState {
                 bottom: h,
             },
             self.fonts.badge,
-            TEXT_MUTED,
+            style::QUIET,
             DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
         );
 
         // 极简 1px 边框（兼顾 Win10 与 Win11 浮窗边缘清晰度）
-        draw_line(dc, 0, 0, w - 1, 0, BORDER_STRONG);
-        draw_line(dc, w - 1, 0, w - 1, h - 1, BORDER_STRONG);
-        draw_line(dc, w - 1, h - 1, 0, h - 1, BORDER_STRONG);
-        draw_line(dc, 0, h - 1, 0, 0, BORDER_STRONG);
+        draw_line(dc, 0, 0, w - 1, 0, style::BORDER);
+        draw_line(dc, w - 1, 0, w - 1, h - 1, style::BORDER);
+        draw_line(dc, w - 1, h - 1, 0, h - 1, style::BORDER);
+        draw_line(dc, 0, h - 1, 0, 0, style::BORDER);
 
         buf.present(hdc);
     }
@@ -503,7 +500,7 @@ pub fn ensure_created() -> Result<(), String> {
         let mut cursor = POINT { x: 0, y: 0 };
         GetCursorPos(&mut cursor);
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             class_w.as_ptr(),
             ptr::null(),
             WS_POPUP | WS_CLIPCHILDREN,
@@ -541,7 +538,6 @@ pub fn ensure_created() -> Result<(), String> {
 
         let state = QuickLaunchState::new(hwnd, filter_edit, dpi);
         SendMessageW(filter_edit, WM_SETFONT, state.fonts.title as WPARAM, 1);
-        set_edit_placeholder(filter_edit, "快捷启动内部工具...");
         install_search_edit_subclass(filter_edit);
         state.layout_filter_edit();
 
@@ -557,7 +553,9 @@ pub fn is_visible() -> bool {
     QUICK_STATE.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|s| unsafe { IsWindowVisible(s.hwnd) != 0 && IsIconic(s.hwnd) == 0 })
+            .map(|s| unsafe {
+                IsWindowVisible(s.hwnd) != 0 && IsIconic(s.hwnd) == 0 && !s.fade.closing()
+            })
             .unwrap_or(false)
     })
 }
@@ -572,21 +570,34 @@ pub fn current_query() -> String {
 }
 
 pub fn open_with_items(items: Vec<QuickLaunchItem>, owner: HWND) {
+    let Some(hwnd) = QUICK_STATE.with_borrow(|slot| slot.as_ref().map(|s| s.hwnd)) else {
+        return;
+    };
+    let work_area = super::cursor_work_area();
+    position_on_cursor_monitor(hwnd, 1, 1, 0.22);
+    let dpi = window_dpi(hwnd);
     let prepared = QUICK_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
+        if state.dpi != dpi {
+            state.dpi = dpi;
+            state.fonts = FontSet::new(dpi);
+        }
+        state.work_area = work_area;
         state.items = items;
         state.owner = owner;
         state.query.clear();
         state.selected = 0;
+        state.selection = SelectionFeedback::default();
+        state.pressed = None;
         state.hovered = None;
         state.scroll_y = 0;
         state.suppress_change = true;
         let (w, h) = state.popup_size();
-        Some((state.hwnd, state.filter_edit, w, h))
+        Some((state.hwnd, state.filter_edit, state.fonts.body, w, h))
     });
 
-    if let Some((hwnd, edit, w, h)) = prepared {
+    if let Some((hwnd, edit, font, w, h)) = prepared {
         set_window_text(edit, "");
         QUICK_STATE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
@@ -595,6 +606,7 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>, owner: HWND) {
         });
         // SAFETY: 按当前条目数自适应浮窗高度，定位到当前光标所在屏幕并聚焦输入框。
         unsafe {
+            SendMessageW(edit, WM_SETFONT, font as WPARAM, 0);
             SetWindowPos(
                 hwnd,
                 ptr::null_mut(),
@@ -612,6 +624,11 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>, owner: HWND) {
             position_on_cursor_monitor(hwnd, w, h, 0.22);
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
             super::popup::watch_with_main(hwnd, owner);
+            QUICK_STATE.with_borrow_mut(|slot| {
+                if let Some(state) = slot {
+                    state.fade.begin(hwnd, false);
+                }
+            });
             ShowWindow(hwnd, SW_SHOW);
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -629,25 +646,46 @@ pub fn update_filtered_items(items: Vec<QuickLaunchItem>) {
         let state = guard.as_mut()?;
         state.items = items;
         state.selected = 0;
+        state.selection = SelectionFeedback::default();
+        state.pressed = None;
         state.hovered = None;
         state.scroll_y = 0;
         let (w, h) = state.popup_size();
-        Some((state.hwnd, w, h))
+        Some((state.hwnd, w, h, state.work_area))
     });
 
-    if let Some((hwnd, w, h)) = resized {
+    if let Some((hwnd, w, h, work_area)) = resized {
         unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+            let mut current: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut current);
+            let (x, y) = work_area.map_or((current.left, current.top), |r| {
+                (
+                    current.left.clamp(r.left, (r.right - w).max(r.left)),
+                    current.top.clamp(r.top, (r.bottom - h).max(r.top)),
+                )
+            });
             SetWindowPos(
                 hwnd,
                 ptr::null_mut(),
-                0,
-                0,
+                x,
+                y,
                 w,
                 h,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
             InvalidateRect(hwnd, ptr::null(), 0);
         }
+    }
+}
+
+pub fn dismiss() {
+    let animated = QUICK_STATE.with_borrow_mut(|slot| {
+        slot.as_mut().is_some_and(|s| unsafe { IsWindowVisible(s.hwnd) } != 0
+            && (s.fade.closing() || s.fade.begin(s.hwnd, true)))
+    });
+    if !animated {
+        destroy();
     }
 }
 
@@ -720,18 +758,27 @@ fn launcher_icons_are_distinct_clickable_and_follow_filtered_rows() {
         }
         let sample = |state: &QuickLaunchState, idx| {
             let row = state.row_rect(state.list_viewport(), idx);
-            let icon = ToolIcons::bounds(row, dpi);
+            let icon = state.icon_rect(row);
             let x = (icon.left + icon.right) / 2;
             let y = (icon.top + icon.bottom) / 2;
             assert_eq!(state.hit_test_row(x, y), Some(idx));
             assert_eq!(state.hit_test_row(row.right, y), None);
             assert_eq!(state.hit_test_row(x, row.top - 1), None);
             assert_eq!(state.hit_test_row(x, row.bottom), None);
-            let pixels = ToolIcons::sample(buf.hdc, icon);
+            let pixels: Vec<_> = (icon.top + 5..icon.bottom - 5)
+                .flat_map(|y| {
+                    (icon.left + 5..icon.right - 5).map(move |x| unsafe {
+                        windows_sys::Win32::Graphics::Gdi::GetPixel(buf.hdc, x, y)
+                    })
+                })
+                .collect();
             assert!(!pixels.is_empty(), "{}", state.items[idx].id);
             pixels
         };
         state.paint(buf.hdc);
+        if dpi == 96 {
+            super::main_window::capture_ui("07-quick-launch", w, h, |dc| state.paint(dc));
+        }
         let icons: Vec<_> = (0..state.items.len()).map(|i| sample(&state, i)).collect();
         for (i, icon) in icons.iter().enumerate() {
             assert!(!icons[..i].contains(icon));
@@ -806,7 +853,32 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(
+        msg,
+        WM_SEARCH_KEY | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP
+    ) && QUICK_STATE.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.fade.closing()))
+    {
+        return 0;
+    }
     match msg {
+        WM_TIMER if wparam == FADE_TIMER => {
+            if QUICK_STATE.with_borrow_mut(|slot| slot.as_mut().is_some_and(|s| s.fade.tick(hwnd)))
+            {
+                destroy();
+            }
+            0
+        }
+        WM_TIMER if wparam == SELECTION_TIMER => {
+            QUICK_STATE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.selection.tick(hwnd);
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             unsafe {
@@ -826,8 +898,8 @@ unsafe extern "system" fn wnd_proc(
             let brush = QUICK_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.edit_bg_brush));
             if let Some(brush) = brush {
                 unsafe {
-                    SetTextColor(edit_hdc, TEXT_PRIMARY);
-                    SetBkColor(edit_hdc, BG_SURFACE);
+                    SetTextColor(edit_hdc, style::INK);
+                    SetBkColor(edit_hdc, style::SEARCH);
                 }
                 return brush as LRESULT;
             }
@@ -879,11 +951,12 @@ unsafe extern "system" fn wnd_proc(
                         if len == 0 {
                             return false;
                         }
-                        state.selected = if vk == VK_DOWN {
+                        let next = if vk == VK_DOWN {
                             (state.selected + 1) % len
                         } else {
                             (state.selected + len - 1) % len
                         };
+                        state.select(next);
                         state.ensure_selected_visible();
                         true
                     });
@@ -907,7 +980,7 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 VK_ESCAPE => {
-                    destroy();
+                    dismiss();
                     0
                 }
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -979,15 +1052,46 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let hit = QUICK_STATE.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .and_then(|s| s.hit_test_row(x, y))
+            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            let press = QUICK_STATE.with_borrow_mut(|slot| {
+                let Some(s) = slot else { return false };
+                s.pressed = s.hit_test_row(x, y);
+                s.pressed.is_some()
             });
-            if let Some(idx) = hit {
-                trigger_launch_at(idx);
+            if press {
+                unsafe {
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            let hit = QUICK_STATE.with_borrow_mut(|slot| {
+                let s = slot.as_mut()?;
+                let index = s.pressed.take()?;
+                Some((index, s.hit_test_row(x, y) == Some(index)))
+            });
+            if let Some((index, same)) = hit {
+                unsafe {
+                    ReleaseCapture();
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                if same {
+                    trigger_launch_at(index);
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            QUICK_STATE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.pressed = None;
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }

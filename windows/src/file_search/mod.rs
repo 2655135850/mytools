@@ -14,7 +14,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, GetLogicalDrives,
 };
 
-pub(crate) use caption::SearchIcon;
 pub(crate) use window::{handle_key, shutdown};
 pub struct FileSearch;
 

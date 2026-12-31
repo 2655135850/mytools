@@ -28,7 +28,7 @@ fn tool_settings_tab_order_keeps_native_inputs_and_custom_controls() {
         assert_eq!(state.tab_focus(true), state.hwnd);
         assert_eq!(state.key_focus, HoverTarget::SaveBtn);
         let (w, h) = state.client_size();
-        crate::app::ui::main_window::capture_config(w, h, |dc| state.paint(dc));
+        crate::app::ui::main_window::capture_ui("06-tool-settings", w, h, |dc| state.paint(dc));
 
         let mut visited_edit = false;
         for _ in 0..state.specs.len() * 2 + 3 {

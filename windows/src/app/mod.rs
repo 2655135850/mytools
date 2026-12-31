@@ -727,7 +727,7 @@ fn execute_action(action: AppAction) {
         }
         AppAction::ToggleQuickLaunch => {
             if quick_launch::is_visible() {
-                quick_launch::destroy();
+                quick_launch::dismiss();
             } else {
                 execute_action(AppAction::ShowQuickLaunch);
             }

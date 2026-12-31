@@ -4,7 +4,7 @@ pub mod main_window;
 pub mod popup;
 pub mod quick_launch;
 pub(crate) mod select;
-mod tool_icons;
+pub(crate) mod workbench_style;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;

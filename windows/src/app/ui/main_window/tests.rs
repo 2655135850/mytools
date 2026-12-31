@@ -98,11 +98,11 @@ impl Drop for Frame {
     }
 }
 
-pub(in crate::app::ui) fn capture_config(w: i32, h: i32, paint: impl FnOnce(HDC)) {
+pub(crate) fn capture_ui(name: &str, w: i32, h: i32, paint: impl FnOnce(HDC)) {
     if std::env::var_os("PANTOOLS_UI_CAPTURE").is_some() {
         let frame = Frame::new(w, h);
         paint(frame.dc);
-        frame.write("06-tool-settings");
+        frame.write(name);
     }
 }
 
@@ -185,11 +185,9 @@ fn native_frames_retarget_without_a_jump_and_finish_on_the_latest_page() {
     let mid_time = start + Duration::from_millis(67);
     let mid = render(&mut state, mid_time, "02-opening-frame");
     assert!(mid.pixels(l.pane()) != overview.pixels(l.pane()));
-    let before = state.indicator.as_ref().unwrap().sample(mid_time, NAV_TIME);
 
     let todo = state.all_items.iter().position(|i| i.id == "todo").unwrap();
     state.navigate(Page::Tool(todo), mid_time);
-    assert!((state.indicator.as_ref().unwrap().sample(mid_time, NAV_TIME) - before).abs() < 0.01);
     let retarget = render(&mut state, mid_time, "");
     assert!(retarget.pixels(l.pane()) == mid.pixels(l.pane()));
 
@@ -208,7 +206,7 @@ fn native_frames_retarget_without_a_jump_and_finish_on_the_latest_page() {
     state.settle(end);
     state.sync_timer();
     assert_eq!(state.item(state.page).unwrap().id, "todo");
-    assert!(state.transition.is_none() && state.indicator.is_none() && !state.timer_running);
+    assert!(state.transition.is_none() && !state.timer_running);
     let settled = render(&mut state, end, "04-tool-detail");
     assert!(settled.pixels(l.pane()) != retarget.pixels(l.pane()));
     assert!(settled.pixels(l.pane()).contains(&[97, 76, 197]));
@@ -216,7 +214,7 @@ fn native_frames_retarget_without_a_jump_and_finish_on_the_latest_page() {
     state.animate = false;
     state.navigate(Page::Overview, end);
     state.sync_timer();
-    assert!(state.transition.is_none() && state.indicator.is_none() && !state.timer_running);
+    assert!(state.transition.is_none() && !state.timer_running);
     assert!(render(&mut state, end, "").pixels(l.pane()) == overview.pixels(l.pane()));
     destroy();
 }
@@ -257,6 +255,20 @@ fn tools_keep_real_actions_and_hit_targets_when_filtered_or_resized() {
             let r = state.target_rect(Target::Card(idx), l).unwrap();
             assert!(r.top >= l.pane().top && r.bottom <= l.pane().bottom);
             assert_eq!(state.hit(r.left + 2, r.top + 2), Some(Target::Card(idx)));
+            let action = state.target_rect(Target::CardAction(idx), l).unwrap();
+            assert_eq!(
+                state.hit(action.left + 2, action.top + 2),
+                Some(Target::CardAction(idx))
+            );
+            if state.all_items[idx].can_launch {
+                assert!(
+                    matches!(state.activate(Target::CardAction(idx), now), Effect::Launch(id) if id == state.all_items[idx].id)
+                );
+            } else {
+                assert!(
+                    matches!(state.activate(Target::CardAction(idx), now), Effect::Action(AppAction::OpenToolConfig(id)) if id == state.all_items[idx].id)
+                );
+            }
             let frame = render(&mut state, now, "");
             let x = r.left + l.s(11);
             let y = r.top + (height(r) - l.s(36)) / 2;
@@ -321,7 +333,7 @@ fn tools_keep_real_actions_and_hit_targets_when_filtered_or_resized() {
         !state
             .targets()
             .iter()
-            .any(|t| matches!(t, Target::Card(_) | Target::Nav(_)))
+            .any(|t| matches!(t, Target::Card(_) | Target::CardAction(_)))
     );
     destroy();
 }

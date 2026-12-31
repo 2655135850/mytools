@@ -2,11 +2,10 @@
 use super::*;
 use crate::app::theme::rgb;
 
-const SHEET_BG: u32 = rgb(249, 247, 252);
-const SHEET_LINE: u32 = rgb(231, 224, 240);
-const SHEET_ACCENT: u32 = rgb(97, 76, 197);
-const SHEET_ACCENT_HOVER: u32 = rgb(82, 61, 179);
-const SHEET_HOVER: u32 = rgb(238, 231, 250);
+use super::super::workbench_style::{
+    CANVAS as SHEET_BG, LINE as SHEET_LINE, ACCENT as SHEET_ACCENT,
+    ACCENT_HOVER as SHEET_ACCENT_HOVER, HOVER as SHEET_HOVER,
+};
 
 impl ConfigWindowState {
     pub(super) fn paint(&self, hdc: HDC) {
@@ -346,7 +345,7 @@ impl ConfigWindowState {
             Some(ConfigTarget::Tool(id)) => id.as_str(),
             _ => "app",
         };
-        super::super::main_window::tool_tile(
+        super::super::workbench_style::tool_tile(
             dc, id,
             RECT {
                 left: scale(19, self.dpi),
@@ -455,7 +454,7 @@ impl ConfigWindowState {
             let visible = !matches!(self.key_focus, HoverTarget::RowPrimary(_) | HoverTarget::RowSecondary(_))
                 || (r.top >= vp.top && r.bottom <= vp.bottom);
             if visible {
-                super::super::main_window::draw_focus_outline(dc, r, self.dpi, SHEET_ACCENT);
+                super::super::workbench_style::draw_focus_outline(dc, r, self.dpi, SHEET_ACCENT);
             }
         }
         buf.present(hdc);

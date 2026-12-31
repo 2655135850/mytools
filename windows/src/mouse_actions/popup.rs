@@ -4,25 +4,27 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver},
 };
-use std::{mem, ptr, thread};
+use std::{mem, ptr, thread, time::Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, DT_CENTER, DT_END_ELLIPSIS, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, EndPaint,
     GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    PAINTSTRUCT,
+    PAINTSTRUCT, ScreenToClient,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_DOWN, VK_ESCAPE,
+    VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SIZE_MINIMIZED,
     SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -32,13 +34,14 @@ use super::target::Target;
 use super::window_pin::WindowPin;
 use crate::app::clipboard;
 use crate::app::theme::{
-    DoubleBuffer, FontSet, draw_circle, draw_line, draw_text, fill_rect, fill_round_rect,
-    pt_in_rect, rgb, scale,
+    DoubleBuffer, FontSet, draw_line, draw_text, fill_rect, fill_round_rect, pt_in_rect, rgb, scale,
+};
+use crate::app::ui::workbench_style::{
+    self as style, FADE_TIMER, Fade, Glyph, SELECTION_TIMER, SelectionFeedback,
 };
 use crate::app::ui::{
     apply_dwm_rounded_corners, module_handle, popup, show_info_message, to_wide, window_dpi,
 };
-use crate::file_search::SearchIcon;
 use crate::screenshot::recognition::Image;
 
 const CLASS_NAME: &str = "PanToolsMouseActions";
@@ -48,9 +51,6 @@ const NAV_KEYS: [u16; 4] = [VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN];
 const CHECK_FOREGROUND: usize = 1;
 const WAIT_CONTEXT: usize = 2;
 const CONTEXT_TIMEOUT_MS: u32 = 450;
-const BG: u32 = rgb(44, 45, 48);
-const LINE: u32 = rgb(71, 73, 78);
-const TEXT: u32 = rgb(245, 246, 248);
 const CENTER: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
 
 thread_local! {
@@ -119,7 +119,11 @@ struct Menu {
     context: Context,
     rows: Vec<Row>,
     image_header: Option<i32>,
-    search_icon: Option<SearchIcon>,
+    fade: Fade,
+    selection: SelectionFeedback,
+    pressed: Option<usize>,
+    scroll: i32,
+    content_height: i32,
     width: i32,
     height: i32,
     selected: Option<usize>,
@@ -148,8 +152,11 @@ pub fn toggle(
     trigger_point: Option<(i32, i32)>,
 ) -> Result<(), String> {
     if !WINDOW.get().is_null() {
+        if !MENU.with_borrow(|slot| slot.as_ref().is_some_and(|m| m.fade.closing())) {
+            dismiss();
+            return Ok(());
+        }
         destroy();
-        return Ok(());
     }
     let Some(source) = Source::foreground() else {
         return Ok(());
@@ -183,9 +190,10 @@ pub fn toggle(
     let read_image = lan || actions.iter().any(|a| a.uses_image());
     let search_folder = actions.iter().any(|a| a.searches_folder());
     let search_clipboard = actions.iter().any(|a| a.searches_clipboard_folder());
-    let read_items = lan || actions
-        .iter()
-        .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
+    let read_items = lan
+        || actions
+            .iter()
+            .any(|a| matches!(a.group, Group::Copy | Group::Navigate));
     PENDING.replace(Some(Pending {
         source,
         point,
@@ -277,7 +285,7 @@ fn window(point: POINT) -> Result<HWND, String> {
         };
         RegisterClassExW(&class);
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class.lpszClassName,
             w!("鼠标快捷操作"),
             WS_POPUP,
@@ -316,8 +324,7 @@ fn ready(hwnd: HWND, timeout: bool) {
         // 先将隐藏窗口移到触发点，跨屏时再用目标显示器的 DPI 布局。
         SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, 1, 1, SWP_NOACTIVATE);
         let dpi = window_dpi(hwnd);
-        let menu = Menu::new(context, request.actions, dpi);
-        let (w, h) = (menu.width, menu.height);
+        let mut menu = Menu::new(context, request.actions, dpi);
         let mut info: MONITORINFO = mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
@@ -325,9 +332,12 @@ fn ready(hwnd: HWND, timeout: bool) {
             return;
         }
         let r = info.rcWork;
+        menu.fit(r.right - r.left, r.bottom - r.top);
+        let (w, h) = (menu.width, menu.height);
         let gap = scale(9, dpi);
         let x = position(pt.x, w, gap, r.left, r.right);
         let y = position(pt.y, h, gap, r.top, r.bottom);
+        menu.fade.begin(hwnd, false);
         MENU.replace(Some(menu));
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         popup::watch(hwnd);
@@ -386,6 +396,19 @@ fn detach() -> HWND {
     hwnd
 }
 
+fn dismiss() {
+    let hwnd = WINDOW.get();
+    let animated = MENU.with_borrow_mut(|slot| {
+        slot.as_mut().is_some_and(|menu| {
+            (unsafe { IsWindowVisible(hwnd) }) != 0
+                && (menu.fade.closing() || menu.fade.begin(hwnd, true))
+        })
+    });
+    if !animated {
+        destroy();
+    }
+}
+
 pub fn destroy() {
     let hwnd = detach();
     if !hwnd.is_null() {
@@ -415,16 +438,16 @@ impl Menu {
     fn escape_rect(&self) -> RECT {
         let s = |v| scale(v, self.dpi);
         RECT {
-            left: s(194),
+            left: self.width - s(47),
             top: s(12),
-            right: s(225),
+            right: self.width - s(13),
             bottom: s(32),
         }
     }
 
     fn new(context: Context, actions: Vec<&'static Action>, dpi: u32) -> Self {
         let s = |v| scale(v, dpi);
-        let width = s(238);
+        let width = s(296);
         let items = &context.items;
         let folders = items.iter().filter(|i| i.directory).count();
         let kind = if folders == 0 {
@@ -438,15 +461,19 @@ impl Menu {
         let title = if actions.iter().all(|a| a.group == Group::Window) {
             "窗口操作".to_owned()
         } else if let Some(image) = &context.image
-            && actions
-                .iter()
-                .all(|a| a.uses_image() || matches!(a.group, Group::Window | Group::Lan) && items.is_empty() && context.selected.is_none())
+            && actions.iter().all(|a| {
+                a.uses_image()
+                    || matches!(a.group, Group::Window | Group::Lan)
+                        && items.is_empty()
+                        && context.selected.is_none()
+            })
         {
             format!("图片  {} × {}", image.width, image.height)
         } else if let Some(text) = &context.selected {
             format!("已选中文字  {} 字", text.chars().count())
         } else if let Some(text) = &context.copied_text
-            && items.is_empty() && context.copied.is_none()
+            && items.is_empty()
+            && context.copied.is_none()
         {
             format!("已复制文字  {} 字", text.chars().count())
         } else if actions.iter().all(|a| {
@@ -493,8 +520,8 @@ impl Menu {
                 None
             };
             let rect = RECT {
-                left: s(6),
-                right: width - s(6),
+                left: s(8),
+                right: width - s(8),
                 top: y,
                 bottom: y + s(if preview.is_some() { 51 } else { 35 }),
             };
@@ -512,15 +539,56 @@ impl Menu {
             fonts: FontSet::new(dpi),
             title,
             context,
-            search_icon: rows
-                .iter()
-                .any(|row| matches!(row.action.icon, Icon::Search))
-                .then(|| SearchIcon::new(s(24))),
+            fade: Fade::default(),
+            selection: SelectionFeedback::default(),
+            pressed: None,
+            scroll: 0,
+            content_height: y + s(8),
             rows,
             image_header,
             width,
-            height: y + s(6),
+            height: y + s(8),
             selected: None,
+        }
+    }
+
+    fn fit(&mut self, max_width: i32, max_height: i32) {
+        self.height = self.content_height.min(max_height);
+        self.width = self.width.min(max_width);
+        for row in &mut self.rows {
+            row.rect.right = self.width - scale(8, self.dpi);
+        }
+    }
+
+    fn viewport(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: scale(45, self.dpi),
+            right: self.width,
+            bottom: self.height,
+        }
+    }
+
+    fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !pt_in_rect(self.viewport(), x, y) {
+            return None;
+        }
+        self.rows
+            .iter()
+            .position(|row| pt_in_rect(row.rect, x, y + self.scroll))
+    }
+
+    fn scroll_to(&mut self, scroll: i32) {
+        self.scroll = scroll.clamp(0, self.content_height - self.height);
+    }
+
+    fn reveal(&mut self, index: usize) {
+        let r = self.rows[index].rect;
+        let top = self.viewport().top;
+        if r.top < top + self.scroll {
+            self.scroll_to(r.top - top);
+        } else if r.bottom > self.height + self.scroll {
+            self.scroll_to(r.bottom - self.height);
         }
     }
 
@@ -536,7 +604,7 @@ impl Menu {
             right: s(r),
             bottom: s(b),
         };
-        let muted = rgb(164, 170, 181);
+        let muted = style::MUTED;
         fill_rect(
             dc,
             RECT {
@@ -545,46 +613,35 @@ impl Menu {
                 right: self.width,
                 bottom: self.height,
             },
-            BG,
+            style::PAPER,
         );
-        if let (Some(img), Some(y)) = (&self.context.image, self.image_header) {
-            let factor = f64::from(s(26)) / f64::from(img.width.max(img.height));
-            let w = (img.width as f64 * factor).round().max(1.) as i32;
-            let h = (img.height as f64 * factor).round().max(1.) as i32;
-            img.paint(dc, s(22) - w / 2, y - h / 2, w, h);
-            if y > s(22) {
-                draw_text(
-                    dc,
-                    &format!("剪贴板图片  {} × {}", img.width, img.height),
-                    RECT {
-                        left: s(44),
-                        right: self.width - s(10),
-                        top: y - s(14),
-                        bottom: y + s(14),
-                    },
-                    self.fonts.caption,
-                    muted,
-                    DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            }
-        }
-        if self.image_header != Some(s(22)) {
-            for i in 0..3 {
-                for j in 0..3 {
-                    let (x, y) = (15 + 6 * i, 15 + 6 * j);
-                    fill_rect(dc, rect(x, y, x + 3, y + 3), muted);
-                }
-            }
+        if let (Some(img), Some(y)) = (&self.context.image, self.image_header)
+            && y == s(22)
+        {
+            Self::image_thumb(dc, img, s(24), y, s(27));
+        } else {
+            style::tool_tile(dc, "mouse_actions", rect(11, 9, 37, 35), true);
         }
         draw_text(
             dc,
             &self.title,
-            rect(41, 0, 193, 44),
+            RECT {
+                left: s(47),
+                right: self.escape_rect().left - s(7),
+                top: 0,
+                bottom: s(44),
+            },
             self.fonts.body_bold,
-            TEXT,
-            DT_SINGLELINE | DT_VCENTER,
+            style::INK,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
-        fill_round_rect(dc, self.escape_rect(), s(5), rgb(57, 59, 64), Some(LINE));
+        fill_round_rect(
+            dc,
+            self.escape_rect(),
+            s(6),
+            style::SEARCH,
+            Some(style::BORDER),
+        );
         draw_text(
             dc,
             "Esc",
@@ -593,174 +650,145 @@ impl Menu {
             muted,
             CENTER,
         );
-        draw_line(dc, 0, s(44), self.width, s(44), LINE);
-        for (i, row) in self.rows.iter().enumerate() {
-            let r = row.rect;
-            if row.separator {
-                let y = if row.action.uses_image() && !self.rows[i - 1].action.uses_image() {
-                    r.top - s(37)
-                } else {
-                    r.top - s(6)
-                };
-                draw_line(dc, s(13), y, self.width - s(13), y, LINE);
-            }
-            if self.selected == Some(i) {
-                fill_round_rect(dc, r, s(6), rgb(65, 69, 76), None);
-            }
-            let mut label = row.action.menu_label(&self.context);
-            let mut icon = row.action.icon;
-            let mut label_rect = RECT { left: s(44), ..r };
-            if let Some(preview) = &row.preview {
-                if row.action.group == Group::Clipboard
-                    && matches!(&self.context.copied, Some(Target::Path(item)) if !item.directory)
-                {
-                    label = "定位文件";
-                    icon = Icon::Locate;
-                }
-                label_rect.top += s(4);
-                label_rect.bottom = r.top + s(26);
-                let ellipsis = if row.action.group != Group::Window
-                    && matches!(&self.context.copied, Some(Target::Path(_)))
-                {
-                    DT_PATH_ELLIPSIS
-                } else {
-                    DT_END_ELLIPSIS
-                };
+        draw_line(dc, 0, s(44), self.width, s(44), style::LINE);
+        style::clip(dc, self.viewport(), || {
+            if let (Some(img), Some(y)) = (&self.context.image, self.image_header)
+                && y > s(22)
+            {
+                let y = y - self.scroll;
+                Self::image_thumb(dc, img, s(24), y, s(25));
                 draw_text(
                     dc,
-                    preview,
+                    &format!("剪贴板图片  {} × {}", img.width, img.height),
                     RECT {
-                        left: s(44),
-                        top: r.top + s(25),
-                        right: r.right - s(7),
-                        bottom: r.bottom - s(4),
+                        left: s(47),
+                        right: self.width - s(10),
+                        top: y - s(14),
+                        bottom: y + s(14),
                     },
                     self.fonts.caption,
                     muted,
-                    DT_SINGLELINE | DT_VCENTER | ellipsis,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
             }
-            self.icon(dc, icon, (r.top + r.bottom) / 2);
-            draw_text(
+            for (i, row) in self.rows.iter().enumerate() {
+                let r = RECT {
+                    top: row.rect.top - self.scroll,
+                    bottom: row.rect.bottom - self.scroll,
+                    ..row.rect
+                };
+                if row.separator {
+                    let y = if row.action.uses_image() && !self.rows[i - 1].action.uses_image() {
+                        r.top - s(37)
+                    } else {
+                        r.top - s(6)
+                    };
+                    draw_line(dc, s(13), y, self.width - s(13), y, style::LINE);
+                }
+                let weight = self.selection.weight(i, self.selected, Instant::now());
+                style::row_feedback(dc, r, self.dpi, weight, self.pressed == Some(i));
+                let mut label = row.action.menu_label(&self.context);
+                let mut icon = row.action.icon;
+                let mut label_rect = RECT {
+                    left: s(47),
+                    right: r.right - s(6),
+                    ..r
+                };
+                if let Some(preview) = &row.preview {
+                    if row.action.group == Group::Clipboard
+                        && matches!(&self.context.copied, Some(Target::Path(item)) if !item.directory)
+                    {
+                        label = "定位文件";
+                        icon = Icon::Locate;
+                    }
+                    label_rect.top += s(4);
+                    label_rect.bottom = r.top + s(26);
+                    let ellipsis = if row.action.group != Group::Window
+                        && matches!(&self.context.copied, Some(Target::Path(_)))
+                    {
+                        DT_PATH_ELLIPSIS
+                    } else {
+                        DT_END_ELLIPSIS
+                    };
+                    draw_text(
+                        dc,
+                        preview,
+                        RECT {
+                            left: s(47),
+                            top: r.top + s(25),
+                            right: r.right - s(7),
+                            bottom: r.bottom - s(4),
+                        },
+                        self.fonts.caption,
+                        muted,
+                        DT_SINGLELINE | DT_VCENTER | ellipsis,
+                    );
+                }
+                self.icon(dc, icon, (r.top + r.bottom) / 2);
+                draw_text(
+                    dc,
+                    label,
+                    label_rect,
+                    self.fonts.body,
+                    style::INK,
+                    DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+        });
+        if self.content_height > self.height {
+            let top = self.viewport().top;
+            let track = (self.height - top).max(1);
+            let thumb = (track * track / (self.content_height - top))
+                .max(s(16))
+                .min(track);
+            let y = top + self.scroll * (track - thumb) / (self.content_height - self.height);
+            fill_round_rect(
                 dc,
-                label,
-                label_rect,
-                self.fonts.body,
-                TEXT,
-                DT_VCENTER | DT_SINGLELINE,
+                RECT {
+                    left: self.width - s(5),
+                    right: self.width - s(2),
+                    top: y,
+                    bottom: y + thumb,
+                },
+                s(2),
+                style::BORDER,
+                None,
             );
         }
         buffer.present(hdc);
     }
 
+    fn image_thumb(dc: HDC, image: &Image, x: i32, y: i32, size: i32) {
+        let factor = f64::from(size) / f64::from(image.width.max(image.height));
+        let w = (f64::from(image.width) * factor).round().max(1.) as i32;
+        let h = (f64::from(image.height) * factor).round().max(1.) as i32;
+        image.paint(dc, x - w / 2, y - h / 2, w, h);
+    }
+
     fn icon(&self, dc: HDC, icon: Icon, y: i32) {
-        let s = |v| scale(v, self.dpi);
-        let rect = |l, t, r, b| RECT {
-            left: s(l),
-            top: y + s(t + 10) - s(10),
-            right: s(r),
-            bottom: y + s(b + 10) - s(10),
-        };
-        match icon {
-            Icon::WindowPin => {
-                let pinned = self
+        let size = scale(23, self.dpi);
+        let bounds = style::tile_rect(scale(13, self.dpi), y - size / 2, size);
+        let (glyph, hi, lo) = match icon {
+            Icon::WindowPin
+                if self
                     .context
                     .window
                     .as_ref()
-                    .is_some_and(WindowPin::is_topmost);
-                let color = if pinned {
-                    rgb(211, 124, 54)
-                } else {
-                    rgb(20, 155, 134)
-                };
-                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), color, None);
-                fill_round_rect(dc, rect(20, -6, 29, -4), s(1), TEXT, None);
-                fill_rect(dc, rect(22, -4, 27, 0), TEXT);
-                fill_round_rect(dc, rect(19, 0, 30, 2), s(1), TEXT, None);
-                fill_rect(dc, rect(24, 2, 25, 7), TEXT);
+                    .is_some_and(WindowPin::is_topmost) =>
+            {
+                (Glyph::Pin, rgb(239, 169, 115), rgb(193, 103, 56))
             }
-            Icon::Pin | Icon::Save | Icon::Ocr | Icon::Ai | Icon::Todo | Icon::Lan => {
-                let (label, color) = match icon {
-                    Icon::Lan => ("传", rgb(39, 107, 194)),
-                    Icon::Todo => ("办", rgb(19, 134, 103)),
-                    Icon::Pin => ("贴", rgb(36, 123, 211)),
-                    Icon::Save => ("存", rgb(47, 146, 108)),
-                    Icon::Ocr => ("文", rgb(21, 140, 150)),
-                    _ => ("AI", rgb(105, 86, 202)),
-                };
-                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), color, None);
-                draw_text(
-                    dc,
-                    label,
-                    rect(15, -9, 34, 10),
-                    self.fonts.body_bold,
-                    TEXT,
-                    CENTER,
-                );
-            }
-            Icon::Translate => {
-                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), rgb(105, 86, 202), None);
-                draw_text(
-                    dc,
-                    "译",
-                    rect(15, -9, 34, 10),
-                    self.fonts.body_bold,
-                    TEXT,
-                    CENTER,
-                );
-            }
-            Icon::Path => {
-                fill_round_rect(dc, rect(15, -9, 29, 5), s(3), rgb(44, 113, 200), None);
-                fill_round_rect(dc, rect(20, -5, 34, 9), s(3), rgb(86, 166, 249), None);
-                for offset in [-1, 3] {
-                    let yy = y + s(5 + offset) - s(5);
-                    draw_line(dc, s(23), yy, s(31), yy, TEXT);
-                }
-            }
-            Icon::Name => {
-                fill_round_rect(dc, rect(15, -9, 34, 10), s(5), rgb(26, 157, 136), None);
-                draw_text(
-                    dc,
-                    "T",
-                    rect(15, -9, 34, 10),
-                    self.fonts.body_bold,
-                    TEXT,
-                    CENTER,
-                );
-            }
-            Icon::Folder => {
-                fill_round_rect(dc, rect(14, -8, 24, 0), s(2), rgb(234, 162, 62), None);
-                fill_round_rect(dc, rect(14, -5, 35, 8), s(3), rgb(251, 194, 86), None);
-            }
-            Icon::Search => {
-                if let Some(icon) = &self.search_icon {
-                    icon.draw(dc, s(13), y - s(12));
-                }
-            }
-            Icon::Web => {
-                let x = s(24);
-                draw_circle(dc, x, y, s(10), rgb(52, 139, 229));
-                for offset in [-3, 3] {
-                    let yy = y + s(5 + offset) - s(5);
-                    draw_line(dc, x - s(8), yy, x + s(9), yy, TEXT);
-                }
-                for side in [-1, 1] {
-                    let edge = x + side * s(4);
-                    draw_line(dc, x, y - s(8), edge, y - s(3), TEXT);
-                    draw_line(dc, edge, y - s(3), edge, y + s(3), TEXT);
-                    draw_line(dc, edge, y + s(3), x, y + s(8), TEXT);
-                }
-            }
-            Icon::Locate => {
-                let x = s(24);
-                let color = rgb(172, 150, 253);
-                draw_circle(dc, x, y, s(8), color);
-                draw_circle(dc, x, y, s(6), BG);
-                draw_line(dc, x - s(10), y, x + s(10), y, color);
-                draw_line(dc, x, y - s(10), x, y + s(10), color);
-                draw_circle(dc, x, y, s(3), color);
-            }
-        }
+            Icon::WindowPin | Icon::Pin => (Glyph::Pin, rgb(113, 152, 252), rgb(66, 106, 214)),
+            Icon::Save => (Glyph::Download, rgb(105, 192, 175), rgb(41, 129, 118)),
+            Icon::Ocr | Icon::Name => (Glyph::Text, rgb(105, 192, 175), rgb(41, 129, 118)),
+            Icon::Ai | Icon::Translate => (Glyph::Sparkle, rgb(172, 146, 248), rgb(117, 79, 200)),
+            Icon::Todo => return style::tool_tile(dc, "todo", bounds, true),
+            Icon::Lan => return style::tool_tile(dc, "lan_transfer", bounds, true),
+            Icon::Search => return style::tool_tile(dc, "file_search", bounds, true),
+            Icon::Folder | Icon::Path => (Glyph::Folder, rgb(239, 169, 115), rgb(193, 103, 56)),
+            Icon::Locate | Icon::Web => (Glyph::Network, rgb(101, 189, 228), rgb(44, 119, 174)),
+        };
+        style::symbol_tile(dc, bounds, glyph, hi, lo);
     }
 }
 
@@ -779,6 +807,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ACTIVATE => {
             release_navigation(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_TIMER if wp == FADE_TIMER => {
+            if MENU.with_borrow_mut(|slot| slot.as_mut().is_some_and(|m| m.fade.tick(hwnd))) {
+                destroy();
+            }
+        }
+        WM_TIMER if wp == SELECTION_TIMER => {
+            MENU.with_borrow_mut(|slot| {
+                if let Some(m) = slot {
+                    m.selection.tick(hwnd);
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
         }
         WM_TIMER | WM_HOTKEY if BACKGROUND_SOURCE.get().is_some() => {
             if is_foreground() {
@@ -803,46 +846,114 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             EndPaint(hwnd, &ps);
         },
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_KEYDOWN => {
-            let x = lp as i16 as i32;
-            let y = (lp >> 16) as i16 as i32;
+        WM_CAPTURECHANGED => {
+            MENU.with_borrow_mut(|slot| {
+                if let Some(m) = slot {
+                    m.pressed = None;
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            unsafe {
+                ScreenToClient(hwnd, &mut p);
+            }
+            MENU.with_borrow_mut(|slot| {
+                if let Some(m) = slot
+                    && pt_in_rect(m.viewport(), p.x, p.y)
+                {
+                    let delta = (wp >> 16) as i16 as i32;
+                    m.scroll_to(m.scroll - delta * scale(44, m.dpi) / 120);
+                    m.selection = SelectionFeedback::default();
+                    m.selected = m.row_at(p.x, p.y);
+                }
+            });
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN => {
+            let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+            if MENU.with_borrow(|slot| slot.as_ref().is_some_and(|m| m.fade.closing())) {
+                return 0;
+            }
             if (msg == WM_KEYDOWN && wp as u16 == VK_ESCAPE)
                 || (msg == WM_LBUTTONDOWN
                     && MENU.with_borrow(|slot| {
                         slot.as_ref()
-                            .is_some_and(|menu| pt_in_rect(menu.escape_rect(), x, y))
+                            .is_some_and(|m| pt_in_rect(m.escape_rect(), x, y))
                     }))
             {
-                destroy();
+                dismiss();
                 return 0;
             }
-            let run = MENU.with_borrow_mut(|slot| {
-                let menu = slot.as_mut()?;
+            if msg == WM_LBUTTONUP {
+                let hit = MENU.with_borrow_mut(|slot| {
+                    let m = slot.as_mut()?;
+                    let idx = m.pressed.take()?;
+                    Some((idx, m.row_at(x, y) == Some(idx)))
+                });
+                if let Some((idx, same)) = hit {
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    if same {
+                        invoke(hwnd, idx);
+                    } else {
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                    }
+                }
+                return 0;
+            }
+            let (run, capture) = MENU.with_borrow_mut(|slot| {
+                let Some(menu) = slot else {
+                    return (None, false);
+                };
                 let n = menu.rows.len();
                 let next = if msg == WM_KEYDOWN {
                     match wp as u16 {
                         VK_DOWN => Some(menu.selected.map_or(0, |i| (i + 1) % n)),
                         VK_UP => Some(menu.selected.map_or(n - 1, |i| (i + n - 1) % n)),
-                        VK_RETURN => return Some(menu.selected.unwrap_or(0)),
-                        _ => return None,
+                        VK_RETURN => return (Some(menu.selected.unwrap_or(0)), false),
+                        _ => return (None, false),
                     }
                 } else {
-                    let hit = menu.rows.iter().position(|r| pt_in_rect(r.rect, x, y));
-                    if msg == WM_LBUTTONDOWN {
-                        return hit;
-                    }
-                    hit
+                    menu.row_at(x, y)
                 };
-                if menu.selected != next {
-                    menu.selected = next;
-                    unsafe {
-                        InvalidateRect(hwnd, ptr::null(), 0);
-                    }
+                if let Some(idx) = next
+                    && msg == WM_KEYDOWN
+                {
+                    menu.reveal(idx);
                 }
-                None
+                if msg == WM_LBUTTONDOWN {
+                    menu.pressed = next;
+                }
+                if menu.selected != next {
+                    menu.selection.change(menu.selected, next);
+                    menu.selection.update(hwnd);
+                    menu.selected = next;
+                }
+                (None, msg == WM_LBUTTONDOWN && next.is_some())
             });
             if let Some(i) = run {
                 invoke(hwnd, i);
+            } else {
+                if capture {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                }
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
             }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -907,6 +1018,50 @@ mod tests {
         assert!(Reader::acquire().is_none());
         drop(first);
         assert!(Reader::acquire().is_some());
+    }
+
+    #[test]
+    fn shared_menu_renders_and_scrolls_with_context_at_scaled_dpi() {
+        use super::super::actions;
+        use crate::app::config::ToolConfig;
+        let build = |ctx: Context| {
+            let available = actions::enabled(&ToolConfig::default())
+                .into_iter()
+                .filter(|action| (action.available)(&ctx))
+                .collect();
+            Menu::new(ctx, available, 144)
+        };
+        let mut menu = build(Context {
+            selected: Some("示例选中文字".into()),
+            window: Some(WindowPin::sample(false)),
+            ..Default::default()
+        });
+        assert!(menu.rows.len() > 2);
+        let (w, h) = (menu.width, menu.height);
+        menu.selected = Some(0);
+        crate::app::ui::main_window::capture_ui("08-mouse-tools-text", w, h, |dc| menu.paint(dc));
+        let files = build(Context {
+            items: vec![super::super::selection::Item {
+                path: std::path::PathBuf::from(r"C:\示例\文件.txt"),
+                directory: false,
+            }],
+            ..Default::default()
+        });
+        crate::app::ui::main_window::capture_ui(
+            "09-mouse-tools-file",
+            files.width,
+            files.height,
+            |dc| files.paint(dc),
+        );
+        menu.fit(w, scale(155, menu.dpi));
+        let last = menu.rows.len() - 1;
+        menu.reveal(last);
+        assert!(menu.scroll > 0);
+        let r = menu.rows[last].rect;
+        let x = r.left + 1;
+        let y = (r.top + r.bottom) / 2 - menu.scroll;
+        assert_eq!(menu.row_at(x, y), Some(last));
+        assert_eq!(menu.row_at(x, menu.viewport().top - 1), None);
     }
 
     #[test]

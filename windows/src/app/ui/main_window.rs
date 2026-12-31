@@ -18,16 +18,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
     ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, MoveWindow, RegisterClassExW,
-    SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::app::theme::{DoubleBuffer, FontSet, pt_in_rect, scale};
@@ -35,31 +34,28 @@ use crate::app::{AppAction, post_action};
 
 use super::{
     apply_dwm_rounded_corners, get_window_text, module_handle, position_on_cursor_monitor,
-    set_edit_placeholder, set_window_text, to_wide, window_dpi,
+    set_window_text, to_wide, window_dpi,
 };
 
 mod paint;
-pub(super) use paint::{draw_focus_outline, tool_tile};
+use super::workbench_style::{INK, SEARCH, animations_enabled};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(super) use tests::capture_config;
+pub(crate) use tests::capture_ui;
 
 const CLASS_NAME: &str = "PanToolsMainSettingsWindow";
 const WINDOW_STYLE: u32 =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
-const CLIENT_W: i32 = 1020;
-const CLIENT_H: i32 = 682;
+const CLIENT_W: i32 = 820;
+const CLIENT_H: i32 = 470;
 const MIN_W: i32 = 600;
 const MIN_H: i32 = 400;
 const HEADER_H: i32 = 62;
-const FOOTER_H: i32 = 34;
-const NAV_TOP: i32 = 164;
-const NAV_STEP: i32 = 43;
+const FOOTER_H: i32 = 48;
 const TIMER_MOTION: usize = 7240;
 const WM_EDIT_KEY: u32 = WM_APP + 26;
-const PAGE_TIME: Duration = Duration::from_millis(235);
-const NAV_TIME: Duration = Duration::from_millis(205);
+const PAGE_TIME: Duration = Duration::from_millis(205);
 const HOVER_TIME: Duration = Duration::from_millis(115);
 
 #[derive(Debug, Clone)]
@@ -85,19 +81,12 @@ enum Target {
     Search,
     Clear,
     Quick,
-    Home,
-    Nav(usize),
     Card(usize),
+    CardAction(usize),
     Back,
     Settings,
     Launch,
     Core,
-}
-
-struct Tween {
-    from: f32,
-    to: f32,
-    start: Instant,
 }
 
 fn fraction(start: Instant, now: Instant, duration: Duration) -> f32 {
@@ -108,29 +97,10 @@ fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-impl Tween {
-    fn sample(&self, now: Instant, duration: Duration) -> f32 {
-        self.from + (self.to - self.from) * ease(fraction(self.start, now, duration))
-    }
-}
-
 struct Transition {
     outgoing: DoubleBuffer,
     start: Instant,
     direction: i32,
-}
-
-fn animations_enabled() -> bool {
-    let mut enabled = 0i32;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut enabled as *mut i32).cast(),
-            0,
-        ) != 0
-            && enabled != 0
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +108,6 @@ struct Layout {
     w: i32,
     h: i32,
     dpi: u32,
-    sidebar: i32,
 }
 
 impl Layout {
@@ -152,42 +121,19 @@ impl Layout {
 
     fn pane(self) -> RECT {
         rect(
-            self.sidebar,
+            0,
             self.s(HEADER_H),
             self.w,
             (self.h - self.s(FOOTER_H)).max(self.s(HEADER_H)),
         )
     }
 
-    fn nav_viewport(self) -> RECT {
-        rect(
-            0,
-            self.s(NAV_TOP),
-            self.sidebar,
-            (self.h - self.s(64)).max(self.s(NAV_TOP)),
-        )
-    }
-
-    fn nav_row(self, pos: usize, scroll: i32) -> RECT {
-        let y = self.s(NAV_TOP + NAV_STEP * pos as i32) - scroll;
-        rect(self.s(12), y, self.sidebar - self.s(12), y + self.s(39))
-    }
-
-    fn home(self) -> RECT {
-        rect(
-            self.s(12),
-            self.s(88),
-            self.sidebar - self.s(12),
-            self.s(130),
-        )
-    }
-
     fn core(self) -> RECT {
         rect(
-            self.s(12),
-            self.h - self.s(52),
-            self.sidebar - self.s(12),
-            self.h - self.s(10),
+            self.s(20),
+            self.h - self.s(42),
+            self.s(171),
+            self.h - self.s(7),
         )
     }
 
@@ -202,7 +148,7 @@ impl Layout {
 
     fn search(self) -> RECT {
         let right = self.quick().left - self.s(10);
-        let left = (self.w - self.s(377)).max(self.sidebar + self.s(110));
+        let left = (self.w - self.s(440)).max(self.s(139));
         rect(left, self.s(13), right, self.s(49))
     }
 
@@ -217,16 +163,11 @@ impl Layout {
     }
 
     fn back(self) -> RECT {
-        rect(
-            self.sidebar + self.s(17),
-            self.s(13),
-            self.sidebar + self.s(94),
-            self.s(49),
-        )
+        rect(self.s(20), self.s(13), self.s(98), self.s(49))
     }
 
     fn pane_width(self) -> i32 {
-        self.w - self.sidebar
+        self.w
     }
 
     fn pane_height(self) -> i32 {
@@ -243,8 +184,8 @@ impl Layout {
 
     fn page_scroll_max(self, page: Page, count: usize) -> i32 {
         let content_h = match page {
-            Page::Overview if count == 0 => 328,
-            Page::Overview => 258 + 69 * count.div_ceil(2) as i32 + 24,
+            Page::Overview if count == 0 => 131,
+            Page::Overview => 60 + 68 * count.div_ceil(2) as i32 + 16,
             Page::Tool(_) => 371,
         };
         (self.s(content_h) - self.pane_height()).max(0)
@@ -253,13 +194,22 @@ impl Layout {
     fn card(self, pos: usize, scroll: i32) -> RECT {
         let pad = self.page_padding();
         let half = self.pane_width() / 2;
-        let top = self.s(258 + 69 * (pos / 2) as i32) - scroll;
+        let top = self.s(60 + 68 * (pos / 2) as i32) - scroll;
         let (left, right) = if pos.is_multiple_of(2) {
             (pad, half - self.s(6))
         } else {
             (half + self.s(6), self.pane_width() - pad)
         };
         rect(left, top, right, top + self.s(60))
+    }
+
+    fn card_action(self, card: RECT) -> RECT {
+        rect(
+            card.right - self.s(75),
+            card.top + self.s(15),
+            card.right - self.s(11),
+            card.bottom - self.s(15),
+        )
     }
 
     fn settings(self, scroll: i32) -> RECT {
@@ -315,7 +265,6 @@ struct MainWindowState {
     query: String,
     quick_hotkey: String,
     page: Page,
-    nav_scroll: i32,
     overview_scroll: i32,
     detail_scroll: i32,
     focus: Target,
@@ -326,7 +275,6 @@ struct MainWindowState {
     pressed: Option<Target>,
     tracking: bool,
     animate: bool,
-    indicator: Option<Tween>,
     transition: Option<Transition>,
     timer_running: bool,
     buffers: Option<paint::Buffers>,
@@ -342,13 +290,12 @@ impl MainWindowState {
             dpi,
             fonts: FontSet::new(dpi),
             display: paint::DisplayFont::new(dpi),
-            search_brush: unsafe { CreateSolidBrush(paint::SEARCH) },
+            search_brush: unsafe { CreateSolidBrush(SEARCH) },
             all_items: Vec::new(),
             filtered: Vec::new(),
             query: String::new(),
             quick_hotkey: String::new(),
             page: Page::Overview,
-            nav_scroll: 0,
             overview_scroll: 0,
             detail_scroll: 0,
             focus: Target::Search,
@@ -359,7 +306,6 @@ impl MainWindowState {
             pressed: None,
             tracking: false,
             animate: animations_enabled(),
-            indicator: None,
             transition: None,
             timer_running: false,
             buffers: None,
@@ -379,14 +325,6 @@ impl MainWindowState {
             w: rc.right.max(1),
             h: rc.bottom.max(1),
             dpi: self.dpi,
-            sidebar: scale(
-                if rc.right < scale(760, self.dpi) {
-                    168
-                } else {
-                    210
-                },
-                self.dpi,
-            ),
         }
     }
 
@@ -406,7 +344,6 @@ impl MainWindowState {
             })
             .map_or(Page::Overview, Page::Tool);
         if data_changed {
-            self.nav_scroll = 0;
             self.overview_scroll = 0;
             self.hover = None;
             self.pressed = None;
@@ -415,7 +352,7 @@ impl MainWindowState {
         self.relayout();
         if !self.targets().contains(&self.focus) {
             self.focus = if self.page == Page::Overview {
-                Target::Home
+                Target::Search
             } else {
                 Target::Settings
             };
@@ -427,10 +364,6 @@ impl MainWindowState {
             Page::Overview => None,
             Page::Tool(idx) => self.all_items.get(idx),
         }
-    }
-
-    fn nav_max(&self, layout: Layout) -> i32 {
-        (layout.s(self.filtered.len() as i32 * NAV_STEP) - height(layout.nav_viewport())).max(0)
     }
 
     fn page_scroll(&self) -> i32 {
@@ -450,14 +383,13 @@ impl MainWindowState {
 
     fn relayout(&mut self) {
         let layout = self.layout();
-        self.nav_scroll = self.nav_scroll.clamp(0, self.nav_max(layout));
         self.set_page_scroll(self.page_scroll(), layout);
     }
 
     fn edit_position(&self) -> RECT {
         let l = self.layout();
         let rc = l.search();
-        let left = rc.left + l.s(28);
+        let left = rc.left + l.s(66);
         rect(
             left,
             rc.top + l.s(8),
@@ -474,11 +406,12 @@ impl MainWindowState {
             Target::Search => l.search(),
             Target::Clear if !self.query.is_empty() => l.clear(),
             Target::Quick => l.quick(),
-            Target::Home => l.home(),
-            Target::Nav(idx) => l.nav_row(pos(idx)?, self.nav_scroll),
             Target::Core => l.core(),
             Target::Card(idx) if self.page == Page::Overview => {
                 page_rect(l.card(pos(idx)?, self.overview_scroll))
+            }
+            Target::CardAction(idx) if self.page == Page::Overview => {
+                page_rect(l.card_action(l.card(pos(idx)?, self.overview_scroll)))
             }
             Target::Back if self.page != Page::Overview => l.back(),
             Target::Settings if self.page != Page::Overview => {
@@ -496,11 +429,13 @@ impl MainWindowState {
     }
 
     fn targets(&self) -> Vec<Target> {
-        let mut order = vec![Target::Search, Target::Quick, Target::Home];
-        order.extend(self.filtered.iter().copied().map(Target::Nav));
-        order.push(Target::Core);
+        let mut order = vec![Target::Search, Target::Quick];
         match self.page {
-            Page::Overview => order.extend(self.filtered.iter().copied().map(Target::Card)),
+            Page::Overview => {
+                for &idx in &self.filtered {
+                    order.extend([Target::CardAction(idx), Target::Card(idx)]);
+                }
+            }
             Page::Tool(_) => {
                 order.extend([Target::Back, Target::Settings]);
                 if self
@@ -511,6 +446,7 @@ impl MainWindowState {
                 }
             }
         }
+        order.push(Target::Core);
         order
     }
 
@@ -524,8 +460,9 @@ impl MainWindowState {
         }
         self.targets().into_iter().find(|&target| {
             let clip = match target {
-                Target::Nav(_) => Some(l.nav_viewport()),
-                Target::Card(_) | Target::Settings | Target::Launch => Some(l.pane()),
+                Target::Card(_) | Target::CardAction(_) | Target::Settings | Target::Launch => {
+                    Some(l.pane())
+                }
                 _ => None,
             };
             clip.is_none_or(|r| pt_in_rect(r, x, y))
@@ -549,27 +486,11 @@ impl MainWindowState {
                 0
             }
         };
-        match target {
-            Target::Nav(_) => {
-                self.nav_scroll =
-                    (self.nav_scroll + delta(l.nav_viewport())).clamp(0, self.nav_max(l))
-            }
-            Target::Card(_) | Target::Settings | Target::Launch => {
-                self.set_page_scroll(self.page_scroll() + delta(l.pane()), l)
-            }
-            _ => {}
-        }
-    }
-
-    fn selection_y(&self, page: Page, l: Layout) -> f32 {
-        match page {
-            Page::Overview => l.home().top as f32,
-            Page::Tool(idx) => self
-                .filtered
-                .iter()
-                .position(|&i| i == idx)
-                .map_or(l.home().top, |pos| l.nav_row(pos, self.nav_scroll).top)
-                as f32,
+        if matches!(
+            target,
+            Target::Card(_) | Target::CardAction(_) | Target::Settings | Target::Launch
+        ) {
+            self.set_page_scroll(self.page_scroll() + delta(l.pane()), l);
         }
     }
 
@@ -586,10 +507,6 @@ impl MainWindowState {
         }
         let l = self.layout();
         let old = self.page;
-        let from = self
-            .indicator
-            .as_ref()
-            .map_or_else(|| self.selection_y(old, l), |t| t.sample(now, NAV_TIME));
         let outgoing = if self.animate {
             self.capture_pane(l, now)
         } else {
@@ -597,25 +514,14 @@ impl MainWindowState {
         };
         self.page = next;
         self.detail_scroll = 0;
-        let selected = match next {
-            Page::Overview => Target::Home,
-            Page::Tool(idx) => Target::Nav(idx),
-        };
-        self.ensure_visible(selected);
         self.hover = None;
         self.previous_hover = None;
         self.hover_start = None;
-        let to = self.selection_y(next, l);
         let direction = if self.navigation_order(next) > self.navigation_order(old) {
             1
         } else {
             -1
         };
-        self.indicator = (self.animate && (from - to).abs() > 0.5).then_some(Tween {
-            from,
-            to,
-            start: now,
-        });
         self.transition = outgoing.map(|outgoing| Transition {
             outgoing,
             start: now,
@@ -653,13 +559,6 @@ impl MainWindowState {
             self.transition = None;
         }
         if self
-            .indicator
-            .as_ref()
-            .is_some_and(|t| fraction(t.start, now, NAV_TIME) >= 1.0)
-        {
-            self.indicator = None;
-        }
-        if self
             .hover_start
             .is_some_and(|t| fraction(t, now, HOVER_TIME) >= 1.0)
         {
@@ -670,20 +569,17 @@ impl MainWindowState {
 
     fn stop_motion(&mut self) {
         self.transition = None;
-        self.indicator = None;
         self.previous_hover = None;
         self.hover_start = None;
         self.sync_timer();
     }
 
     fn sync_timer(&mut self) {
-        let moving =
-            self.transition.is_some() || self.indicator.is_some() || self.hover_start.is_some();
+        let moving = self.transition.is_some() || self.hover_start.is_some();
         if moving && !self.timer_running {
             self.timer_running = unsafe { SetTimer(self.hwnd, TIMER_MOTION, 15, None) } != 0;
             if !self.timer_running {
                 self.transition = None;
-                self.indicator = None;
                 self.previous_hover = None;
                 self.hover_start = None;
             }
@@ -698,18 +594,27 @@ impl MainWindowState {
             Target::Search => Effect::Focus(self.search_edit),
             Target::Clear => Effect::Clear(self.search_edit),
             Target::Quick => Effect::Action(AppAction::ShowWorkspaceQuickLaunch),
-            Target::Home | Target::Back => {
+            Target::Back => {
+                let previous = self.page;
                 self.navigate(Page::Overview, now);
-                self.focus = Target::Home;
+                self.focus = match previous {
+                    Page::Tool(idx) if self.filtered.contains(&idx) => Target::Card(idx),
+                    _ => Target::Search,
+                };
+                self.ensure_visible(self.focus);
                 Effect::None
             }
-            Target::Nav(idx) | Target::Card(idx) => {
-                if self.page == Page::Tool(idx) && target == Target::Nav(idx) && self.keyboard {
-                    Effect::Action(AppAction::OpenToolConfig(self.all_items[idx].id.into()))
+            Target::Card(idx) => {
+                self.navigate(Page::Tool(idx), now);
+                self.focus = Target::Settings;
+                Effect::None
+            }
+            Target::CardAction(idx) => {
+                let item = &self.all_items[idx];
+                if item.enabled && item.can_launch {
+                    Effect::Launch(item.id)
                 } else {
-                    self.navigate(Page::Tool(idx), now);
-                    self.focus = Target::Nav(idx);
-                    Effect::None
+                    Effect::Action(AppAction::OpenToolConfig(item.id.into()))
                 }
             }
             Target::Settings => self.item(self.page).map_or(Effect::None, |item| {
@@ -747,10 +652,13 @@ impl MainWindowState {
             }
             VK_UP | VK_DOWN if !self.filtered.is_empty() => {
                 let current = match self.focus {
-                    Target::Nav(idx) | Target::Card(idx) => {
+                    Target::Card(idx) | Target::CardAction(idx) => {
                         self.filtered.iter().position(|&i| i == idx)
                     }
-                    _ => None,
+                    _ => match self.page {
+                        Page::Tool(idx) => self.filtered.iter().position(|&i| i == idx),
+                        _ => None,
+                    },
                 };
                 let len = self.filtered.len();
                 let pos = match (current, vk) {
@@ -760,14 +668,19 @@ impl MainWindowState {
                     _ => 0,
                 };
                 let idx = self.filtered[pos];
-                self.focus = Target::Nav(idx);
-                self.navigate(Page::Tool(idx), now);
+                if self.page == Page::Overview {
+                    self.focus = Target::Card(idx);
+                    self.ensure_visible(self.focus);
+                } else {
+                    self.navigate(Page::Tool(idx), now);
+                    self.focus = Target::Settings;
+                }
                 Effect::Focus(self.hwnd)
             }
             VK_RETURN if from_edit => {
                 if let Some(&idx) = self.filtered.first() {
                     self.navigate(Page::Tool(idx), now);
-                    self.focus = Target::Nav(idx);
+                    self.focus = Target::Settings;
                     Effect::Focus(self.hwnd)
                 } else {
                     Effect::None
@@ -865,7 +778,7 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
     unsafe {
         RegisterClassExW(&WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
             hIcon: icon,
@@ -934,7 +847,6 @@ pub fn ensure_created(icon: HICON) -> Result<(), String> {
         }
         let state = MainWindowState::new(hwnd, edit, dpi);
         SendMessageW(edit, WM_SETFONT, state.fonts.body as WPARAM, 0);
-        set_edit_placeholder(edit, "搜索工具");
         SetWindowSubclass(edit, Some(edit_proc), 1, hwnd as usize);
         MAIN_STATE.with_borrow_mut(|slot| *slot = Some(state));
     }
@@ -1083,8 +995,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CTLCOLOREDIT => {
             if let Some(brush) = inspect(|s| s.search_brush) {
                 unsafe {
-                    SetTextColor(wp as HDC, paint::INK);
-                    SetBkColor(wp as HDC, paint::SEARCH);
+                    SetTextColor(wp as HDC, INK);
+                    SetBkColor(wp as HDC, SEARCH);
                 }
                 return brush as LRESULT;
             }
@@ -1145,15 +1057,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             redraw(hwnd);
         }
-        WM_LBUTTONDBLCLK => {
-            let (x, y) = point(lp);
-            if let Some(Some(id)) = inspect(|s| match s.hit(x, y) {
-                Some(Target::Nav(idx)) if s.page == Page::Tool(idx) => Some(s.all_items[idx].id),
-                _ => None,
-            }) {
-                post_action(AppAction::OpenToolConfig(id.into()));
-            }
-        }
         WM_LBUTTONDOWN => {
             let (x, y) = point(lp);
             if let Some(Some((target, edit))) = mutate(|s| {
@@ -1202,10 +1105,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             mutate(|s| {
                 let l = s.layout();
                 let delta = (wp >> 16) as i16 as i32 * l.s(52) / 120;
-                if pt_in_rect(l.nav_viewport(), point.x, point.y) {
-                    s.nav_scroll = (s.nav_scroll - delta).clamp(0, s.nav_max(l));
-                    s.indicator = None;
-                } else if pt_in_rect(l.pane(), point.x, point.y) {
+                if pt_in_rect(l.pane(), point.x, point.y) {
                     s.set_page_scroll(s.page_scroll() - delta, l);
                 }
                 s.update_hover(s.hit(point.x, point.y), Instant::now());
@@ -1244,7 +1144,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let Some((edit, font)) = mutate(|s| {
                 let previous = s.dpi as i32;
                 s.dpi = dpi;
-                s.nav_scroll = s.nav_scroll * dpi as i32 / previous;
                 s.overview_scroll = s.overview_scroll * dpi as i32 / previous;
                 s.detail_scroll = s.detail_scroll * dpi as i32 / previous;
                 s.fonts = FontSet::new(dpi);

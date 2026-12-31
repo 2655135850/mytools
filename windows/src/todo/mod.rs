@@ -7,7 +7,6 @@ mod store;
 mod window;
 
 use crate::app::{config::ToolConfig, module::*, tray, ui::show_info_message};
-pub(crate) use chrome::icon as create_icon;
 use intake::Input;
 use std::{
     cell::RefCell,
