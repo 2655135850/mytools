@@ -121,21 +121,12 @@ fn fixture() -> MainWindowState {
 }
 
 fn size(state: &mut MainWindowState, dpi: u32, w: i32, h: i32) -> Layout {
-    let old = state.layout();
-    let mut frame = rect(0, 0, 0, 0);
-    unsafe { GetWindowRect(state.hwnd, &mut frame) };
+    // 测试画布可以大于 Windows 运行器的工作区，不能用顶层窗口尺寸模拟目标 DPI。
+    state.offscreen_client = Some((scale(w, dpi), scale(h, dpi)));
     state.dpi = dpi;
     state.fonts = FontSet::new(dpi);
     state.display = paint::DisplayFont::new(dpi);
     unsafe {
-        MoveWindow(
-            state.hwnd,
-            0,
-            0,
-            scale(w, dpi) + width(frame) - old.w,
-            scale(h, dpi) + height(frame) - old.h,
-            0,
-        );
         SendMessageW(state.search_edit, WM_SETFONT, state.fonts.body as WPARAM, 0);
     }
     let edit = state.edit_position();
@@ -253,7 +244,12 @@ fn tools_keep_real_actions_and_hit_targets_when_filtered_or_resized() {
         let l = size(&mut state, dpi, w, h);
         let search = l.search();
         assert!(l.back().right < search.left && search.right < l.quick().left);
-        assert!(width(search) >= scale(120, dpi));
+        assert_eq!((l.w, l.h), (scale(w, dpi), scale(h, dpi)));
+        assert!(
+            width(search) >= scale(120, dpi),
+            "DPI {dpi}, client {}",
+            l.w
+        );
         let mut icons = Vec::new();
         for idx in state.filtered.clone() {
             state.navigate(Page::Overview, now);

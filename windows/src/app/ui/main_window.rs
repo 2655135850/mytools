@@ -330,6 +330,8 @@ struct MainWindowState {
     transition: Option<Transition>,
     timer_running: bool,
     buffers: Option<paint::Buffers>,
+    #[cfg(test)]
+    offscreen_client: Option<(i32, i32)>,
 }
 
 impl MainWindowState {
@@ -361,12 +363,18 @@ impl MainWindowState {
             transition: None,
             timer_running: false,
             buffers: None,
+            #[cfg(test)]
+            offscreen_client: None,
         }
     }
 
     fn layout(&self) -> Layout {
         let mut rc = rect(0, 0, scale(CLIENT_W, self.dpi), scale(CLIENT_H, self.dpi));
         unsafe { GetClientRect(self.hwnd, &mut rc) };
+        #[cfg(test)]
+        if let Some((w, h)) = self.offscreen_client {
+            rc = rect(0, 0, w, h);
+        }
         Layout {
             w: rc.right.max(1),
             h: rc.bottom.max(1),
