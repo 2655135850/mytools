@@ -1,61 +1,306 @@
-use std::cell::RefCell;
-use std::ptr;
+use std::{
+    cell::RefCell,
+    ptr,
+    time::{Duration, Instant},
+};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    EndPaint, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SetBkColor, SetTextColor,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    ScreenToClient, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
-    ES_AUTOHSCROLL, GetClientRect, HICON, IDC_ARROW, LoadCursorW, MoveWindow, RegisterClassExW,
-    PostMessageW, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_SIZE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+    ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, MoveWindow, RegisterClassExW,
+    SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetTimer, ShowWindow, SystemParametersInfoW, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
-use super::tool_icons::ToolIcons;
+use crate::app::theme::{DoubleBuffer, FontSet, pt_in_rect, scale};
 use crate::app::{AppAction, post_action};
-use crate::app::theme::{
-    self, ACCENT, BG_BADGE, BG_HOVER, BG_SELECTED, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
-    BORDER_LIGHT, DoubleBuffer, FontSet, SCROLLBAR_THUMB, STATUS_OFF, STATUS_ON, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, draw_circle, draw_line, draw_text, fill_rect, fill_round_rect,
-    measure_text_width, pt_in_rect, scale,
+
+use super::{
+    apply_dwm_rounded_corners, get_window_text, module_handle, position_on_cursor_monitor,
+    set_edit_placeholder, set_window_text, to_wide, window_dpi,
 };
-use crate::app::ui::{
-    WM_SEARCH_KEY, apply_dwm_rounded_corners, get_window_text, install_search_edit_subclass,
-    module_handle, position_on_cursor_monitor, set_edit_placeholder, set_window_text, to_wide,
-    window_dpi,
-};
+
+mod paint;
+pub(super) use paint::{draw_focus_outline, tool_tile};
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::capture_config;
 
 const CLASS_NAME: &str = "PanToolsMainSettingsWindow";
-const ID_SEARCH_EDIT: isize = 201;
+const WINDOW_STYLE: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+const CLIENT_W: i32 = 1020;
+const CLIENT_H: i32 = 682;
+const MIN_W: i32 = 600;
+const MIN_H: i32 = 400;
+const HEADER_H: i32 = 62;
+const FOOTER_H: i32 = 34;
+const NAV_TOP: i32 = 164;
+const NAV_STEP: i32 = 43;
+const TIMER_MOTION: usize = 7240;
+const WM_EDIT_KEY: u32 = WM_APP + 26;
+const PAGE_TIME: Duration = Duration::from_millis(235);
+const NAV_TIME: Duration = Duration::from_millis(205);
+const HOVER_TIME: Duration = Duration::from_millis(115);
 
-// 固定逻辑尺寸（DIP）
-const CLIENT_W: i32 = 420;
-const CLIENT_H: i32 = 560;
-const HEADER_H: i32 = 64;
-const FOOTER_H: i32 = 60;
-const SECTION_H: i32 = 30;
-const ROW_H: i32 = 66;
-const ROW_GAP: i32 = 6;
-
-/// 主设置窗列表中的单个工具展示项。
 #[derive(Debug, Clone)]
 pub struct ToolRowItem {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
     pub enabled: bool,
+    pub can_launch: bool,
     pub quick_launch: bool,
     pub hotkey: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Overview,
+    Tool(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Search,
+    Clear,
+    Quick,
+    Home,
+    Nav(usize),
+    Card(usize),
+    Back,
+    Settings,
+    Launch,
+    Core,
+}
+
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+fn fraction(start: Instant, now: Instant, duration: Duration) -> f32 {
+    (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+impl Tween {
+    fn sample(&self, now: Instant, duration: Duration) -> f32 {
+        self.from + (self.to - self.from) * ease(fraction(self.start, now, duration))
+    }
+}
+
+struct Transition {
+    outgoing: DoubleBuffer,
+    start: Instant,
+    direction: i32,
+}
+
+fn animations_enabled() -> bool {
+    let mut enabled = 0i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) != 0
+            && enabled != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    w: i32,
+    h: i32,
+    dpi: u32,
+    sidebar: i32,
+}
+
+impl Layout {
+    fn s(self, dip: i32) -> i32 {
+        if dip < 0 {
+            -scale(-dip, self.dpi)
+        } else {
+            scale(dip, self.dpi)
+        }
+    }
+
+    fn pane(self) -> RECT {
+        rect(
+            self.sidebar,
+            self.s(HEADER_H),
+            self.w,
+            (self.h - self.s(FOOTER_H)).max(self.s(HEADER_H)),
+        )
+    }
+
+    fn nav_viewport(self) -> RECT {
+        rect(
+            0,
+            self.s(NAV_TOP),
+            self.sidebar,
+            (self.h - self.s(64)).max(self.s(NAV_TOP)),
+        )
+    }
+
+    fn nav_row(self, pos: usize, scroll: i32) -> RECT {
+        let y = self.s(NAV_TOP + NAV_STEP * pos as i32) - scroll;
+        rect(self.s(12), y, self.sidebar - self.s(12), y + self.s(39))
+    }
+
+    fn home(self) -> RECT {
+        rect(
+            self.s(12),
+            self.s(88),
+            self.sidebar - self.s(12),
+            self.s(130),
+        )
+    }
+
+    fn core(self) -> RECT {
+        rect(
+            self.s(12),
+            self.h - self.s(52),
+            self.sidebar - self.s(12),
+            self.h - self.s(10),
+        )
+    }
+
+    fn quick(self) -> RECT {
+        rect(
+            self.w - self.s(136),
+            self.s(13),
+            self.w - self.s(19),
+            self.s(49),
+        )
+    }
+
+    fn search(self) -> RECT {
+        let right = self.quick().left - self.s(10);
+        let left = (self.w - self.s(377)).max(self.sidebar + self.s(110));
+        rect(left, self.s(13), right, self.s(49))
+    }
+
+    fn clear(self) -> RECT {
+        let box_rc = self.search();
+        rect(
+            box_rc.right - self.s(30),
+            box_rc.top + self.s(4),
+            box_rc.right - self.s(4),
+            box_rc.bottom - self.s(4),
+        )
+    }
+
+    fn back(self) -> RECT {
+        rect(
+            self.sidebar + self.s(17),
+            self.s(13),
+            self.sidebar + self.s(94),
+            self.s(49),
+        )
+    }
+
+    fn pane_width(self) -> i32 {
+        self.w - self.sidebar
+    }
+
+    fn pane_height(self) -> i32 {
+        height(self.pane())
+    }
+
+    fn page_padding(self) -> i32 {
+        self.s(if self.pane_width() < self.s(560) {
+            22
+        } else {
+            30
+        })
+    }
+
+    fn page_scroll_max(self, page: Page, count: usize) -> i32 {
+        let content_h = match page {
+            Page::Overview if count == 0 => 328,
+            Page::Overview => 258 + 69 * count.div_ceil(2) as i32 + 24,
+            Page::Tool(_) => 371,
+        };
+        (self.s(content_h) - self.pane_height()).max(0)
+    }
+
+    fn card(self, pos: usize, scroll: i32) -> RECT {
+        let pad = self.page_padding();
+        let half = self.pane_width() / 2;
+        let top = self.s(258 + 69 * (pos / 2) as i32) - scroll;
+        let (left, right) = if pos.is_multiple_of(2) {
+            (pad, half - self.s(6))
+        } else {
+            (half + self.s(6), self.pane_width() - pad)
+        };
+        rect(left, top, right, top + self.s(60))
+    }
+
+    fn settings(self, scroll: i32) -> RECT {
+        let x = self.page_padding() + self.s(20);
+        rect(
+            x,
+            self.s(178) - scroll,
+            x + self.s(102),
+            self.s(216) - scroll,
+        )
+    }
+
+    fn launch(self, scroll: i32) -> RECT {
+        let settings = self.settings(scroll);
+        rect(
+            settings.right + self.s(9),
+            settings.top,
+            settings.right + self.s(132),
+            settings.bottom,
+        )
+    }
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn width(r: RECT) -> i32 {
+    r.right - r.left
+}
+fn height(r: RECT) -> i32 {
+    r.bottom - r.top
+}
+
+fn offset(r: RECT, x: i32, y: i32) -> RECT {
+    rect(r.left + x, r.top + y, r.right + x, r.bottom + y)
 }
 
 struct MainWindowState {
@@ -63,570 +308,515 @@ struct MainWindowState {
     search_edit: HWND,
     dpi: u32,
     fonts: FontSet,
-    icons: ToolIcons,
-    search_bg_brush: HBRUSH,
+    display: paint::DisplayFont,
+    search_brush: HBRUSH,
     all_items: Vec<ToolRowItem>,
-    filtered_indices: Vec<usize>,
+    filtered: Vec<usize>,
     query: String,
-    selected: Option<usize>,
-    hovered_row: Option<usize>,
-    hovered_footer: bool,
-    hovered_clear: bool,
-    tracking_mouse: bool,
-    scroll_y: i32,
+    quick_hotkey: String,
+    page: Page,
+    nav_scroll: i32,
+    overview_scroll: i32,
+    detail_scroll: i32,
+    focus: Target,
+    keyboard: bool,
+    hover: Option<Target>,
+    previous_hover: Option<Target>,
+    hover_start: Option<Instant>,
+    pressed: Option<Target>,
+    tracking: bool,
+    animate: bool,
+    indicator: Option<Tween>,
+    transition: Option<Transition>,
+    timer_running: bool,
+    buffers: Option<paint::Buffers>,
 }
 
 impl MainWindowState {
     fn new(hwnd: HWND, search_edit: HWND, dpi: u32) -> Self {
-        // SAFETY: 创建单色画刷供搜索框背景复用，在 Drop 中释放。
-        let search_bg_brush = unsafe { CreateSolidBrush(BG_WINDOW) };
         Self {
             hwnd,
             search_edit,
             dpi,
             fonts: FontSet::new(dpi),
-            icons: ToolIcons::default(),
-            search_bg_brush,
+            display: paint::DisplayFont::new(dpi),
+            search_brush: unsafe { CreateSolidBrush(paint::SEARCH) },
             all_items: Vec::new(),
-            filtered_indices: Vec::new(),
+            filtered: Vec::new(),
             query: String::new(),
-            selected: None,
-            hovered_row: None,
-            hovered_footer: false,
-            hovered_clear: false,
-            tracking_mouse: false,
-            scroll_y: 0,
+            quick_hotkey: String::new(),
+            page: Page::Overview,
+            nav_scroll: 0,
+            overview_scroll: 0,
+            detail_scroll: 0,
+            focus: Target::Search,
+            keyboard: true,
+            hover: None,
+            previous_hover: None,
+            hover_start: None,
+            pressed: None,
+            tracking: false,
+            animate: animations_enabled(),
+            indicator: None,
+            transition: None,
+            timer_running: false,
+            buffers: None,
         }
     }
 
-    fn set_items(&mut self, items: Option<Vec<ToolRowItem>>, filter_indices: Vec<usize>) {
-        let prev_id = self.selected_tool_id();
-        // 输入时只更新索引，打开窗口或保存设置时才替换工具行。
+    fn layout(&self) -> Layout {
+        let mut rc = rect(0, 0, scale(CLIENT_W, self.dpi), scale(CLIENT_H, self.dpi));
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        Layout {
+            w: rc.right.max(1),
+            h: rc.bottom.max(1),
+            dpi: self.dpi,
+            sidebar: scale(
+                if rc.right < scale(760, self.dpi) {
+                    168
+                } else {
+                    210
+                },
+                self.dpi,
+            ),
+        }
+    }
+
+    fn set_items(&mut self, items: Option<Vec<ToolRowItem>>, filtered: Vec<usize>) {
+        let old = self.item(self.page).map(|item| item.id);
+        let data_changed = self.filtered != filtered;
         if let Some(items) = items {
             self.all_items = items;
         }
-        self.filtered_indices = filter_indices;
-        self.hovered_row = None;
-        self.selected = prev_id
+        self.filtered = filtered;
+        self.page = old
             .and_then(|id| {
-                self.filtered_indices
+                self.filtered
                     .iter()
-                    .position(|&idx| self.all_items[idx].id == id)
+                    .copied()
+                    .find(|&i| self.all_items[i].id == id)
             })
-            .or_else(|| (!self.filtered_indices.is_empty()).then_some(0));
-        self.ensure_selected_visible();
-    }
-
-    fn client_size(&self) -> (i32, i32) {
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: scale(CLIENT_W, self.dpi),
-            bottom: scale(CLIENT_H, self.dpi),
-        };
-        // SAFETY: 获取已创建窗口的客户区矩形。
-        unsafe {
-            GetClientRect(self.hwnd, &mut rc);
+            .map_or(Page::Overview, Page::Tool);
+        if data_changed {
+            self.nav_scroll = 0;
+            self.overview_scroll = 0;
+            self.hover = None;
+            self.pressed = None;
+            self.stop_motion();
         }
-        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
-    }
-
-    fn list_viewport_rect(&self) -> RECT {
-        let (w, h) = self.client_size();
-        let top = scale(HEADER_H + SECTION_H, self.dpi);
-        let bottom = (h - scale(FOOTER_H, self.dpi)).max(top);
-        RECT {
-            left: 0,
-            top,
-            right: w,
-            bottom,
-        }
-    }
-
-    fn footer_rect(&self) -> RECT {
-        let (w, h) = self.client_size();
-        let top = (h - scale(FOOTER_H, self.dpi)).max(0);
-        RECT {
-            left: 0,
-            top,
-            right: w,
-            bottom: h,
-        }
-    }
-
-    fn search_box_rect(&self) -> RECT {
-        let (w, _) = self.client_size();
-        let pad_x = scale(16, self.dpi);
-        let pad_y = scale(13, self.dpi);
-        RECT {
-            left: pad_x,
-            top: pad_y,
-            right: w - pad_x,
-            bottom: scale(HEADER_H, self.dpi) - pad_y,
-        }
-    }
-
-    fn clear_button_rect(&self) -> RECT {
-        let box_rc = self.search_box_rect();
-        let size = scale(24, self.dpi);
-        let top = box_rc.top + ((box_rc.bottom - box_rc.top) - size) / 2;
-        RECT {
-            left: box_rc.right - scale(8, self.dpi) - size,
-            top,
-            right: box_rc.right - scale(8, self.dpi),
-            bottom: top + size,
-        }
-    }
-
-    fn content_height(&self) -> i32 {
-        let count = self.filtered_indices.len() as i32;
-        if count == 0 {
-            return 0;
-        }
-        let row_h = scale(ROW_H, self.dpi);
-        let gap = scale(ROW_GAP, self.dpi);
-        let pad_bottom = scale(12, self.dpi);
-        count * row_h + (count - 1).max(0) * gap + pad_bottom
-    }
-
-    fn max_scroll(&self) -> i32 {
-        let vp = self.list_viewport_rect();
-        (self.content_height() - (vp.bottom - vp.top)).max(0)
-    }
-
-    fn clamp_scroll(&mut self) {
-        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll());
-    }
-
-    fn row_rect(&self, vp: RECT, visible_idx: usize) -> RECT {
-        let pad_x = scale(14, self.dpi);
-        let row_h = scale(ROW_H, self.dpi);
-        let gap = scale(ROW_GAP, self.dpi);
-        let top = vp.top + (visible_idx as i32) * (row_h + gap) - self.scroll_y;
-        RECT {
-            left: pad_x,
-            top,
-            right: vp.right - pad_x,
-            bottom: top + row_h,
-        }
-    }
-
-    fn hit_test_row(&self, x: i32, y: i32) -> Option<usize> {
-        let vp = self.list_viewport_rect();
-        if !pt_in_rect(vp, x, y) {
-            return None;
-        }
-        let step = scale(ROW_H, self.dpi) + scale(ROW_GAP, self.dpi);
-        let pos = ((y - vp.top + self.scroll_y) / step) as usize;
-        (pos < self.filtered_indices.len() && pt_in_rect(self.row_rect(vp, pos), x, y))
-            .then_some(pos)
-    }
-
-    fn ensure_selected_visible(&mut self) {
-        let Some(pos) = self.selected else {
-            self.scroll_y = 0;
-            return;
-        };
-        let vp = self.list_viewport_rect();
-        let row_h = scale(ROW_H, self.dpi);
-        let gap = scale(ROW_GAP, self.dpi);
-        let item_top = (pos as i32) * (row_h + gap);
-        let item_bottom = item_top + row_h;
-        let vp_h = (vp.bottom - vp.top).max(1);
-        if item_top < self.scroll_y {
-            self.scroll_y = item_top;
-        } else if item_bottom > self.scroll_y + vp_h {
-            self.scroll_y = item_bottom - vp_h;
-        }
-        self.clamp_scroll();
-    }
-
-    fn selected_tool_id(&self) -> Option<&'static str> {
-        self.selected
-            .and_then(|pos| self.filtered_indices.get(pos))
-            .and_then(|&idx| self.all_items.get(idx))
-            .map(|item| item.id)
-    }
-
-    fn layout_search_edit(&self) {
-        let box_rc = self.search_box_rect();
-        let edit_h = scale(20, self.dpi);
-        let top = box_rc.top + ((box_rc.bottom - box_rc.top) - edit_h) / 2;
-        let left = box_rc.left + scale(12, self.dpi);
-        let right = box_rc.right - scale(36, self.dpi);
-        // SAFETY: 定位子 EDIT 搜索框在顶部固定圆角框内部。
-        unsafe {
-            MoveWindow(
-                self.search_edit,
-                left,
-                top,
-                (right - left).max(40),
-                edit_h,
-                1,
-            );
-        }
-    }
-
-    fn paint(&self, hdc: HDC) {
-        let (w, h) = self.client_size();
-        let Some(buf) = DoubleBuffer::new(hdc, w, h) else {
-            return;
-        };
-        let dc = buf.hdc;
-
-        // 1. 整体背景
-        fill_rect(
-            dc,
-            RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            BG_WINDOW,
-        );
-
-        // 2. 中部滚动工具列表区域（先画列表，再画固定顶栏与底栏覆盖滚动边界，天然实现干净裁剪）
-        let vp = self.list_viewport_rect();
-        if self.filtered_indices.is_empty() {
-            let empty_msg = if self.query.trim().is_empty() {
-                "暂无已集成的内置工具"
+        self.relayout();
+        if !self.targets().contains(&self.focus) {
+            self.focus = if self.page == Page::Overview {
+                Target::Home
             } else {
-                "未找到匹配的内置工具"
+                Target::Settings
             };
-            draw_text(
-                dc,
-                empty_msg,
-                RECT {
-                    left: scale(20, self.dpi),
-                    top: vp.top + scale(48, self.dpi),
-                    right: w - scale(20, self.dpi),
-                    bottom: vp.top + scale(80, self.dpi),
-                },
-                self.fonts.body,
-                TEXT_MUTED,
-                DT_SINGLELINE | DT_VCENTER | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
-            );
-        } else {
-            for (pos, &idx) in self.filtered_indices.iter().enumerate() {
-                let rc = self.row_rect(vp, pos);
-                if rc.bottom < vp.top || rc.top > vp.bottom {
-                    continue;
-                }
-                let item = &self.all_items[idx];
-                let is_selected = self.selected == Some(pos);
-                let is_hovered = self.hovered_row == Some(pos);
-                let card_bg = if is_selected {
-                    BG_SELECTED
-                } else if is_hovered {
-                    BG_HOVER
-                } else {
-                    BG_SURFACE
-                };
-                let border = if is_selected {
-                    Some(theme::BORDER_STRONG)
-                } else {
-                    Some(BORDER_LIGHT)
-                };
-                fill_round_rect(dc, rc, scale(8, self.dpi), card_bg, border);
-
-                let icon = self.icons.draw(dc, item.id, rc, self.dpi);
-                let title_left = icon.right + scale(12, self.dpi);
-                // 用当前行底色描边，使启停状态在选中和悬停时仍然清晰。
-                let dot_x = icon.right + scale(1, self.dpi);
-                let dot_y = icon.bottom - scale(1, self.dpi);
-                draw_circle(dc, dot_x, dot_y, scale(5, self.dpi), card_bg);
-                draw_circle(
-                    dc,
-                    dot_x,
-                    dot_y,
-                    scale(3, self.dpi),
-                    if item.enabled { STATUS_ON } else { STATUS_OFF },
-                );
-
-                // 右侧状态/热键徽章（从右向左排版）
-                let mut badge_right = rc.right - scale(12, self.dpi);
-                let badge_h = scale(20, self.dpi);
-                let badge_top = rc.top + scale(14, self.dpi);
-                if !item.enabled {
-                    badge_right -= self.draw_pill(
-                        dc,
-                        badge_right,
-                        badge_top,
-                        badge_h,
-                        "已停用",
-                        TEXT_MUTED,
-                    );
-                } else {
-                    if !item.hotkey.trim().is_empty() {
-                        badge_right -= self.draw_pill(
-                            dc,
-                            badge_right,
-                            badge_top,
-                            badge_h,
-                            &item.hotkey,
-                            TEXT_SECONDARY,
-                        ) + scale(6, self.dpi);
-                    }
-                    if item.quick_launch {
-                        badge_right -= self.draw_pill(
-                            dc,
-                            badge_right,
-                            badge_top,
-                            badge_h,
-                            "快捷启动",
-                            TEXT_PRIMARY,
-                        ) + scale(6, self.dpi);
-                    }
-                }
-
-                // 工具标题
-                draw_text(
-                    dc,
-                    item.name,
-                    RECT {
-                        left: title_left,
-                        top: rc.top + scale(11, self.dpi),
-                        right: badge_right - scale(8, self.dpi),
-                        bottom: rc.top + scale(35, self.dpi),
-                    },
-                    self.fonts.body_bold,
-                    if item.enabled { TEXT_PRIMARY } else { TEXT_MUTED },
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-
-                // 简短描述
-                draw_text(
-                    dc,
-                    item.description,
-                    RECT {
-                        left: title_left,
-                        top: rc.top + scale(36, self.dpi),
-                        right: rc.right - scale(14, self.dpi),
-                        bottom: rc.bottom - scale(8, self.dpi),
-                    },
-                    self.fonts.caption,
-                    TEXT_SECONDARY,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-            }
-
-            // 极简滚动条指示器
-            let max_scroll = self.max_scroll();
-            if max_scroll > 0 {
-                let vp_h = (vp.bottom - vp.top).max(1);
-                let total_h = self.content_height().max(vp_h);
-                let thumb_h = ((vp_h * vp_h) / total_h).max(scale(28, self.dpi));
-                let track_range = (vp_h - thumb_h).max(1);
-                let thumb_y = vp.top + (self.scroll_y * track_range) / max_scroll;
-                let bar_w = scale(4, self.dpi).max(3);
-                fill_round_rect(
-                    dc,
-                    RECT {
-                        left: w - scale(7, self.dpi),
-                        top: thumb_y,
-                        right: w - scale(7, self.dpi) + bar_w,
-                        bottom: thumb_y + thumb_h,
-                    },
-                    bar_w / 2,
-                    SCROLLBAR_THUMB,
-                    None,
-                );
-            }
         }
-
-        // 3. 列表顶部分组提示条（覆盖滚动内容顶部溢出）
-        let header_h = scale(HEADER_H, self.dpi);
-        let section_h = scale(SECTION_H, self.dpi);
-        fill_rect(
-            dc,
-            RECT {
-                left: 0,
-                top: header_h,
-                right: w,
-                bottom: header_h + section_h,
-            },
-            BG_WINDOW,
-        );
-        draw_text(
-            dc,
-            "内置工具（双击进入配置）",
-            RECT {
-                left: scale(16, self.dpi),
-                top: header_h + scale(4, self.dpi),
-                right: w - scale(80, self.dpi),
-                bottom: header_h + section_h,
-            },
-            self.fonts.caption,
-            TEXT_MUTED,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let count_text = format!("{} 项", self.filtered_indices.len());
-        draw_text(
-            dc,
-            &count_text,
-            RECT {
-                left: w - scale(80, self.dpi),
-                top: header_h + scale(4, self.dpi),
-                right: w - scale(16, self.dpi),
-                bottom: header_h + section_h,
-            },
-            self.fonts.caption,
-            TEXT_MUTED,
-            windows_sys::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-        );
-
-        // 4. 顶部固定搜索区
-        fill_rect(
-            dc,
-            RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: header_h,
-            },
-            BG_SURFACE,
-        );
-        draw_line(dc, 0, header_h - 1, w, header_h - 1, BORDER_LIGHT);
-
-        let search_rc = self.search_box_rect();
-        fill_round_rect(
-            dc,
-            search_rc,
-            scale(8, self.dpi),
-            BG_WINDOW,
-            Some(if self.query.is_empty() {
-                BORDER_LIGHT
-            } else {
-                BORDER_FOCUS
-            }),
-        );
-        if !self.query.is_empty() {
-            let clr_rc = self.clear_button_rect();
-            if self.hovered_clear {
-                fill_round_rect(dc, clr_rc, scale(6, self.dpi), BG_SELECTED, None);
-            }
-            draw_text(
-                dc,
-                "×",
-                clr_rc,
-                self.fonts.body_bold,
-                TEXT_SECONDARY,
-                DT_SINGLELINE | DT_VCENTER | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
-            );
-        }
-
-        // 5. 底部固定 App 本体设置区
-        let footer = self.footer_rect();
-        fill_rect(dc, footer, BG_SURFACE);
-        draw_line(dc, 0, footer.top, w, footer.top, BORDER_LIGHT);
-
-        let btn_rc = RECT {
-            left: scale(12, self.dpi),
-            top: footer.top + scale(8, self.dpi),
-            right: w - scale(12, self.dpi),
-            bottom: footer.bottom - scale(8, self.dpi),
-        };
-        if self.hovered_footer {
-            fill_round_rect(dc, btn_rc, scale(8, self.dpi), BG_HOVER, None);
-        }
-        draw_text(
-            dc,
-            "App 本体设置",
-            RECT {
-                left: btn_rc.left + scale(10, self.dpi),
-                top: btn_rc.top + scale(3, self.dpi),
-                right: btn_rc.right - scale(34, self.dpi),
-                bottom: btn_rc.top + scale(24, self.dpi),
-            },
-            self.fonts.body_bold,
-            ACCENT,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        draw_text(
-            dc,
-            crate::app::VERSION_LABEL,
-            RECT {
-                left: btn_rc.left + scale(10, self.dpi),
-                top: btn_rc.top + scale(3, self.dpi),
-                right: btn_rc.right - scale(34, self.dpi),
-                bottom: btn_rc.top + scale(24, self.dpi),
-            },
-            self.fonts.caption,
-            TEXT_MUTED,
-            windows_sys::Win32::Graphics::Gdi::DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-        );
-        draw_text(
-            dc,
-            "开机启动 · 全局快捷键 · 重复启动 · 配置和数据目录",
-            RECT {
-                left: btn_rc.left + scale(10, self.dpi),
-                top: btn_rc.top + scale(22, self.dpi),
-                right: btn_rc.right - scale(34, self.dpi),
-                bottom: btn_rc.bottom - scale(2, self.dpi),
-            },
-            self.fonts.caption,
-            TEXT_SECONDARY,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        draw_text(
-            dc,
-            "›",
-            RECT {
-                left: btn_rc.right - scale(26, self.dpi),
-                top: btn_rc.top,
-                right: btn_rc.right - scale(8, self.dpi),
-                bottom: btn_rc.bottom,
-            },
-            self.fonts.title,
-            TEXT_MUTED,
-            DT_SINGLELINE | DT_VCENTER | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
-        );
-
-        buf.present(hdc);
     }
 
-    fn draw_pill(
-        &self,
-        hdc: HDC,
-        right_x: i32,
-        top: i32,
-        height: i32,
-        text: &str,
-        fg: u32,
-    ) -> i32 {
-        let pad_x = scale(7, self.dpi);
-        let text_w = measure_text_width(hdc, text, self.fonts.badge);
-        let pill_w = (text_w + pad_x * 2).min(scale(160, self.dpi));
-        let rect = RECT {
-            left: right_x - pill_w,
-            top,
-            right: right_x,
-            bottom: top + height,
+    fn item(&self, page: Page) -> Option<&ToolRowItem> {
+        match page {
+            Page::Overview => None,
+            Page::Tool(idx) => self.all_items.get(idx),
+        }
+    }
+
+    fn nav_max(&self, layout: Layout) -> i32 {
+        (layout.s(self.filtered.len() as i32 * NAV_STEP) - height(layout.nav_viewport())).max(0)
+    }
+
+    fn page_scroll(&self) -> i32 {
+        match self.page {
+            Page::Overview => self.overview_scroll,
+            Page::Tool(_) => self.detail_scroll,
+        }
+    }
+
+    fn set_page_scroll(&mut self, value: i32, layout: Layout) {
+        let max = layout.page_scroll_max(self.page, self.filtered.len());
+        match self.page {
+            Page::Overview => self.overview_scroll = value.clamp(0, max),
+            Page::Tool(_) => self.detail_scroll = value.clamp(0, max),
+        }
+    }
+
+    fn relayout(&mut self) {
+        let layout = self.layout();
+        self.nav_scroll = self.nav_scroll.clamp(0, self.nav_max(layout));
+        self.set_page_scroll(self.page_scroll(), layout);
+    }
+
+    fn edit_position(&self) -> RECT {
+        let l = self.layout();
+        let rc = l.search();
+        let left = rc.left + l.s(28);
+        rect(
+            left,
+            rc.top + l.s(8),
+            (rc.right - l.s(32)).max(left + 8),
+            rc.bottom - l.s(6),
+        )
+    }
+
+    fn target_rect(&self, target: Target, l: Layout) -> Option<RECT> {
+        let pos = |idx| self.filtered.iter().position(|&i| i == idx);
+        let pane = l.pane();
+        let page_rect = |r| offset(r, pane.left, pane.top);
+        Some(match target {
+            Target::Search => l.search(),
+            Target::Clear if !self.query.is_empty() => l.clear(),
+            Target::Quick => l.quick(),
+            Target::Home => l.home(),
+            Target::Nav(idx) => l.nav_row(pos(idx)?, self.nav_scroll),
+            Target::Core => l.core(),
+            Target::Card(idx) if self.page == Page::Overview => {
+                page_rect(l.card(pos(idx)?, self.overview_scroll))
+            }
+            Target::Back if self.page != Page::Overview => l.back(),
+            Target::Settings if self.page != Page::Overview => {
+                page_rect(l.settings(self.detail_scroll))
+            }
+            Target::Launch
+                if self
+                    .item(self.page)
+                    .is_some_and(|i| i.enabled && i.can_launch) =>
+            {
+                page_rect(l.launch(self.detail_scroll))
+            }
+            _ => return None,
+        })
+    }
+
+    fn targets(&self) -> Vec<Target> {
+        let mut order = vec![Target::Search, Target::Quick, Target::Home];
+        order.extend(self.filtered.iter().copied().map(Target::Nav));
+        order.push(Target::Core);
+        match self.page {
+            Page::Overview => order.extend(self.filtered.iter().copied().map(Target::Card)),
+            Page::Tool(_) => {
+                order.extend([Target::Back, Target::Settings]);
+                if self
+                    .item(self.page)
+                    .is_some_and(|i| i.enabled && i.can_launch)
+                {
+                    order.push(Target::Launch);
+                }
+            }
+        }
+        order
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<Target> {
+        let l = self.layout();
+        if self
+            .target_rect(Target::Clear, l)
+            .is_some_and(|r| pt_in_rect(r, x, y))
+        {
+            return Some(Target::Clear);
+        }
+        self.targets().into_iter().find(|&target| {
+            let clip = match target {
+                Target::Nav(_) => Some(l.nav_viewport()),
+                Target::Card(_) | Target::Settings | Target::Launch => Some(l.pane()),
+                _ => None,
+            };
+            clip.is_none_or(|r| pt_in_rect(r, x, y))
+                && self
+                    .target_rect(target, l)
+                    .is_some_and(|r| pt_in_rect(r, x, y))
+        })
+    }
+
+    fn ensure_visible(&mut self, target: Target) {
+        let l = self.layout();
+        let Some(rc) = self.target_rect(target, l) else {
+            return;
         };
-        fill_round_rect(hdc, rect, scale(5, self.dpi), BG_BADGE, None);
-        draw_text(
-            hdc,
-            text,
-            rect,
-            self.fonts.badge,
-            fg,
-            DT_SINGLELINE
-                | DT_VCENTER
-                | DT_END_ELLIPSIS
-                | windows_sys::Win32::Graphics::Gdi::DT_CENTER,
-        );
-        pill_w
+        let delta = |vp: RECT| {
+            if rc.top < vp.top {
+                rc.top - vp.top
+            } else if rc.bottom > vp.bottom {
+                rc.bottom - vp.bottom
+            } else {
+                0
+            }
+        };
+        match target {
+            Target::Nav(_) => {
+                self.nav_scroll =
+                    (self.nav_scroll + delta(l.nav_viewport())).clamp(0, self.nav_max(l))
+            }
+            Target::Card(_) | Target::Settings | Target::Launch => {
+                self.set_page_scroll(self.page_scroll() + delta(l.pane()), l)
+            }
+            _ => {}
+        }
+    }
+
+    fn selection_y(&self, page: Page, l: Layout) -> f32 {
+        match page {
+            Page::Overview => l.home().top as f32,
+            Page::Tool(idx) => self
+                .filtered
+                .iter()
+                .position(|&i| i == idx)
+                .map_or(l.home().top, |pos| l.nav_row(pos, self.nav_scroll).top)
+                as f32,
+        }
+    }
+
+    fn navigation_order(&self, page: Page) -> usize {
+        match page {
+            Page::Overview => 0,
+            Page::Tool(idx) => idx + 1,
+        }
+    }
+
+    fn navigate(&mut self, next: Page, now: Instant) {
+        if self.page == next {
+            return;
+        }
+        let l = self.layout();
+        let old = self.page;
+        let from = self
+            .indicator
+            .as_ref()
+            .map_or_else(|| self.selection_y(old, l), |t| t.sample(now, NAV_TIME));
+        let outgoing = if self.animate {
+            self.capture_pane(l, now)
+        } else {
+            None
+        };
+        self.page = next;
+        self.detail_scroll = 0;
+        let selected = match next {
+            Page::Overview => Target::Home,
+            Page::Tool(idx) => Target::Nav(idx),
+        };
+        self.ensure_visible(selected);
+        self.hover = None;
+        self.previous_hover = None;
+        self.hover_start = None;
+        let to = self.selection_y(next, l);
+        let direction = if self.navigation_order(next) > self.navigation_order(old) {
+            1
+        } else {
+            -1
+        };
+        self.indicator = (self.animate && (from - to).abs() > 0.5).then_some(Tween {
+            from,
+            to,
+            start: now,
+        });
+        self.transition = outgoing.map(|outgoing| Transition {
+            outgoing,
+            start: now,
+            direction,
+        });
+    }
+
+    fn update_hover(&mut self, next: Option<Target>, now: Instant) {
+        if self.hover != next {
+            self.previous_hover = self.hover;
+            self.hover = next;
+            self.hover_start = self.animate.then_some(now);
+        }
+    }
+
+    fn hover_amount(&self, target: Target, now: Instant) -> f32 {
+        let t = self
+            .hover_start
+            .map_or(1.0, |start| ease(fraction(start, now, HOVER_TIME)));
+        if self.hover == Some(target) {
+            t
+        } else if self.previous_hover == Some(target) {
+            1.0 - t
+        } else {
+            0.0
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|t| fraction(t.start, now, PAGE_TIME) >= 1.0)
+        {
+            self.transition = None;
+        }
+        if self
+            .indicator
+            .as_ref()
+            .is_some_and(|t| fraction(t.start, now, NAV_TIME) >= 1.0)
+        {
+            self.indicator = None;
+        }
+        if self
+            .hover_start
+            .is_some_and(|t| fraction(t, now, HOVER_TIME) >= 1.0)
+        {
+            self.previous_hover = None;
+            self.hover_start = None;
+        }
+    }
+
+    fn stop_motion(&mut self) {
+        self.transition = None;
+        self.indicator = None;
+        self.previous_hover = None;
+        self.hover_start = None;
+        self.sync_timer();
+    }
+
+    fn sync_timer(&mut self) {
+        let moving =
+            self.transition.is_some() || self.indicator.is_some() || self.hover_start.is_some();
+        if moving && !self.timer_running {
+            self.timer_running = unsafe { SetTimer(self.hwnd, TIMER_MOTION, 15, None) } != 0;
+            if !self.timer_running {
+                self.transition = None;
+                self.indicator = None;
+                self.previous_hover = None;
+                self.hover_start = None;
+            }
+        } else if !moving && self.timer_running {
+            unsafe { KillTimer(self.hwnd, TIMER_MOTION) };
+            self.timer_running = false;
+        }
+    }
+
+    fn activate(&mut self, target: Target, now: Instant) -> Effect {
+        match target {
+            Target::Search => Effect::Focus(self.search_edit),
+            Target::Clear => Effect::Clear(self.search_edit),
+            Target::Quick => Effect::Action(AppAction::ShowWorkspaceQuickLaunch),
+            Target::Home | Target::Back => {
+                self.navigate(Page::Overview, now);
+                self.focus = Target::Home;
+                Effect::None
+            }
+            Target::Nav(idx) | Target::Card(idx) => {
+                if self.page == Page::Tool(idx) && target == Target::Nav(idx) && self.keyboard {
+                    Effect::Action(AppAction::OpenToolConfig(self.all_items[idx].id.into()))
+                } else {
+                    self.navigate(Page::Tool(idx), now);
+                    self.focus = Target::Nav(idx);
+                    Effect::None
+                }
+            }
+            Target::Settings => self.item(self.page).map_or(Effect::None, |item| {
+                Effect::Action(AppAction::OpenToolConfig(item.id.into()))
+            }),
+            Target::Launch => self
+                .item(self.page)
+                .filter(|i| i.enabled && i.can_launch)
+                .map_or(Effect::None, |item| Effect::Launch(item.id)),
+            Target::Core => Effect::Action(AppAction::OpenAppConfig),
+        }
+    }
+
+    fn handle_key(&mut self, vk: u16, from_edit: bool, reverse: bool, now: Instant) -> Effect {
+        self.keyboard = true;
+        match vk {
+            VK_TAB => {
+                let order = self.targets();
+                let pos = order
+                    .iter()
+                    .position(|&target| target == self.focus)
+                    .unwrap_or(0);
+                let next = if reverse {
+                    (pos + order.len() - 1) % order.len()
+                } else {
+                    (pos + 1) % order.len()
+                };
+                self.focus = order[next];
+                self.ensure_visible(self.focus);
+                Effect::Focus(if self.focus == Target::Search {
+                    self.search_edit
+                } else {
+                    self.hwnd
+                })
+            }
+            VK_UP | VK_DOWN if !self.filtered.is_empty() => {
+                let current = match self.focus {
+                    Target::Nav(idx) | Target::Card(idx) => {
+                        self.filtered.iter().position(|&i| i == idx)
+                    }
+                    _ => None,
+                };
+                let len = self.filtered.len();
+                let pos = match (current, vk) {
+                    (Some(pos), VK_DOWN) => (pos + 1) % len,
+                    (Some(pos), _) => (pos + len - 1) % len,
+                    (None, VK_UP) => len - 1,
+                    _ => 0,
+                };
+                let idx = self.filtered[pos];
+                self.focus = Target::Nav(idx);
+                self.navigate(Page::Tool(idx), now);
+                Effect::Focus(self.hwnd)
+            }
+            VK_RETURN if from_edit => {
+                if let Some(&idx) = self.filtered.first() {
+                    self.navigate(Page::Tool(idx), now);
+                    self.focus = Target::Nav(idx);
+                    Effect::Focus(self.hwnd)
+                } else {
+                    Effect::None
+                }
+            }
+            VK_RETURN | VK_SPACE => self.activate(self.focus, now),
+            VK_ESCAPE if from_edit && !self.query.is_empty() => Effect::Clear(self.search_edit),
+            VK_ESCAPE if self.page != Page::Overview => self.activate(Target::Back, now),
+            VK_ESCAPE => Effect::Close,
+            0x46 => {
+                self.focus = Target::Search;
+                Effect::Focus(self.search_edit)
+            }
+            _ => Effect::None,
+        }
     }
 }
 
 impl Drop for MainWindowState {
     fn drop(&mut self) {
-        if !self.search_bg_brush.is_null() {
-            // SAFETY: 释放由本结构体创建的背景画刷。
-            unsafe {
-                DeleteObject(self.search_bg_brush as _);
+        unsafe {
+            if self.timer_running {
+                KillTimer(self.hwnd, TIMER_MOTION);
             }
+            DeleteObject(self.search_brush);
+        }
+    }
+}
+
+enum Effect {
+    None,
+    Focus(HWND),
+    Clear(HWND),
+    Action(AppAction),
+    Launch(&'static str),
+    Close,
+}
+
+impl Effect {
+    fn run(self) {
+        match self {
+            Self::None => {}
+            Self::Focus(hwnd) => unsafe {
+                SetFocus(hwnd);
+            },
+            Self::Clear(hwnd) => {
+                set_window_text(hwnd, "");
+                unsafe {
+                    SetFocus(hwnd);
+                }
+            }
+            Self::Action(action) => post_action(action),
+            Self::Launch(tool) => {
+                destroy();
+                post_action(AppAction::LaunchTool(tool.into(), None));
+            }
+            Self::Close => destroy(),
         }
     }
 }
@@ -635,510 +825,455 @@ thread_local! {
     static MAIN_STATE: RefCell<Option<MainWindowState>> = const { RefCell::new(None) };
 }
 
+fn mutate<T>(f: impl FnOnce(&mut MainWindowState) -> T) -> Option<T> {
+    MAIN_STATE.with_borrow_mut(|slot| slot.as_mut().map(f))
+}
+
+fn inspect<T>(f: impl FnOnce(&MainWindowState) -> T) -> Option<T> {
+    MAIN_STATE.with_borrow(|slot| slot.as_ref().map(f))
+}
+
+fn redraw(hwnd: HWND) {
+    unsafe {
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+fn position_edit() {
+    if let Some((edit, rc)) = inspect(|state| (state.search_edit, state.edit_position())) {
+        unsafe {
+            MoveWindow(edit, rc.left, rc.top, width(rc), height(rc), 1);
+        }
+    }
+}
+
 pub fn ensure_created(icon: HICON) -> Result<(), String> {
-    if MAIN_STATE.with(|slot| slot.borrow().is_some()) {
+    if !hwnd().is_null() {
         return Ok(());
     }
-    let class_w = to_wide(CLASS_NAME);
-    let title_w = to_wide("PanTools");
-    let hinstance = module_handle();
-
-    // SAFETY: 注册固定大小主设置窗口类并创建初始隐藏窗口。
+    let class = to_wide(CLASS_NAME);
+    let title = to_wide("PanTools");
+    let instance = module_handle();
     unsafe {
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
+            hInstance: instance,
             hIcon: icon,
-            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: ptr::null_mut(),
-            lpszMenuName: ptr::null(),
-            lpszClassName: class_w.as_ptr(),
             hIconSm: icon,
-        };
-        RegisterClassExW(&wc);
-
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        });
         let hwnd = CreateWindowExW(
             0,
-            class_w.as_ptr(),
-            title_w.as_ptr(),
-            style,
+            class.as_ptr(),
+            title.as_ptr(),
+            WINDOW_STYLE,
             0,
             0,
             CLIENT_W,
             CLIENT_H,
             ptr::null_mut(),
             ptr::null_mut(),
-            hinstance,
+            instance,
             ptr::null(),
         );
         if hwnd.is_null() {
-            return Err("创建主设置窗口失败".to_string());
+            return Err("创建 PanTools 工作台失败".into());
         }
-
+        let mut frame = rect(0, 0, CLIENT_W, CLIENT_H);
+        GetWindowRect(hwnd, &mut frame);
+        position_on_cursor_monitor(hwnd, width(frame), height(frame), 0.15);
+        let dpi = window_dpi(hwnd);
+        frame = rect(0, 0, scale(CLIENT_W, dpi), scale(CLIENT_H, dpi));
+        AdjustWindowRectExForDpi(&mut frame, WINDOW_STYLE, 0, 0, dpi);
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        let (mut w, mut h) = (width(frame), height(frame));
+        if GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        ) != 0
+        {
+            w = w.min(width(monitor.rcWork));
+            h = h.min(height(monitor.rcWork));
+        }
+        let mut current = rect(0, 0, w, h);
+        GetWindowRect(hwnd, &mut current);
+        MoveWindow(hwnd, current.left, current.top, w, h, 0);
+        position_on_cursor_monitor(hwnd, w, h, 0.15);
         apply_dwm_rounded_corners(hwnd);
 
-        let dpi = window_dpi(hwnd);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: scale(CLIENT_W, dpi),
-            bottom: scale(CLIENT_H, dpi),
-        };
-        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
-        MoveWindow(hwnd, 0, 0, win_w, win_h, 0);
-
-        let edit_class = to_wide("EDIT");
-        let search_edit = CreateWindowExW(
+        let edit = CreateWindowExW(
             0,
-            edit_class.as_ptr(),
+            to_wide("EDIT").as_ptr(),
             ptr::null(),
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
             0,
             0,
-            100,
-            24,
+            1,
+            1,
             hwnd,
-            ID_SEARCH_EDIT as _,
-            hinstance,
+            ptr::null_mut(),
+            instance,
             ptr::null(),
         );
-
-        let state = MainWindowState::new(hwnd, search_edit, dpi);
-        SendMessageW(search_edit, WM_SETFONT, state.fonts.body as WPARAM, 1);
-        set_edit_placeholder(search_edit, "搜索内置工具...");
-        install_search_edit_subclass(search_edit);
-        state.layout_search_edit();
-
-        MAIN_STATE.with(|slot| {
-            *slot.borrow_mut() = Some(state);
-        });
-
-        Ok(())
+        if edit.is_null() {
+            DestroyWindow(hwnd);
+            return Err("创建工具搜索框失败".into());
+        }
+        let state = MainWindowState::new(hwnd, edit, dpi);
+        SendMessageW(edit, WM_SETFONT, state.fonts.body as WPARAM, 0);
+        set_edit_placeholder(edit, "搜索工具");
+        SetWindowSubclass(edit, Some(edit_proc), 1, hwnd as usize);
+        MAIN_STATE.with_borrow_mut(|slot| *slot = Some(state));
     }
+    position_edit();
+    Ok(())
 }
 
-pub fn refresh_items(items: Option<Vec<ToolRowItem>>, filtered_indices: Vec<usize>) {
-    let hwnd = MAIN_STATE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(state) = guard.as_mut() {
-            state.set_items(items, filtered_indices);
-            Some(state.hwnd)
-        } else {
-            None
+pub fn refresh_items(
+    items: Option<Vec<ToolRowItem>>,
+    filtered: Vec<usize>,
+    quick_hotkey: Option<String>,
+) {
+    if let Some(hwnd) = mutate(|state| {
+        state.set_items(items, filtered);
+        if let Some(hotkey) = quick_hotkey {
+            state.quick_hotkey = hotkey;
         }
-    });
-    if let Some(hwnd) = hwnd {
-        // SAFETY: 标记窗口客户区重绘。
-        unsafe {
-            InvalidateRect(hwnd, ptr::null(), 0);
-        }
+        state.hwnd
+    }) {
+        redraw(hwnd);
     }
 }
 
 pub fn current_query() -> String {
-    MAIN_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|s| s.query.clone())
-            .unwrap_or_default()
-    })
-}
-
-pub fn show_and_focus() {
-    let info = MAIN_STATE.with(|slot| {
-        slot.borrow().as_ref().map(|s| {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            // SAFETY: 读取窗口当前尺寸用于居中定位。
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(s.hwnd, &mut rc);
-            }
-            (
-                s.hwnd,
-                s.search_edit,
-                rc.right - rc.left,
-                rc.bottom - rc.top,
-            )
-        })
-    });
-
-    if let Some((hwnd, search_edit, win_w, win_h)) = info {
-        // SAFETY: 居中显示主设置窗并将焦点交给顶部搜索框。
-        unsafe {
-            let visible = windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0;
-            if !visible {
-                position_on_cursor_monitor(hwnd, win_w, win_h, 0.20);
-            }
-            super::popup::watch(hwnd);
-            ShowWindow(hwnd, SW_RESTORE);
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(search_edit);
-            InvalidateRect(hwnd, ptr::null(), 0);
-        }
-    }
+    inspect(|s| s.query.clone()).unwrap_or_default()
 }
 
 pub fn hwnd() -> HWND {
-    MAIN_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|s| s.hwnd)
-            .unwrap_or(ptr::null_mut())
-    })
+    inspect(|state| state.hwnd).unwrap_or(ptr::null_mut())
+}
+
+pub fn show_and_focus() {
+    let Some((hwnd, edit)) = mutate(|s| {
+        s.focus = Target::Search;
+        s.keyboard = true;
+        (s.hwnd, s.search_edit)
+    }) else {
+        return;
+    };
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            let mut frame = rect(0, 0, CLIENT_W, CLIENT_H);
+            GetWindowRect(hwnd, &mut frame);
+            position_on_cursor_monitor(hwnd, width(frame), height(frame), 0.15);
+        }
+        super::popup::watch(hwnd);
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(hwnd);
+        SetFocus(edit);
+    }
+    redraw(hwnd);
+}
+
+pub(super) fn restore_focus() {
+    if let Some((hwnd, focus)) = inspect(|s| {
+        (
+            s.hwnd,
+            if s.focus == Target::Search {
+                s.search_edit
+            } else {
+                s.hwnd
+            },
+        )
+    }) && unsafe { GetForegroundWindow() } == hwnd
+    {
+        unsafe { SetFocus(focus) };
+        redraw(hwnd);
+    }
 }
 
 pub fn destroy() {
-    let state = MAIN_STATE.with(|slot| slot.borrow_mut().take());
-    if let Some(state) = state {
+    if let Some(state) = MAIN_STATE.with_borrow_mut(Option::take) {
+        super::config_window::destroy_owned(state.hwnd);
+        super::quick_launch::destroy_owned(state.hwnd);
         super::popup::unwatch(state.hwnd);
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+        unsafe { DestroyWindow(state.hwnd) };
     }
 }
 
-#[test]
-fn built_in_tool_icons_follow_rows_when_scrolling_and_filtering() {
-    use crate::app::{build_main_window_items, build_registry, config::AppConfig};
-    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let registry = build_registry();
-    let mut cfg = AppConfig::default();
-    cfg.ensure_tool_defaults(&registry);
-    cfg.tools.get_mut("ai").unwrap().enabled = false;
-    let (items, indices) = build_main_window_items(&registry, &cfg, "");
-    ensure_created(ptr::null_mut()).unwrap();
-    let hwnd = hwnd();
-    let mut frame: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetWindowRect(hwnd, &mut frame) };
-    let (cw, ch) = MAIN_STATE.with_borrow(|slot| slot.as_ref().unwrap().client_size());
-    let extra_w = frame.right - frame.left - cw;
-    let extra_h = frame.bottom - frame.top - ch;
-    for dpi in [96, 120, 144, 192] {
-        let (w, h) = (scale(CLIENT_W, dpi), scale(CLIENT_H, dpi));
-        unsafe { MoveWindow(hwnd, 0, 0, w + extra_w, h + extra_h, 0) };
-        let mut state = MainWindowState::new(hwnd, ptr::null_mut(), dpi);
-        state.set_items(Some(items.clone()), indices.clone());
-        let screen = unsafe { GetDC(hwnd) };
-        let buf = DoubleBuffer::new(screen, w, h).unwrap();
-        unsafe { ReleaseDC(hwnd, screen) };
-        let sample = |state: &MainWindowState, pos: usize| {
-            let row = state.row_rect(state.list_viewport_rect(), pos);
-            let icon = ToolIcons::bounds(row, dpi);
-            let x = (icon.left + icon.right) / 2;
-            let y = (icon.top + icon.bottom) / 2;
-            assert_eq!(state.hit_test_row(x, y), Some(pos));
-            assert_eq!(state.hit_test_row(row.left - 1, y), None);
-            assert_eq!(state.hit_test_row(x, row.bottom), None);
-            let item = &state.all_items[state.filtered_indices[pos]];
-            let status = if item.enabled { STATUS_ON } else { STATUS_OFF };
-            let dot = unsafe {
-                GetPixel(
-                    buf.hdc,
-                    icon.right + scale(1, dpi),
-                    icon.bottom - scale(1, dpi),
-                )
-            };
-            assert_eq!(dot, status);
-            let colors = ToolIcons::sample(buf.hdc, icon);
-            assert!(!colors.is_empty(), "{}", item.id);
-            colors
-        };
-        let mut icons = Vec::new();
-        for pos in 0..indices.len() {
-            state.selected = Some(pos);
-            state.ensure_selected_visible();
-            state.paint(buf.hdc);
-            let icon = sample(&state, pos);
-            assert!(!icons.contains(&icon));
-            icons.push(icon);
-        }
-        let idx = indices.iter().position(|&i| items[i].id == "todo").unwrap();
-        let rows = state.all_items.as_ptr();
-        state.hovered_row = Some(0);
-        state.set_items(None, registry.search("待办管理"));
-        state.paint(buf.hdc);
-        assert_eq!(state.selected_tool_id(), Some("todo"));
-        assert!(state.hovered_row.is_none());
-        assert_eq!(sample(&state, 0), icons[idx]);
-        state.set_items(None, registry.search(""));
-        assert_eq!(state.all_items.as_ptr(), rows);
-        assert_eq!(state.selected_tool_id(), Some("todo"));
-        let vp = state.list_viewport_rect();
-        assert!(state.row_rect(vp, idx).bottom <= vp.bottom);
-        state.set_items(None, registry.search("无此工具"));
-        assert_eq!(state.scroll_y, 0);
-        assert_eq!(state.selected_tool_id(), None);
-        assert_eq!(state.hit_test_row(vp.left + 50, vp.top + 20), None);
-    }
-    destroy();
+fn point(lp: LPARAM) -> (i32, i32) {
+    (lp as i16 as i32, (lp >> 16) as i16 as i32)
 }
 
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
+fn key_shift() -> bool {
+    unsafe { GetKeyState(VK_SHIFT as i32) < 0 }
+}
+
+fn ctrl_f(vk: u16) -> bool {
+    vk == 0x46 && unsafe { GetKeyState(VK_CONTROL as i32) < 0 }
+}
+
+unsafe extern "system" fn edit_proc(
+    edit: HWND,
     msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    parent: usize,
 ) -> LRESULT {
+    let hwnd = parent as HWND;
     match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            // SAFETY: 在 BeginPaint / EndPaint 范围内完成双缓冲绘制。
-            unsafe {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                MAIN_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow().as_ref() {
-                        state.paint(hdc);
-                    }
-                });
-                EndPaint(hwnd, &ps);
-            }
-            0
+        WM_KEYDOWN
+            if matches!(wp as u16, VK_TAB | VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE)
+                || ctrl_f(wp as u16) =>
+        {
+            unsafe { SendMessageW(hwnd, WM_EDIT_KEY, wp, 0) };
+            return 0;
         }
+        WM_CHAR if matches!(wp, 6 | 9 | 13 | 27) => return 0,
+        WM_SETFOCUS => {
+            mutate(|s| s.focus = Target::Search);
+            redraw(hwnd);
+        }
+        WM_KILLFOCUS => redraw(hwnd),
+        WM_MOUSEMOVE
+            if mutate(|s| {
+                let change = s.hover != Some(Target::Search);
+                s.update_hover(Some(Target::Search), Instant::now());
+                s.sync_timer();
+                change
+            }) == Some(true) =>
+        {
+            redraw(hwnd);
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(edit, msg, wp, lp) }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            mutate(|s| s.paint(dc, Instant::now()));
+            EndPaint(hwnd, &ps);
+        },
         WM_CTLCOLOREDIT => {
-            let edit_hdc = wparam as HDC;
-            let brush = MAIN_STATE.with(|slot| {
-                slot.borrow().as_ref().map(|s| s.search_bg_brush)
-            });
-            if let Some(brush) = brush {
-                // SAFETY: 设置搜索 EDIT 文本前景色与背景色，使其自然融入圆角搜索框。
+            if let Some(brush) = inspect(|s| s.search_brush) {
                 unsafe {
-                    SetTextColor(edit_hdc, TEXT_PRIMARY);
-                    SetBkColor(edit_hdc, BG_WINDOW);
+                    SetTextColor(wp as HDC, paint::INK);
+                    SetBkColor(wp as HDC, paint::SEARCH);
                 }
                 return brush as LRESULT;
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_COMMAND => {
-            let ctrl_id = (wparam & 0xFFFF) as isize;
-            let notify = ((wparam >> 16) & 0xFFFF) as u32;
-            if ctrl_id == ID_SEARCH_EDIT && notify == EN_CHANGE {
-                let search_edit = MAIN_STATE.with(|slot| {
-                    slot.borrow().as_ref().map(|s| s.search_edit)
-                });
-                if let Some(edit) = search_edit {
-                    let new_query = get_window_text(edit);
-                    MAIN_STATE.with(|slot| {
-                        if let Some(state) = slot.borrow_mut().as_mut() {
-                            state.query = new_query;
-                            state.scroll_y = 0;
-                        }
-                    });
-                    post_action(AppAction::MainSearchChanged);
-                }
-            }
-            0
-        }
-        WM_SEARCH_KEY | WM_KEYDOWN => {
-            let vk = wparam as u16;
-            match vk {
-                VK_UP | VK_DOWN => {
-                    let changed = MAIN_STATE.with(|slot| {
-                        let mut guard = slot.borrow_mut();
-                        let Some(state) = guard.as_mut() else {
-                            return false;
-                        };
-                        let len = state.filtered_indices.len();
-                        if len == 0 {
-                            return false;
-                        }
-                        let next = match state.selected {
-                            None => 0,
-                            Some(cur) if vk == VK_DOWN => (cur + 1) % len,
-                            Some(cur) => (cur + len - 1) % len,
-                        };
-                        state.selected = Some(next);
-                        state.ensure_selected_visible();
-                        true
-                    });
-                    if changed {
-                        unsafe {
-                            InvalidateRect(hwnd, ptr::null(), 0);
-                        }
-                    }
-                    0
-                }
-                VK_RETURN => {
-                    let target = MAIN_STATE.with(|slot| {
-                        slot.borrow().as_ref().and_then(|s| s.selected_tool_id())
-                    });
-                    if let Some(id) = target {
-                        post_action(AppAction::OpenToolConfig(id.to_owned()));
-                    }
-                    0
-                }
-                VK_ESCAPE => {
-                    destroy();
-                    0
-                }
-                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => {
+            if inspect(|s| s.search_edit) == Some(lp as HWND) {
+                let query = get_window_text(lp as HWND);
+                mutate(|s| s.query = query);
+                post_action(AppAction::MainSearchChanged);
             }
         }
+        WM_EDIT_KEY | WM_KEYDOWN
+            if matches!(
+                wp as u16,
+                VK_TAB | VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE | VK_SPACE
+            ) || ctrl_f(wp as u16) =>
+        {
+            if let Some(effect) = mutate(|s| {
+                let effect =
+                    s.handle_key(wp as u16, msg == WM_EDIT_KEY, key_shift(), Instant::now());
+                s.sync_timer();
+                effect
+            }) {
+                redraw(hwnd);
+                effect.run();
+            }
+        }
+        WM_CHAR if matches!(wp, 6 | 9 | 13 | 27 | 32) => {}
         WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let (need_redraw, need_track) = MAIN_STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return (false, false);
-                };
-                let new_row = state.hit_test_row(x, y);
-                let new_footer = pt_in_rect(state.footer_rect(), x, y);
-                let new_clear = !state.query.is_empty() && pt_in_rect(state.clear_button_rect(), x, y);
-                let redraw = new_row != state.hovered_row
-                    || new_footer != state.hovered_footer
-                    || new_clear != state.hovered_clear;
-                state.hovered_row = new_row;
-                state.hovered_footer = new_footer;
-                state.hovered_clear = new_clear;
-                let track = !state.tracking_mouse;
+            let (x, y) = point(lp);
+            if let Some((changed, track)) = mutate(|s| {
+                let target = s.hit(x, y);
+                let changed = target != s.hover;
+                s.update_hover(target, Instant::now());
+                s.sync_timer();
+                (changed, !std::mem::replace(&mut s.tracking, true))
+            }) {
                 if track {
-                    state.tracking_mouse = true;
+                    unsafe {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        });
+                    }
                 }
-                (redraw, track)
-            });
-            if need_track {
-                // SAFETY: 订阅鼠标移出窗口事件，及时清除悬停高亮。
-                unsafe {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut tme);
+                if changed {
+                    redraw(hwnd);
                 }
             }
-            if need_redraw {
-                unsafe {
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                }
-            }
-            0
         }
         WM_MOUSELEAVE => {
-            MAIN_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.tracking_mouse = false;
-                    state.hovered_row = None;
-                    state.hovered_footer = false;
-                    state.hovered_clear = false;
-                }
+            mutate(|s| {
+                s.tracking = false;
+                s.update_hover(None, Instant::now());
+                s.sync_timer();
             });
-            unsafe {
-                InvalidateRect(hwnd, ptr::null(), 0);
-            }
-            0
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-            let changed = MAIN_STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return false;
-                };
-                let step = scale(42, state.dpi);
-                let old = state.scroll_y;
-                state.scroll_y -= (delta * step) / 120;
-                state.clamp_scroll();
-                state.scroll_y != old
-            });
-            if changed {
-                unsafe {
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                }
-            }
-            0
-        }
-        WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            enum ClickHit {
-                ClearSearch(HWND),
-                FocusSearch(HWND),
-                Footer,
-                Row,
-                None,
-            }
-            let hit = MAIN_STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return ClickHit::None;
-                };
-                if !state.query.is_empty() && pt_in_rect(state.clear_button_rect(), x, y) {
-                    return ClickHit::ClearSearch(state.search_edit);
-                }
-                if pt_in_rect(state.search_box_rect(), x, y) {
-                    return ClickHit::FocusSearch(state.search_edit);
-                }
-                if pt_in_rect(state.footer_rect(), x, y) {
-                    return ClickHit::Footer;
-                }
-                if let Some(pos) = state.hit_test_row(x, y) {
-                    state.selected = Some(pos);
-                    return ClickHit::Row;
-                }
-                ClickHit::None
-            });
-            match hit {
-                ClickHit::ClearSearch(edit) => {
-                    set_window_text(edit, "");
-                    unsafe {
-                        SetFocus(edit);
-                    }
-                }
-                ClickHit::FocusSearch(edit) => unsafe {
-                    SetFocus(edit);
-                },
-                ClickHit::Footer => post_action(AppAction::OpenAppConfig),
-                ClickHit::Row => unsafe {
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                },
-                ClickHit::None => {}
-            }
-            0
+            redraw(hwnd);
         }
         WM_LBUTTONDBLCLK => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let target = MAIN_STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let state = guard.as_mut()?;
-                let pos = state.hit_test_row(x, y)?;
-                state.selected = Some(pos);
-                state.selected_tool_id()
-            });
-            if let Some(id) = target {
-                post_action(AppAction::OpenToolConfig(id.to_owned()));
+            let (x, y) = point(lp);
+            if let Some(Some(id)) = inspect(|s| match s.hit(x, y) {
+                Some(Target::Nav(idx)) if s.page == Page::Tool(idx) => Some(s.all_items[idx].id),
+                _ => None,
+            }) {
+                post_action(AppAction::OpenToolConfig(id.into()));
             }
-            0
         }
-        WM_ACTIVATE if wparam as u16 as u32 == WA_INACTIVE => {
-            super::popup::deactivated(hwnd, lparam);
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        WM_LBUTTONDOWN => {
+            let (x, y) = point(lp);
+            if let Some(Some((target, edit))) = mutate(|s| {
+                let target = s.hit(x, y)?;
+                s.keyboard = false;
+                s.focus = target;
+                s.pressed = (target != Target::Search).then_some(target);
+                Some((target, s.search_edit))
+            }) {
+                unsafe {
+                    if target == Target::Search {
+                        SetFocus(edit);
+                    } else {
+                        SetFocus(hwnd);
+                        SetCapture(hwnd);
+                    }
+                }
+                redraw(hwnd);
+            }
         }
-        WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-            0
+        WM_LBUTTONUP => {
+            let (x, y) = point(lp);
+            if let Some(Some(effect)) = mutate(|s| {
+                let pressed = s.pressed.take()?;
+                let effect = if s.hit(x, y) == Some(pressed) {
+                    s.activate(pressed, Instant::now())
+                } else {
+                    Effect::None
+                };
+                s.sync_timer();
+                Some(effect)
+            }) {
+                unsafe { ReleaseCapture() };
+                redraw(hwnd);
+                effect.run();
+            }
         }
-        WM_CLOSE => {
-            // 托盘由独立宿主维护，关闭设置窗可直接回收控件和字体。
-            destroy();
-            0
+        WM_CAPTURECHANGED => {
+            mutate(|s| s.pressed = None);
+            redraw(hwnd);
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_MOUSEWHEEL => {
+            let (x, y) = point(lp);
+            let mut point = windows_sys::Win32::Foundation::POINT { x, y };
+            unsafe { ScreenToClient(hwnd, &mut point) };
+            mutate(|s| {
+                let l = s.layout();
+                let delta = (wp >> 16) as i16 as i32 * l.s(52) / 120;
+                if pt_in_rect(l.nav_viewport(), point.x, point.y) {
+                    s.nav_scroll = (s.nav_scroll - delta).clamp(0, s.nav_max(l));
+                    s.indicator = None;
+                } else if pt_in_rect(l.pane(), point.x, point.y) {
+                    s.set_page_scroll(s.page_scroll() - delta, l);
+                }
+                s.update_hover(s.hit(point.x, point.y), Instant::now());
+                s.sync_timer();
+            });
+            redraw(hwnd);
+        }
+        WM_TIMER if wp == TIMER_MOTION => {
+            mutate(|s| {
+                s.settle(Instant::now());
+                s.sync_timer();
+            });
+            redraw(hwnd);
+        }
+        WM_SETTINGCHANGE => {
+            mutate(|s| {
+                s.animate = animations_enabled();
+                if !s.animate {
+                    s.stop_motion();
+                }
+            });
+            redraw(hwnd);
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = window_dpi(hwnd);
+            let mut frame = rect(0, 0, scale(MIN_W, dpi), scale(MIN_H, dpi));
+            unsafe {
+                AdjustWindowRectExForDpi(&mut frame, WINDOW_STYLE, 0, 0, dpi);
+                let info = &mut *(lp as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = width(frame);
+                info.ptMinTrackSize.y = height(frame);
+            }
+        }
+        WM_DPICHANGED => {
+            let dpi = (wp as u16) as u32;
+            if let Some((edit, font)) = mutate(|s| {
+                let previous = s.dpi as i32;
+                s.dpi = dpi;
+                s.nav_scroll = s.nav_scroll * dpi as i32 / previous;
+                s.overview_scroll = s.overview_scroll * dpi as i32 / previous;
+                s.detail_scroll = s.detail_scroll * dpi as i32 / previous;
+                s.fonts = FontSet::new(dpi);
+                s.display = paint::DisplayFont::new(dpi);
+                s.buffers = None;
+                s.stop_motion();
+                (s.search_edit, s.fonts.body)
+            }) {
+                unsafe {
+                    SendMessageW(edit, WM_SETFONT, font as WPARAM, 0);
+                    let frame = *(lp as *const RECT);
+                    MoveWindow(hwnd, frame.left, frame.top, width(frame), height(frame), 1);
+                }
+                position_edit();
+            }
+        }
+        WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+            mutate(MainWindowState::stop_motion);
+        }
+        WM_SIZE => {
+            mutate(|s| {
+                s.buffers = None;
+                s.stop_motion();
+                s.relayout();
+                s.hover = None;
+                s.ensure_visible(s.focus);
+            });
+            position_edit();
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => redraw(hwnd),
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => {
+            super::popup::deactivated(hwnd, lp);
+            redraw(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_CLOSE => destroy(),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
+    0
 }

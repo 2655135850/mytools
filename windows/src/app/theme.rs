@@ -38,7 +38,6 @@ pub const ACCENT_TEXT: u32 = rgb(255, 255, 255);
 
 pub const STATUS_ON: u32 = rgb(16, 185, 129);
 pub const STATUS_OFF: u32 = rgb(209, 213, 219);
-pub const TOGGLE_OFF: u32 = rgb(209, 213, 219);
 pub const SCROLLBAR_THUMB: u32 = rgb(203, 213, 225);
 
 /// 将逻辑像素按窗口 DPI 缩放为物理像素。
@@ -80,7 +79,7 @@ impl Drop for FontSet {
     }
 }
 
-fn create_ui_font(pixel_height: i32, weight: i32) -> HFONT {
+pub(super) fn create_ui_font(pixel_height: i32, weight: i32) -> HFONT {
     let mut face = [0u16; 32];
     for (dst, src) in face.iter_mut().zip("Microsoft YaHei UI".encode_utf16()) {
         *dst = src;
@@ -331,9 +330,8 @@ pub fn measure_text_width(hdc: HDC, text: &str, font: HFONT) -> i32 {
 }
 
 /// 绘制极简圆角滑动开关。
-pub fn draw_toggle(hdc: HDC, rect: RECT, on: bool, dpi: u32) {
+pub fn draw_toggle(hdc: HDC, rect: RECT, on: bool, dpi: u32, track_color: u32) {
     let h = (rect.bottom - rect.top).max(12);
-    let track_color = if on { ACCENT } else { TOGGLE_OFF };
     fill_round_rect(hdc, rect, h / 2, track_color, None);
 
     let pad = scale(3, dpi).max(2);

@@ -65,6 +65,7 @@ pub enum AppAction {
     OpenToolConfig(String),
     ToggleQuickLaunch,
     ShowQuickLaunch,
+    ShowWorkspaceQuickLaunch,
     QuickLaunchQueryChanged,
     LaunchTool(String, Option<(i32, i32)>),
     TodoSelection,
@@ -575,6 +576,7 @@ fn build_main_window_items(
                 name: meta.name,
                 description: meta.description,
                 enabled: cfg.is_none_or(|c| c.enabled),
+                can_launch: meta.supports_quick_launch,
                 quick_launch: meta.supports_quick_launch && cfg.is_some_and(|c| c.quick_launch),
                 hotkey: cfg
                     .map(|c| format_trigger_for_display(&c.hotkey))
@@ -631,7 +633,7 @@ fn prepare_action_window(action: &AppAction) -> Result<(), String> {
     match action {
         AppAction::ShowMainWindow => main_window::ensure_created(icon()),
         AppAction::OpenAppConfig | AppAction::OpenToolConfig(_) => config_window::ensure_created(icon()),
-        AppAction::ShowQuickLaunch => quick_launch::ensure_created(),
+        AppAction::ShowQuickLaunch | AppAction::ShowWorkspaceQuickLaunch => quick_launch::ensure_created(),
         _ => Ok(()),
     }
 }
@@ -662,7 +664,7 @@ fn execute_action(action: AppAction) {
             if let Some(indices) =
                 REGISTRY.with_borrow(|reg| reg.as_ref().map(|r| r.search(&query)))
             {
-                main_window::refresh_items(None, indices);
+                main_window::refresh_items(None, indices, None);
             }
         }
         AppAction::OpenAppConfig => {
@@ -730,10 +732,15 @@ fn execute_action(action: AppAction) {
                 execute_action(AppAction::ShowQuickLaunch);
             }
         }
-        AppAction::ShowQuickLaunch => {
+        AppAction::ShowQuickLaunch | AppAction::ShowWorkspaceQuickLaunch => {
             let items = tool_list_data(|reg, cfg| build_quick_launch_items(reg, cfg, ""));
             if let Some(items) = items {
-                quick_launch::open_with_items(items);
+                let owner = if matches!(action, AppAction::ShowWorkspaceQuickLaunch) {
+                    main_window::hwnd()
+                } else {
+                    ptr::null_mut()
+                };
+                quick_launch::open_with_items(items, owner);
             }
         }
         AppAction::QuickLaunchQueryChanged => {
@@ -859,9 +866,12 @@ fn refresh_main_window() {
         return;
     }
     let query = main_window::current_query();
-    let data = tool_list_data(|reg, cfg| build_main_window_items(reg, cfg, &query));
-    if let Some((items, filtered)) = data {
-        main_window::refresh_items(Some(items), filtered);
+    let data = tool_list_data(|reg, cfg| {
+        let (items, filtered) = build_main_window_items(reg, cfg, &query);
+        (items, filtered, format_trigger_for_display(&cfg.app.quick_launch_hotkey))
+    });
+    if let Some((items, filtered, hotkey)) = data {
+        main_window::refresh_items(Some(items), filtered, Some(hotkey));
     }
 }
 
@@ -953,7 +963,7 @@ fn handle_config_save(target: ConfigTarget, values: BTreeMap<String, SettingValu
     }
     match result {
         Ok(None) => {
-            config_window::destroy();
+            config_window::close_and_return();
         }
         Ok(Some(error)) => {
             config_window::set_status(Some((format!("已保存，但{error}"), true)));

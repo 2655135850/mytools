@@ -10,6 +10,41 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetWin
 const CONFIG_FILE: &str = r"C:\Users\Example\.PanTools\config.json";
 const DATA_FILE: &str = r"C:\Users\Example\.PanTools\tasks.json";
 
+#[test]
+fn tool_settings_tab_order_keeps_native_inputs_and_custom_controls() {
+    let registry = crate::app::build_registry();
+    let assistant = registry.find_by_id("ai").unwrap();
+    let meta = assistant.meta();
+    let mut cfg = crate::app::config::AppConfig::default();
+    cfg.ensure_tool_defaults(&registry);
+    let specs = assistant.config_specs();
+    let values = crate::app::config::extract_tool_setting_values(&cfg.tool_config(meta.id), &specs);
+    ensure_created(ptr::null_mut()).unwrap();
+    CONFIG_STATE.with_borrow_mut(|slot| {
+        let state = slot.as_mut().unwrap();
+        state.load(ConfigTarget::Tool(meta.id.into()), meta.name.into(), meta.description.into(), specs, values);
+        assert_eq!(state.tab_focus(false), state.hwnd);
+        assert_eq!(state.key_focus, HoverTarget::RowPrimary(0));
+        assert_eq!(state.tab_focus(true), state.hwnd);
+        assert_eq!(state.key_focus, HoverTarget::SaveBtn);
+        let (w, h) = state.client_size();
+        crate::app::ui::main_window::capture_config(w, h, |dc| state.paint(dc));
+
+        let mut visited_edit = false;
+        for _ in 0..state.specs.len() * 2 + 3 {
+            let hwnd = state.tab_focus(false);
+            if hwnd != state.hwnd {
+                visited_edit = true;
+                let rc = state.key_target_rect(state.key_focus).unwrap();
+                let vp = state.body_viewport();
+                assert!(rc.top >= vp.top && rc.bottom <= vp.bottom);
+            }
+        }
+        assert!(visited_edit);
+    });
+    destroy();
+}
+
 fn load_core(settings: &CoreSettings, startup: Option<Registration>) {
     ensure_created(ptr::null_mut()).unwrap();
     let path = Path::new(CONFIG_FILE);

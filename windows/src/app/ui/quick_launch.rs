@@ -13,9 +13,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, EN_CHANGE,
-    ES_AUTOHSCROLL, GetClientRect, GetCursorPos, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+    ES_AUTOHSCROLL, GWLP_HWNDPARENT, GetClientRect, GetCursorPos, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
     MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
@@ -55,6 +55,7 @@ pub struct QuickLaunchItem {
 
 struct QuickLaunchState {
     hwnd: HWND,
+    owner: HWND,
     filter_edit: HWND,
     dpi: u32,
     fonts: FontSet,
@@ -75,6 +76,7 @@ impl QuickLaunchState {
         let edit_bg_brush = unsafe { CreateSolidBrush(BG_SURFACE) };
         Self {
             hwnd,
+            owner: ptr::null_mut(),
             filter_edit,
             dpi,
             fonts: FontSet::new(dpi),
@@ -569,11 +571,12 @@ pub fn current_query() -> String {
     })
 }
 
-pub fn open_with_items(items: Vec<QuickLaunchItem>) {
+pub fn open_with_items(items: Vec<QuickLaunchItem>, owner: HWND) {
     let prepared = QUICK_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         state.items = items;
+        state.owner = owner;
         state.query.clear();
         state.selected = 0;
         state.hovered = None;
@@ -607,7 +610,8 @@ pub fn open_with_items(items: Vec<QuickLaunchItem>) {
                 }
             });
             position_on_cursor_monitor(hwnd, w, h, 0.22);
-            super::popup::watch(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
+            super::popup::watch_with_main(hwnd, owner);
             ShowWindow(hwnd, SW_SHOW);
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -652,6 +656,15 @@ pub fn destroy() {
     if let Some(state) = state {
         super::popup::unwatch(state.hwnd);
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(state.hwnd) };
+        if !state.owner.is_null() {
+            super::main_window::restore_focus();
+        }
+    }
+}
+
+pub(super) fn destroy_owned(owner: HWND) {
+    if QUICK_STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.owner == owner)) {
+        destroy();
     }
 }
 
@@ -659,12 +672,14 @@ fn trigger_launch_at(idx: usize) {
     let tool_id = QUICK_STATE.with(|slot| {
         slot.borrow()
             .as_ref()
-            .and_then(|s| s.items.get(idx))
-            .map(|item| item.id)
+            .and_then(|s| s.items.get(idx).map(|item| (item.id, s.owner)))
     });
-    if let Some(id) = tool_id {
+    if let Some((id, owner)) = tool_id {
         // 先关闭浮窗再异步启动目标模块，防止遮挡截图等图形界面工具。
         destroy();
+        if !owner.is_null() && owner == super::main_window::hwnd() {
+            super::main_window::destroy();
+        }
         post_action(AppAction::LaunchTool(id.to_owned(), None));
     }
 }

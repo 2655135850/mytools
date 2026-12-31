@@ -1,5 +1,12 @@
 //! 统一配置窗口的双缓冲绘制：标题、配置行、录制状态与底部按钮。
 use super::*;
+use crate::app::theme::rgb;
+
+const SHEET_BG: u32 = rgb(249, 247, 252);
+const SHEET_LINE: u32 = rgb(231, 224, 240);
+const SHEET_ACCENT: u32 = rgb(97, 76, 197);
+const SHEET_ACCENT_HOVER: u32 = rgb(82, 61, 179);
+const SHEET_HOVER: u32 = rgb(238, 231, 250);
 
 impl ConfigWindowState {
     pub(super) fn paint(&self, hdc: HDC) {
@@ -18,7 +25,7 @@ impl ConfigWindowState {
                 right: w,
                 bottom: h,
             },
-            BG_WINDOW,
+            SHEET_BG,
         );
 
         // 中部滚动设置项
@@ -32,9 +39,9 @@ impl ConfigWindowState {
             fill_round_rect(
                 dc,
                 row.row_rect,
-                scale(8, self.dpi),
+                scale(11, self.dpi),
                 BG_SURFACE,
-                Some(BORDER_LIGHT),
+                Some(SHEET_LINE),
             );
 
             let text_right = match spec.kind {
@@ -102,7 +109,16 @@ impl ConfigWindowState {
                 }
                 SettingKind::Toggle => {
                     let on = matches!(val, SettingValue::Bool(true));
-                    draw_toggle(dc, row.primary_ctrl, on, self.dpi);
+                    let r = row.primary_ctrl;
+                    let hovered = self.hover == HoverTarget::RowPrimary(row.spec_idx);
+                    let track = if on {
+                        if hovered { SHEET_ACCENT_HOVER } else { SHEET_ACCENT }
+                    } else if hovered {
+                        rgb(181, 171, 199)
+                    } else {
+                        rgb(201, 193, 215)
+                    };
+                    draw_toggle(dc, r, on, self.dpi, track);
                 }
                 SettingKind::Hotkey { allow_mouse } => {
                     let is_recording = self.recording_key.as_deref() == Some(spec.key);
@@ -304,10 +320,10 @@ impl ConfigWindowState {
             dc,
             &self.title,
             RECT {
-                left: scale(18, self.dpi),
-                top: scale(10, self.dpi),
+                left: scale(77, self.dpi),
+                top: scale(12, self.dpi),
                 right: w - scale(18, self.dpi),
-                bottom: scale(34, self.dpi),
+                bottom: scale(39, self.dpi),
             },
             self.fonts.title,
             TEXT_PRIMARY,
@@ -317,14 +333,28 @@ impl ConfigWindowState {
             dc,
             &self.subtitle,
             RECT {
-                left: scale(18, self.dpi),
-                top: scale(35, self.dpi),
+                left: scale(77, self.dpi),
+                top: scale(40, self.dpi),
                 right: w - scale(18, self.dpi),
-                bottom: scale(55, self.dpi),
+                bottom: scale(61, self.dpi),
             },
             self.fonts.caption,
             TEXT_SECONDARY,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        let id = match &self.target {
+            Some(ConfigTarget::Tool(id)) => id.as_str(),
+            _ => "app",
+        };
+        super::super::main_window::tool_tile(
+            dc, id,
+            RECT {
+                left: scale(19, self.dpi),
+                top: scale(15, self.dpi),
+                right: scale(62, self.dpi),
+                bottom: scale(58, self.dpi),
+            },
+            true,
         );
 
         // 状态/告警条（如有）
@@ -337,7 +367,7 @@ impl ConfigWindowState {
                 right: w,
                 bottom: footer_top,
             };
-            fill_rect(dc, banner_rc, if *is_error { BG_DANGER } else { BG_HOVER });
+            fill_rect(dc, banner_rc, if *is_error { BG_DANGER } else { SHEET_HOVER });
             draw_line(dc, 0, banner_rc.top, w, banner_rc.top, BORDER_LIGHT);
             draw_text(
                 dc,
@@ -370,7 +400,7 @@ impl ConfigWindowState {
         let (reset_rc, cancel_rc, save_rc) = self.footer_buttons();
         // 恢复默认
         if self.hover == HoverTarget::ResetBtn {
-            fill_round_rect(dc, reset_rc, scale(6, self.dpi), BG_HOVER, None);
+            fill_round_rect(dc, reset_rc, scale(8, self.dpi), SHEET_HOVER, None);
         }
         draw_text(
             dc,
@@ -384,9 +414,9 @@ impl ConfigWindowState {
         fill_round_rect(
             dc,
             cancel_rc,
-            scale(7, self.dpi),
+            scale(9, self.dpi),
             if self.hover == HoverTarget::CancelBtn {
-                BG_HOVER
+                SHEET_HOVER
             } else {
                 BG_SURFACE
             },
@@ -404,11 +434,11 @@ impl ConfigWindowState {
         fill_round_rect(
             dc,
             save_rc,
-            scale(7, self.dpi),
+            scale(9, self.dpi),
             if self.hover == HoverTarget::SaveBtn {
-                ACCENT_HOVER
+                SHEET_ACCENT_HOVER
             } else {
-                ACCENT
+                SHEET_ACCENT
             },
             None,
         );
@@ -421,6 +451,13 @@ impl ConfigWindowState {
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
         );
 
+        if let Some(r) = self.key_target_rect(self.key_focus) {
+            let visible = !matches!(self.key_focus, HoverTarget::RowPrimary(_) | HoverTarget::RowSecondary(_))
+                || (r.top >= vp.top && r.bottom <= vp.bottom);
+            if visible {
+                super::super::main_window::draw_focus_outline(dc, r, self.dpi, SHEET_ACCENT);
+            }
+        }
         buf.present(hdc);
     }
 }

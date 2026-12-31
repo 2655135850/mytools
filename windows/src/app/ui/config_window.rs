@@ -9,22 +9,23 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SetBkColor, SetTextColor,
 };
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_GETCOUNT, CB_SHOWDROPDOWN, CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBS_AUTOHSCROLL,
     CBS_DROPDOWN, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EN_CHANGE, ES_AUTOHSCROLL, GetClientRect, GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW,
+    EN_CHANGE, ES_AUTOHSCROLL, GWLP_HWNDPARENT, GetClientRect, GetForegroundWindow, GetWindowRect, HICON, IDC_ARROW,
     IsChild, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -35,7 +36,7 @@ use crate::app::hotkey::{
 };
 use crate::app::module::{ChoiceKey, SelectOption, SettingKind, SettingSpec, SettingValue};
 use crate::app::theme::{
-    ACCENT, ACCENT_HOVER, ACCENT_TEXT, BG_DANGER, BG_HOVER, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
+    ACCENT, ACCENT_TEXT, BG_DANGER, BG_HOVER, BG_SURFACE, BG_WINDOW, BORDER_FOCUS,
     BORDER_LIGHT, BORDER_STRONG, DoubleBuffer, FontSet, SCROLLBAR_THUMB, TEXT_DANGER, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY, draw_line, draw_text, draw_toggle, fill_rect, fill_round_rect,
     pt_in_rect, scale,
@@ -51,12 +52,13 @@ mod paint;
 const CLASS_NAME: &str = "PanToolsUnifiedConfigWindow";
 const TIMER_RECORD_RHOLD: usize = 7101;
 const RECORD_RHOLD_MS: u32 = 280;
+const KEYBOARD_CLICK: WPARAM = usize::MAX;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-const CLIENT_W: i32 = 450;
+const CLIENT_W: i32 = 510;
 // 工具配置沿用固定高度，本体配置按内容和显示器工作区调整。
 const CLIENT_H: i32 = 520;
-const HEADER_H: i32 = 64;
+const HEADER_H: i32 = 74;
 const FOOTER_H: i32 = 64;
 
 /// 统一配置窗口当前正在编辑的目标。
@@ -85,6 +87,7 @@ enum HoverTarget {
 
 struct ConfigWindowState {
     hwnd: HWND,
+    owner: HWND,
     dpi: u32,
     fonts: FontSet,
     edit_bg_brush: HBRUSH,
@@ -104,6 +107,7 @@ struct ConfigWindowState {
     status_message: Option<(String, bool)>,
     scroll_y: i32,
     hover: HoverTarget,
+    key_focus: HoverTarget,
     tracking_mouse: bool,
 }
 
@@ -113,6 +117,7 @@ impl ConfigWindowState {
         let edit_bg_brush = unsafe { CreateSolidBrush(BG_WINDOW) };
         Self {
             hwnd,
+            owner: ptr::null_mut(),
             dpi,
             fonts: FontSet::new(dpi),
             edit_bg_brush,
@@ -132,6 +137,7 @@ impl ConfigWindowState {
             status_message: None,
             scroll_y: 0,
             hover: HoverTarget::None,
+            key_focus: HoverTarget::None,
             tracking_mouse: false,
         }
     }
@@ -172,6 +178,7 @@ impl ConfigWindowState {
         self.status_message = None;
         self.scroll_y = 0;
         self.hover = HoverTarget::None;
+        self.key_focus = HoverTarget::None;
         self.fit_window();
 
         let edit_class = to_wide("EDIT");
@@ -226,8 +233,14 @@ impl ConfigWindowState {
                         SendMessageW(edit, WM_SETFONT, self.fonts.body as WPARAM, 1);
                         if combo {
                             choices::setup(edit, self.dpi, placeholder);
+                            let mut info: COMBOBOXINFO = std::mem::zeroed();
+                            info.cbSize = size_of::<COMBOBOXINFO>() as u32;
+                            if GetComboBoxInfo(edit, &mut info) != 0 {
+                                SetWindowSubclass(info.hwndItem, Some(edit_keys), 2, self.hwnd as usize);
+                            }
                         } else {
                             set_edit_placeholder(edit, placeholder);
+                            SetWindowSubclass(edit, Some(edit_keys), 2, self.hwnd as usize);
                         }
                         if let Some(SettingValue::Text(v)) = self.values.get(spec.key) {
                             set_window_text(edit, v);
@@ -328,9 +341,7 @@ impl ConfigWindowState {
             let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             if GetMonitorInfoW(monitor, &mut info) != 0 {
                 let work = info.rcWork;
-                if core {
-                    height = height.min(work.bottom - work.top);
-                }
+                height = height.min(work.bottom - work.top);
                 current.top = current.top.clamp(work.top, (work.bottom - height).max(work.top));
             }
             MoveWindow(self.hwnd, current.left, current.top, frame.right - frame.left, height, 0);
@@ -632,6 +643,59 @@ impl ConfigWindowState {
         self.recording_allow_mouse = false;
         self.recording_rdown_mods = None;
     }
+
+    fn key_target_rect(&self, target: HoverTarget) -> Option<RECT> {
+        let (reset, cancel, save) = self.footer_buttons();
+        match target {
+            HoverTarget::RowPrimary(idx) => self.compute_rows().0.get(idx).map(|r| r.primary_ctrl),
+            HoverTarget::RowSecondary(idx) => self.compute_rows().0.get(idx).and_then(|r| r.secondary_ctrl),
+            HoverTarget::ResetBtn => Some(reset),
+            HoverTarget::CancelBtn => Some(cancel),
+            HoverTarget::SaveBtn => Some(save),
+            HoverTarget::None => None,
+        }
+    }
+
+    fn tab_focus(&mut self, reverse: bool) -> HWND {
+        let mut targets = Vec::new();
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if !matches!(spec.kind, SettingKind::Unavailable) {
+                targets.push(HoverTarget::RowPrimary(idx));
+            }
+            if matches!(spec.kind, SettingKind::EditableSelect { .. } | SettingKind::Hotkey { .. }) {
+                targets.push(HoverTarget::RowSecondary(idx));
+            }
+        }
+        targets.extend([HoverTarget::ResetBtn, HoverTarget::CancelBtn, HoverTarget::SaveBtn]);
+        let focused = unsafe { GetFocus() };
+        let current = self.specs.iter().position(|spec| self.text_edits.get(spec.key).is_some_and(|&edit| {
+            edit == focused || unsafe { IsChild(edit, focused) != 0 }
+        })).map_or(self.key_focus, HoverTarget::RowPrimary);
+        let len = targets.len();
+        let next = match (targets.iter().position(|&target| target == current), reverse) {
+            (Some(i), true) => (i + len - 1) % len,
+            (Some(i), false) => (i + 1) % len,
+            (None, true) => len - 1,
+            (None, false) => 0,
+        };
+        self.key_focus = targets[next];
+        if matches!(self.key_focus, HoverTarget::RowPrimary(_) | HoverTarget::RowSecondary(_))
+            && let Some(rc) = self.key_target_rect(self.key_focus)
+        {
+            let viewport = self.body_viewport();
+            if rc.top < viewport.top {
+                self.scroll_y += rc.top - viewport.top;
+            } else if rc.bottom > viewport.bottom {
+                self.scroll_y += rc.bottom - viewport.bottom;
+            }
+            self.clamp_scroll();
+            self.sync_text_edit_positions();
+        }
+        match self.key_focus {
+            HoverTarget::RowPrimary(idx) => self.text_edits.get(self.specs[idx].key).copied().unwrap_or(self.hwnd),
+            _ => self.hwnd,
+        }
+    }
 }
 
 impl Drop for ConfigWindowState {
@@ -718,6 +782,7 @@ pub fn open(
 ) {
     // 复用同一个配置窗口前，先丢弃上一页尚未确认的选项。
     super::select::dismiss();
+    let owner = super::main_window::hwnd();
     let hwnd_opt = CONFIG_STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -725,6 +790,7 @@ pub fn open(
             state.stop_recording();
             post_action(AppAction::SetHotkeyCapture(false));
         }
+        state.owner = owner;
         state.load(
             target,
             header_title.to_string(),
@@ -746,10 +812,26 @@ pub fn open(
                 bottom: 0,
             };
             GetWindowRect(hwnd, &mut rc);
-            if IsWindowVisible(hwnd) == 0 {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
+            if !owner.is_null() {
+                let mut parent: RECT = std::mem::zeroed();
+                GetWindowRect(owner, &mut parent);
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                let mut x = parent.left + (parent.right - parent.left - w) / 2;
+                let mut y = parent.top + scale(36, window_dpi(owner));
+                let mut monitor: MONITORINFO = std::mem::zeroed();
+                monitor.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0 {
+                    let work = monitor.rcWork;
+                    x = x.clamp(work.left, (work.right - w).max(work.left));
+                    y = y.clamp(work.top, (work.bottom - h).max(work.top));
+                }
+                MoveWindow(hwnd, x, y, w, h, 0);
+            } else if IsWindowVisible(hwnd) == 0 {
                 position_on_cursor_monitor(hwnd, rc.right - rc.left, rc.bottom - rc.top, 0.22);
             }
-            super::popup::watch_with_main(hwnd, super::main_window::hwnd());
+            super::popup::watch_with_main(hwnd, owner);
             ShowWindow(hwnd, SW_RESTORE);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
@@ -786,6 +868,17 @@ pub fn destroy() {
             DestroyWindow(state.hwnd);
         }
     }
+}
+
+pub(super) fn destroy_owned(owner: HWND) {
+    if CONFIG_STATE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.owner == owner)) {
+        destroy();
+    }
+}
+
+pub(crate) fn close_and_return() {
+    destroy();
+    super::main_window::restore_focus();
 }
 
 pub(crate) fn draw_select(
@@ -850,6 +943,28 @@ fn current_modifiers() -> u32 {
             mods |= MOD_WIN;
         }
         mods
+    }
+}
+
+unsafe extern "system" fn edit_keys(
+    edit: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, parent: usize,
+) -> LRESULT {
+    if !matches!(msg, WM_KEYDOWN | WM_CHAR) {
+        return unsafe { DefSubclassProc(edit, msg, wp, lp) };
+    }
+    let hwnd = parent as HWND;
+    let combo = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetParent(edit) };
+    let expanded = combo != hwnd && unsafe {
+        SendMessageW(combo, windows_sys::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE, 0, 0) != 0
+    };
+    match msg {
+        WM_KEYDOWN if !expanded && (matches!(wp as u16, VK_TAB | VK_ESCAPE)
+            || (wp == b'S' as usize && current_modifiers() & MOD_CONTROL != 0)) => {
+            unsafe { SendMessageW(hwnd, WM_KEYDOWN, wp, lp) };
+            0
+        }
+        WM_CHAR if !expanded && matches!(wp, 9 | 19 | 27) => 0,
+        _ => unsafe { DefSubclassProc(edit, msg, wp, lp) },
     }
 }
 
@@ -965,13 +1080,51 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_ERASEBKGND => 1,
+        WM_DPICHANGED => {
+            let dpi = wparam as u16 as u32;
+            let updated = CONFIG_STATE.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else { return false };
+                let Some(state) = guard.as_mut() else { return false };
+                state.scroll_y = state.scroll_y * dpi as i32 / state.dpi as i32;
+                state.dpi = dpi;
+                let fonts = FontSet::new(dpi);
+                for spec in &state.specs {
+                    if let Some(&edit) = state.text_edits.get(spec.key) {
+                        unsafe { SendMessageW(edit, WM_SETFONT, fonts.body as WPARAM, 0) };
+                        if let SettingKind::EditableSelect { .. } = spec.kind {
+                            let cue = match &spec.default {
+                                SettingValue::Text(value) => value.as_str(),
+                                _ => "",
+                            };
+                            choices::setup(edit, dpi, cue);
+                        }
+                    }
+                }
+                state.fonts = fonts;
+                true
+            });
+            if updated {
+                let rc = unsafe { *(lparam as *const RECT) };
+                unsafe { MoveWindow(hwnd, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, 1) };
+            }
+            0
+        }
+        WM_SIZE => {
+            CONFIG_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() && let Some(state) = guard.as_mut() {
+                    state.clamp_scroll();
+                    state.sync_text_edit_positions();
+                }
+            });
+            0
+        }
         WM_PAINT => {
             // SAFETY: 双缓冲绘制统一配置窗口。
             unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 CONFIG_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow().as_ref() {
+                    if let Ok(guard) = slot.try_borrow() && let Some(state) = guard.as_ref() {
                         state.paint(hdc);
                     }
                 });
@@ -1013,6 +1166,7 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_CHAR if matches!(wparam, 9 | 13 | 19 | 27 | 32) => 0,
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u32;
             let recording = CONFIG_STATE.with(|slot| {
@@ -1095,13 +1249,35 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            // 非录制状态快捷键：Ctrl+S 保存，Esc 取消并关闭
             if vk == VK_ESCAPE as u32 {
-                destroy();
+                close_and_return();
                 return 0;
             }
             if vk == b'S' as u32 && (current_modifiers() & MOD_CONTROL) != 0 {
                 trigger_save();
+                return 0;
+            }
+            if vk == VK_TAB as u32 {
+                let reverse = current_modifiers() & MOD_SHIFT != 0;
+                let focus = CONFIG_STATE.with_borrow_mut(|slot| slot.as_mut().map(|state| state.tab_focus(reverse)));
+                if let Some(focus) = focus {
+                    unsafe {
+                        SetFocus(focus);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
+            if matches!(vk as u16, VK_RETURN | VK_SPACE) {
+                let bounds = CONFIG_STATE.with_borrow(|slot| {
+                    let state = slot.as_ref()?;
+                    state.key_target_rect(state.key_focus)
+                });
+                if let Some(bounds) = bounds {
+                    let x = ((bounds.left + bounds.right) / 2) as u16;
+                    let y = ((bounds.top + bounds.bottom) / 2) as u16;
+                    unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, KEYBOARD_CLICK, ((y as u32) << 16 | x as u32) as LPARAM) };
+                }
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1377,6 +1553,9 @@ unsafe extern "system" fn wnd_proc(
 
                 let was_recording = state.recording_key.is_some();
                 state.expand_when_ready = None;
+                if wparam != KEYBOARD_CLICK {
+                    state.key_focus = HoverTarget::None;
+                }
                 let hit = state.hit_test(x, y);
                 match hit {
                     HoverTarget::SaveBtn => {
@@ -1513,7 +1692,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ClickOutcome::Save => trigger_save(),
-                ClickOutcome::Cancel => destroy(),
+                ClickOutcome::Cancel => close_and_return(),
                 ClickOutcome::RevealFile(file) => {
                     if let Err(err) = reveal_setting_file(&file) {
                         super::show_info_message(hwnd, "打开目录", &err);
@@ -1550,7 +1729,7 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            destroy();
+            close_and_return();
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
